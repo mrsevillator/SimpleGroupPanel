@@ -210,11 +210,12 @@ main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(
   justify-content: space-between; border: 0; border-top: 1px solid var(--soft-line); gap: 4px;
 }
 #performance .facts dt { font-size: 12.5px; }
-.fps-scale { --start: 150px; padding: 16px 0 12px; }
-.fps-reading { display: grid; grid-template-columns: calc(var(--start) - 52px) 52px 1fr; align-items: center; }
+/* La cifra cabe hasta «12.345,67» (10 caracteres) sin pisar la barra. */
+.fps-scale { --label: 98px; --num: 106px; --start: calc(var(--label) + var(--num)); padding: 16px 0 12px; }
+.fps-reading { display: grid; grid-template-columns: var(--label) var(--num) 1fr; align-items: center; }
 .fps-reading + .fps-reading { margin-top: 11px; }
 .fps-reading span { font-size: 12px; color: var(--muted); }
-.fps-reading strong { font: 600 16px var(--mono); }
+.fps-reading strong { font: 600 16px var(--mono); text-align: right; padding-right: 10px; white-space: nowrap; }
 .fps-reading meter {
   appearance: none; border: 0; width: 100%; height: 13px; background: var(--line);
   mask-image: repeating-linear-gradient(to right, #000 0 calc(2.5% - 2px), transparent calc(2.5% - 2px) 2.5%);
@@ -1111,8 +1112,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   th, td { padding-inline: 7px; }
   #players-body .secondary, #groups-body .secondary { display: block; }
   :is(#players-body, #groups-body) .secondary:not(:empty)::before { content: none; }
-  .fps-scale { --start: 132px; }
-  .fps-reading { grid-template-columns: 90px 42px 1fr; }
+  .fps-scale { --label: 90px; --num: 94px; }
   .fps-reading strong { font-size: 14px; }
   .server-time-label { display: none; }
 }

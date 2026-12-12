@@ -29,7 +29,9 @@ el texto de ningún error. Lo único que se registra es el código HTTP.
   el bloqueo global guarda un bloqueo por clave, y el que llega después espera
   a ese y lee el resultado de la caché;
 - whitelist y cola de prioridad, 60 s (se invalidan al escribir); ranking, 5 min
-  por ``(servidor, stat, order, limit)``; información del servidor, 60 s.
+  por ``(servidor, stat, order, limit)``; información del servidor, 60 s;
+- la lista **entera** de baneos de la banlist, 60 s —también cuando la lectura
+  falló, para no martillear a CFTools—; un baneo o un desbaneo la invalidan.
 
 **Cliente HTTP.** ``urllib`` con TLS verificado, sin proxies del sistema y sin
 seguir redirecciones (el mismo opener que NexoBot: un 3xx no reenvía el Bearer),
@@ -63,6 +65,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from ..config import STEAM64_RE
+from ..names import clean_name
 from .config import CftoolsConfig
 from .nexobot import _build_opener
 
@@ -148,6 +151,7 @@ class CftoolsError(Exception):
         *,
         retryable: bool = True,
         too_large: bool = False,
+        upstream_status: int = 0,
     ) -> None:
         super().__init__(detail)
         self.status_code = int(status_code)
@@ -155,6 +159,9 @@ class CftoolsError(Exception):
         self.retryable = bool(retryable)
         #: El cuerpo pasó del tope: en una lista es «cortada», no un fallo.
         self.too_large = bool(too_large)
+        #: Código HTTP que dio CFTools (``0`` si no llegó a responder): es lo
+        #: único que se puede decir de un fallo en un `detail` (p. ej. «HTTP 500»).
+        self.upstream_status = int(upstream_status)
 
 
 @dataclass(frozen=True)
@@ -369,6 +376,8 @@ class CftoolsClient:
         self._lists: dict[str, tuple[float, tuple[list[dict[str, Any]], bool]]] = {}
         self._boards: dict[str, tuple[float, tuple[list[dict[str, Any]], str]]] = {}
         self._infos: dict[str, tuple[float, dict[str, Any]]] = {}
+        #: La lista **entera** de baneos por `banlist_id` (también su fallo).
+        self._bans: dict[str, tuple[float, BanList]] = {}
 
     # -- configuración -----------------------------------------------------
     def _variable(self, name: str) -> str:
@@ -839,6 +848,36 @@ class CftoolsClient:
         rows = [row for item in raw if (row := ban_row(item)) is not None]
         return rows, truncated
 
+    def list_all_bans(self, banlist_id: str) -> BanList:
+        """La lista **entera** de baneos con caché de 60 s (BRIEF v2.2).
+
+        La caché guarda también el fallo (`BanList.detail`): CFTools contestando
+        500 no puede recibir una petición por cada refresco de la página Bans.
+        Una espera (429) **no** se cachea —ya tiene su propio `backoff` y dura
+        menos que los 60 s—, así que sale como 503 «CFTools pide esperar».
+
+        Un cuerpo cortado por tamaño o un 200 sin lista son «no se sabe», con su
+        `detail`: nunca una lista vacía a secas (P1-1).
+        """
+        key = str(banlist_id or "")
+        with self._lock:
+            hit = self._bans.get(key)
+            if hit is not None and hit[0] > float(self._clock()):
+                cached = hit[1]
+                return BanList(copy_rows(cached.rows), cached.truncated, cached.detail)
+        try:
+            rows, truncated = self.list_bans(key)
+        except CftoolsError as exc:
+            if exc.status_code == 503:
+                raise
+            snapshot = BanList([], bool(exc.too_large), _banlist_detail(exc))
+        else:
+            snapshot = BanList(copy_rows(rows), bool(truncated))
+        with self._lock:
+            moment = float(self._clock())
+            _remember(self._bans, key, snapshot, moment, moment + LIST_TTL_SECONDS)
+        return BanList(copy_rows(snapshot.rows), snapshot.truncated, snapshot.detail)
+
     def add_ban(
         self,
         banlist_id: str,
@@ -859,6 +898,7 @@ class CftoolsClient:
             tag=f"bans_write:{banlist_id}",
         )
         _check_written("el baneo", response)
+        self._forget_bans(banlist_id)
 
     def remove_ban(self, banlist_id: str, ban_id: str) -> None:
         """DELETE de un ban por su `ban_id`."""
@@ -868,6 +908,12 @@ class CftoolsClient:
             tag=f"bans_write:{banlist_id}",
         )
         _check_written("el desbaneo", response)
+        self._forget_bans(banlist_id)
+
+    def _forget_bans(self, banlist_id: str) -> None:
+        """Tira la caché de la lista entera: un baneo o un desbaneo la cambian."""
+        with self._lock:
+            self._bans.pop(str(banlist_id or ""), None)
 
     # -- lo que el panel ya sabe de un jugador ------------------------------
     def steam64_of(self, cftools_id: str) -> str:
@@ -930,7 +976,9 @@ def _rejected(action: str, response: Response) -> CftoolsError:
     detail = f"CFTools rechazó {action}"
     if code:
         detail = f"{detail} ({code})"
-    return CftoolsError(502, detail, retryable=status >= 500 or status == 0)
+    return CftoolsError(
+        502, detail, retryable=status >= 500 or status == 0, upstream_status=status
+    )
 
 
 def _check_written(action: str, response: Response) -> None:
@@ -943,6 +991,23 @@ def _check_written(action: str, response: Response) -> None:
         raise _rejected(action, response)
     if response.status == 200 and response.body.get("status") is False:
         raise _rejected(action, response)
+
+
+def _banlist_detail(exc: CftoolsError) -> str:
+    """`detail` castellano y corto de un fallo al leer la lista entera de baneos.
+
+    Solo se dice lo que ya es seguro: el código HTTP de CFTools (o su tope de
+    tamaño). Nada de cuerpos, rutas internas ni credenciales.
+    """
+    if exc.too_large:
+        megabytes = CFTOOLS_MAX_LIST_BYTES // (1024 * 1024)
+        return f"CFTools devolvió una lista de baneos de más de {megabytes} MiB"
+    if exc.upstream_status:
+        return (
+            "CFTools devolvió un error al leer la lista de baneos "
+            f"(HTTP {int(exc.upstream_status)})"
+        )
+    return f"CFTools falló al leer la lista de baneos: {exc.detail}"
 
 
 def _remember(
@@ -1216,6 +1281,20 @@ def entry_of(raw: Any) -> dict[str, Any] | None:
     }
 
 
+@dataclass(frozen=True)
+class BanList:
+    """La lista **entera** de baneos: sus filas, si se cortó y qué falló.
+
+    ``detail`` es `None` cuando la lista se leyó; si no, un texto castellano y
+    corto con el motivo (y entonces `rows` va vacía). Es lo que separa «no hay
+    baneos» de «no se sabe»: un fallo **nunca** es una lista vacía a secas.
+    """
+
+    rows: list[dict[str, Any]]
+    truncated: bool = False
+    detail: str | None = None
+
+
 def ban_row(raw: Any) -> dict[str, Any] | None:
     """Un ban normalizado e **interno** (lleva `identifier` para poder filtrar).
 
@@ -1225,6 +1304,11 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
     listas—. Sin identificador de ban válido (`BAN_ID_RE`) no hay fila: sin él
     no se puede desbanear, y uno con `?`, `#` o `..` alteraría la URL del
     cliente (revisión de Neon, P1-6).
+
+    `steam64` y `name` salen **solo** de la propia fila (ninguna petición por
+    ban, BRIEF v2.2): `steam64`/`user.steam64` si es un Steam64 válido y
+    `user.name`/`user.display_name` (o en la raíz) ya limpio con `clean_name`.
+    Si no vienen, quedan en `""` y la ruta decide qué poner.
     """
     item = _table_of(raw)
     if not item:
@@ -1239,6 +1323,13 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
     expires_at = _as_iso(item.get("expires_at")) or _as_iso(item.get("expiration"))
     active = _row_active(item, expires_at)
     user = _table_of(item.get("user"))
+    steam64 = _as_text(item.get("steam64")) or _as_text(user.get("steam64"))
+    name = (
+        _as_text(user.get("name"))
+        or _as_text(user.get("display_name"))
+        or _as_text(item.get("name"))
+        or _as_text(item.get("display_name"))
+    )
     return {
         "ban_id": ban_id,
         "identifier": (
@@ -1250,6 +1341,9 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
         "expires_at": expires_at,
         "created_at": _as_iso(item.get("created_at")),
         "active": active,
+        # Solo lo que venga en la fila: nada de una consulta por ban.
+        "steam64": steam64 if STEAM64_RE.fullmatch(steam64) else "",
+        "name": clean_name(name),
     }
 
 

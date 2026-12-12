@@ -104,6 +104,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/audit"),
     ("GET", "/api/bans"),
     ("GET", "/api/cftools/bans"),
+    ("GET", "/api/cftools/banlist"),
     ("GET", "/api/cftools/{steam64}"),
     ("GET", "/api/chat/messages"),
     ("GET", "/api/chat/participants"),
@@ -210,7 +211,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 82
+    assert len(actual) == len(CENTRAL_ROUTES) == 83
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

@@ -193,18 +193,65 @@ class Central:
         return out
 
     def steam_profiles(self) -> dict[str, dict[str, str]]:
-        """`steam64 -> {"name", "avatar_url"}` de `users` (BRIEF H1/H3)."""
+        """`steam64 -> {"name", "avatar_url"}` de `users` y de `steam_profiles`.
+
+        BRIEF v2.2 §1: `steam_profiles` guarda lo que Steam dijo de **cualquier**
+        Steam64, tenga o no cuenta en el panel (jugadores de las fotos). Las
+        cuentas del panel mandan cuando tienen nombre o foto: es el mismo dato,
+        pero en una BD de antes puede haber nombre de login y aún no perfil.
+        """
+        merged: dict[str, dict[str, str]] = {}
+        for steam64, profile in users.steam_profile_map(self.cfg.db_path).items():
+            if not steam64:
+                continue
+            merged[steam64] = {
+                "name": str(profile.get("name") or ""),
+                "avatar_url": str(profile.get("avatar_url") or ""),
+            }
         try:
             records = users.list_users(self.cfg.db_path)
         except sqlite3.OperationalError:
-            return {}
-        return {
-            str(record["steam64"]): {
-                "name": str(record["name"] or ""),
-                "avatar_url": str(record["avatar_url"] or ""),
-            }
-            for record in records
-        }
+            records = []
+        for record in records:
+            steam64 = str(record.get("steam64") or "")
+            if not steam64:
+                continue
+            current = merged.setdefault(steam64, {"name": "", "avatar_url": ""})
+            name = str(record.get("name") or "")
+            avatar = str(record.get("avatar_url") or "")
+            if name:
+                current["name"] = name
+            if avatar:
+                current["avatar_url"] = avatar
+        return merged
+
+    def dayz_name(self, server_id: str, steam64: str) -> str:
+        """`nombre DayZ` de un jugador según la foto de **ese** servidor (sin red).
+
+        BRIEF v2.2 §4: `state.players[].dayz_name` ya trae lo que el agente sacó
+        de `groups.json` y del ADM; si el jugador no está en la lista de
+        conectados, se mira a los miembros de `state.groups`. Un servidor sin
+        foto o un Steam64 ausente dan `""` (nunca se inventa).
+        """
+        snap = self.store.latest(server_id) or {}
+        state = snap.get("state") if isinstance(snap, dict) else None
+        if not isinstance(state, dict):
+            return ""
+        for player in state.get("players") or []:
+            if not isinstance(player, dict) or str(player.get("steam64") or "") != steam64:
+                continue
+            name = str(player.get("dayz_name") or player.get("name") or "").strip()
+            if name:
+                return name
+        for group in state.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            for member in group.get("members") or []:
+                if isinstance(member, dict) and str(member.get("steam64") or "") == steam64:
+                    name = str(member.get("name") or "").strip()
+                    if name:
+                        return name
+        return ""
 
     # -- participantes del chat (BRIEF v2.1 §2) ---------------------------
     def _chat_participant(

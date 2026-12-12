@@ -130,6 +130,8 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/map/image"),
     ("GET", "/api/servers/{server_id}/me/card"),
     ("GET", "/api/servers/{server_id}/players/{steam64}/cftools"),
+    # BRIEF v2.2: nombre y foto de Steam de cualquier jugador de ese servidor.
+    ("GET", "/api/servers/{server_id}/players/{steam64}/identity"),
     ("GET", "/api/servers/{server_id}/players/{steam64}/inventory"),
     ("GET", "/api/servers/{server_id}/priority"),
     ("GET", "/api/servers/{server_id}/server-events"),
@@ -210,7 +212,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 82
+    assert len(actual) == len(CENTRAL_ROUTES) == 83
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

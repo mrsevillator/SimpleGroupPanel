@@ -64,14 +64,36 @@ class PrincipalMiddleware(BaseHTTPMiddleware):
 CSRF = "central-csrf"
 
 
+class NoSteamGet:
+    """GET de Steam que falla al momento: ningún test habla con Steam (BRIEF v2.2).
+
+    El refresco de perfiles (BRIEF v2.2 §2) se dispara desde `/api/state` y la
+    ficha; con este doble, el lote corre sin red y como un intento fallido.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, float]] = []
+
+    def __call__(self, url: str, timeout: float = 5.0) -> object:
+        self.calls.append((url, timeout))
+        raise OSError("sin red en los tests")
+
+
 @contextlib.contextmanager
 def central_client(
     cfg: Config,
     who: deps.Principal | None,
     **app_kwargs: Any,
 ) -> Iterator[TestClient]:
-    """App central con (o sin) principal de test y cookie CSRF."""
+    """App central con (o sin) principal de test y cookie CSRF.
+
+    El GET de Steam y el lanzamiento del lote se inyectan para que ningún test
+    toque la red (BRIEF v2.2): el refresco de perfiles corre en línea con un GET
+    que falla. Los tests que miran el refresco los sustituyen antes de pedir.
+    """
     app = create_app(cfg, queued_poll_interval=None, incidents_interval=0, **app_kwargs)
+    app.state.steam_get = NoSteamGet()
+    app.state.name_spawn = lambda job: job()
     if who is not None:
         app.add_middleware(PrincipalMiddleware, who=who)
     with TestClient(app, base_url="https://testserver") as client:

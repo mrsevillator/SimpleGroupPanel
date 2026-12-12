@@ -1256,8 +1256,11 @@ function playerStats(s, view, detail) {
   const zones = new Map(Object.entries(s.zones || {}).filter(([, n]) => Number.isFinite(n) && n > 0));
   const total = [...zones.values()].reduce((sum, n) => sum + n, 0);
   const head = total ? Math.round(100 * (zones.get("head") || 0) / total) + " %" : "—";
-  const accuracy = shots.fired > 0 && Number.isFinite(shots.hit) ? 100 * shots.hit / shots.fired : null;
-  const precision = accuracy == null ? "—" : `<meter min="0" max="100" aria-hidden="true" value="${accuracy}"></meter>${reading(accuracy)} %`;
+  // CFTools puede contar más impactos que disparos (14 / 13 medido): no hay precisión que calcular.
+  const overcount = shots.fired > 0 && shots.hit > shots.fired;
+  const accuracy = shots.fired > 0 && Number.isFinite(shots.hit) && !overcount ? 100 * shots.hit / shots.fired : null;
+  const precision = overcount ? '<span title="CFTools registra más impactos que disparos, así que la precisión no se puede calcular.">— (no calculable)</span>' :
+    accuracy == null ? "—" : `<meter min="0" max="100" aria-hidden="true" value="${accuracy}"></meter>${reading(accuracy)} %`;
   const distance = s.distance_m >= 1000 ? reading(s.distance_m, (m) => number.format(m / 1000) + " km") : metres(s.distance_m);
   const items = (pairs) => pairs.map(([label, text, hint]) =>
     `<div><dt>${label}</dt><dd>${text}${hint ? "<small>" + hint + "</small>" : ""}</dd></div>`).join("");
@@ -1412,6 +1415,8 @@ function snapshotEvent(event) {
       .replace(/^bled out$/i, "Desangramiento").replace(/^died\.?(?:\s+Stats>.*)?$/i, "");
     return { label: "Muerte", detail };
   }
+  // La lista periódica de jugadores del ADM: «Player "x" (id=… pos=<…>)» sin nada más.
+  if (kind === "other" && !text) return { label: "Posición registrada", detail: "" };
   // «[HP: 10.99] hit by Player "Ana"»: un impacto. Con la vida a 0 es la muerte.
   const hit = kind === "hit" ? text.match(/^(?:\[HP: ([\d.]+)\]\s*)?(?:hit by\s+)?(.*)$/i) :
     text.match(/^(?:\[HP: ([\d.]+)\]\s*)?hit by\s+(.*)$/i);

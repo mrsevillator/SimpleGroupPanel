@@ -175,6 +175,9 @@ main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(
 }
 .metrics > div { padding: 12px 17px; }
 .metrics > div + div { border-left: 1px solid var(--line); }
+/* Sin mod de grupos el contador «Grupos» se oculta: tres columnas, sin hueco. */
+.metrics > [hidden] { display: none; }
+.metrics:has(> [hidden]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .metrics dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
 .metrics .icon { width: 15px; color: var(--dim); }
 .metric-note { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
@@ -1225,7 +1228,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   #chat-form { padding: 10px; }
   .chat-keys { display: none; }
   .chat-actions { flex-wrap: wrap; }
-  .metrics { grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+  .metrics, .metrics:has(> [hidden]) { grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
   .metrics > div { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 10px; }
   .metrics > div:nth-child(odd) { border-left: 0; }
   .metrics > div:nth-child(n+3) { border-top: 1px solid var(--line); }

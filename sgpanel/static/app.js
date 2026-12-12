@@ -624,6 +624,10 @@ function renderPlayers() {
   setCount("#metric-online", onlineCountKnown(data?.health) ? data.counts.online : null);
   setCount("#metric-players", data?.counts.players);
   setCount("#metric-groups", data?.counts.groups);
+  // Sin un mod de grupos compatible (SimpleGroup ausente) la columna y el contador no dicen nada.
+  const groupsOn = data?.health?.groups?.status !== "absent", columns = groupsOn ? 7 : 6;
+  $("#players-group-col").hidden = !groupsOn;
+  $("#metric-groups-tile").hidden = !groupsOn;
   const needle = state.filter.trim().toLocaleLowerCase("es");
   const players = data?.players.filter((p) => !needle || [p.name, p.uid, p.steam64, p.group_name].join(" ").toLocaleLowerCase("es").includes(needle));
   setCount("#players-count", players?.length);
@@ -637,14 +641,14 @@ function renderPlayers() {
         esc(p.name || "Personaje sin identificar") + '<span class="sr-only"> · ' + esc(unidentifiedHint) + '</span>'}</td>
       <td class="mono steam-id">${identified ? steamProfileLink(p.steam64, "player-steam:" + key) : "Pendiente"}</td>
       <td>${connection(onlineOf(p))}</td>
-      <td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>
+      ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
       <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + timeTag(event.at) + "</span>" : ""}</td>
       <td class="mono" data-label="Posición">${esc(position(event?.position))}</td></tr>`;
   }).join("");
   const direct = !rows && !server && canOpenCard(needle) ?
-    '<tr><td class="empty" colspan="7">' + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
-  put($("#players-body"), rows || direct || empty(7, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
+    `<tr><td class="empty" colspan="${columns}">` + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
+  put($("#players-body"), rows || direct || empty(columns, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
 }
 const configLabels = {
   m_MaxGroupSize: "Miembros por grupo", m_BuildRadiusMeters: "Radio de construcción (m)",

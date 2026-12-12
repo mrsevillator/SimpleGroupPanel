@@ -23,7 +23,9 @@ del perfil. Una sola petición da nombre y foto (``fetch_steam_profile``); la
 URL solo se acepta si **entera** encaja con ``AVATAR_URL_RE``: ``https``, host
 real bajo ``*.steamstatic.com``, sin credenciales, puerto ni ``\`` y de como
 mucho 512 caracteres (``clean_avatar_url``). Se guarda en
-``users.avatar_url`` junto al nombre.
+``users.avatar_url`` junto al nombre y, desde el BRIEF v2.2, también en
+``steam_profiles`` para **cualquier** Steam64 (tenga o no cuenta en el panel):
+es lo que da nombre y foto a un jugador que solo aparece en una foto.
 
 El GET va solo a ``https://steamcommunity.com`` y **no sigue redirecciones**
 (NEON-R1 P1 #1). Un intento que **falla** (red, XML sin nombre) se reintenta a
@@ -110,6 +112,11 @@ RATE_LIMIT_COOLDOWN_SECONDS = 15 * 60.0
 
 #: Un `Retry-After` de más de 6 h no es «razonable»: se usa el de 15 min.
 MAX_RETRY_AFTER_SECONDS = 6 * 3600.0
+
+#: Tope de perfiles pedidos por lote (BRIEF v2.2 §2): una foto con mucha gente
+#: no dispara decenas de peticiones seguidas a Steam y come un 429. Lo que no
+#: entra se queda en el siguiente lote (los intentos ya hechos lo descartan).
+BATCH_LIMIT = 20
 
 USER_AGENT = "sgpanel/1.0 (+names)"
 
@@ -411,6 +418,38 @@ def due_for_attempt(
     return elapsed > (interval if ok else failed_interval)
 
 
+def due_steam64s(
+    steam64s: Iterable[str],
+    attempts: dict[str, tuple[float, bool]],
+    now: float,
+    *,
+    interval: float = ATTEMPT_INTERVAL_SECONDS,
+    failed_interval: float = FAILED_ATTEMPT_INTERVAL_SECONDS,
+) -> list[str]:
+    """Steam64 (sin repetidos, válidos) de los que toca preguntar, en su orden.
+
+    ``attempts`` es ``users.name_attempt_states``. Vale para **cualquier**
+    Steam64, tenga o no cuenta en el panel (BRIEF v2.2 §2: cuentas del panel,
+    jugadores de las fotos y el Steam64 de una ficha). Ya no importa si la ficha
+    tiene nombre: un éxito se refresca cada 24 h para que la foto no se quede
+    vieja (BRIEF H3 §2). El tope por lote lo pone ``SteamNameRefresher.refresh``.
+    """
+    out: list[str] = []
+    for steam64 in dict.fromkeys(str(value or "") for value in steam64s):
+        if not is_steam64(steam64):
+            continue
+        attempted_at, ok = attempts.get(steam64, (None, False))
+        if due_for_attempt(
+            attempted_at,
+            now,
+            ok=ok,
+            interval=interval,
+            failed_interval=failed_interval,
+        ):
+            out.append(steam64)
+    return out
+
+
 def due_records(
     records: Iterable[dict],
     attempts: dict[str, tuple[float, bool]],
@@ -425,21 +464,13 @@ def due_records(
     Ya no importa si la ficha tiene nombre: un éxito se refresca cada 24 h para
     que la foto no se quede vieja (BRIEF H3 §2).
     """
-    out: list[str] = []
-    for record in records:
-        steam64 = str(record.get("steam64") or "")
-        if not is_steam64(steam64):
-            continue
-        attempted_at, ok = attempts.get(steam64, (None, False))
-        if due_for_attempt(
-            attempted_at,
-            now,
-            ok=ok,
-            interval=interval,
-            failed_interval=failed_interval,
-        ):
-            out.append(steam64)
-    return out
+    return due_steam64s(
+        (str(record.get("steam64") or "") for record in records),
+        attempts,
+        now,
+        interval=interval,
+        failed_interval=failed_interval,
+    )
 
 
 def http_getter(state: object) -> HttpGet:
@@ -490,8 +521,15 @@ class SteamNameRefresher:
             return self._cooldown_until
 
     def refresh(self, steam64s: Sequence[str], now: float) -> list[str]:
-        """Lanza (sin esperar) un intento por cada Steam64. Devuelve los lanzados."""
+        """Lanza (sin esperar) un intento por cada Steam64. Devuelve los lanzados.
+
+        Como mucho ``BATCH_LIMIT`` por pasada (BRIEF v2.2 §2): una foto con
+        mucha gente no dispara decenas de peticiones seguidas. Lo que no entra
+        se queda para el siguiente lote, porque estos intentos ya quedan
+        anotados en ``steam_name_attempts``.
+        """
         wanted = [steam for steam in dict.fromkeys(steam64s) if is_steam64(steam)]
+        wanted = wanted[:BATCH_LIMIT]
         if not wanted:
             return []
         with self._lock:
@@ -607,6 +645,19 @@ def dayz_names_of(state: object) -> dict[str, str]:
     return names if isinstance(names, dict) else {}
 
 
+def attempt_states_of(db: Path) -> dict[str, tuple[float, bool]]:
+    """``steam64 -> (hora del último intento, acertó)``; ``{}`` sin las tablas.
+
+    Envoltorio tolerante de ``users.name_attempt_states`` para las rutas: una
+    BD sin ``steam_name_attempts`` (modo `password` o anterior a ``init``) no
+    es un error, es «no se sabe» (BRIEF v2.2 §2).
+    """
+    try:
+        return users.name_attempt_states(db)
+    except sqlite3.OperationalError:
+        return {}
+
+
 def steam_names_of(db: Path) -> dict[str, str]:
     """``steam64 -> nombre de Steam`` guardado por el login (``users.name``)."""
     try:
@@ -636,6 +687,7 @@ __all__ = [
     "ATTEMPT_INTERVAL_SECONDS",
     "AVATAR_HOST_SUFFIX",
     "AVATAR_TAG",
+    "BATCH_LIMIT",
     "DEFAULT_TIMEOUT",
     "FAILED_ATTEMPT_INTERVAL_SECONDS",
     "MAX_AVATAR_CHARS",
@@ -650,11 +702,13 @@ __all__ = [
     "SteamProfile",
     "SteamRateLimited",
     "avatars_of",
+    "attempt_states_of",
     "clean_avatar_url",
     "clean_name",
     "dayz_names_of",
     "due_for_attempt",
     "due_records",
+    "due_steam64s",
     "fetch_steam_name",
     "fetch_steam_profile",
     "http_get",

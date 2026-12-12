@@ -131,6 +131,8 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/map/image"),
     ("GET", "/api/servers/{server_id}/me/card"),
     ("GET", "/api/servers/{server_id}/players/{steam64}/cftools"),
+    # BRIEF v2.2: nombre y foto de Steam de cualquier jugador de ese servidor.
+    ("GET", "/api/servers/{server_id}/players/{steam64}/identity"),
     ("GET", "/api/servers/{server_id}/players/{steam64}/inventory"),
     ("GET", "/api/servers/{server_id}/priority"),
     ("GET", "/api/servers/{server_id}/server-events"),

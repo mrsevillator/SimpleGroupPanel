@@ -19,8 +19,9 @@ import asyncio
 import copy
 import datetime as dt
 import json
+import logging
 import math
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -53,6 +54,8 @@ from .store import _iso as snapshot_iso
 from .inventory import REFRESH_INTERVAL_SECONDS
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
 
 #: Detalle de las rutas 1.x que dependen de un servidor (texto del BRIEF).
 LEGACY_DETAIL = "use /api/servers/{id}/…"
@@ -276,6 +279,35 @@ def _fill_state(central: Any, server_id: str, snap: dict[str, Any]) -> dict[str,
     return state
 
 
+def _photo_steam64s(players: Any) -> list[str]:
+    """Steam64 de la lista de jugadores de una foto, en su orden (sin validar aquí)."""
+    out: list[str] = []
+    for player in players or []:
+        if not isinstance(player, dict):
+            continue
+        steam64 = str(player.get("steam64") or "")
+        if steam64:
+            out.append(steam64)
+    return out
+
+
+def _refresh_steam_profiles(request: Request, steam64s: Iterable[str], moment: float) -> None:
+    """Pide en segundo plano los perfiles de Steam que tocan (BRIEF v2.2 §2).
+
+    Los jugadores de la foto del servidor son candidatos además de las cuentas
+    del panel. Nunca espera a Steam ni puede romper la respuesta: el refresco
+    lanza el lote en un hilo y el tope por pasada lo pone él. Quien ya se
+    intentó (24 h tras un acierto, 1 h tras un fallo) no se vuelve a pedir.
+    """
+    try:
+        db_path = get_config(request).db_path
+        due = names.due_steam64s(steam64s, names.attempt_states_of(db_path), moment)
+        if due:
+            names.refresher_for(request.app.state, db_path).refresh(due, moment)
+    except Exception as exc:  # noqa: BLE001 - el perfil es un extra: el estado ya está servido
+        logger.warning("No se pudo lanzar el refresco de perfiles: %s", type(exc).__name__)
+
+
 @router.get("/api/servers/{server_id}/state")
 async def api_server_state(
     server_id: str,
@@ -296,6 +328,7 @@ async def api_server_state(
     if snap is None:
         raise HTTPException(404, "sin fotografía de ese servidor")
     state = _fill_state(central, server.id, snap)
+    _refresh_steam_profiles(request, _photo_steam64s(state.get("players")), now(request))
     if not principal.has("map.view"):
         strip_positions(state)
     return JSONResponse(state)
@@ -998,6 +1031,50 @@ def _entry_status(
             "comment": str(entry.get("comment") or "") if show_comment else None,
         }
     return None
+
+
+@router.get("/api/servers/{server_id}/players/{steam64}/identity")
+async def api_server_player_identity(
+    server_id: str,
+    steam64: str,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Nombre y foto de Steam de **cualquier** jugador (BRIEF v2.2 §4).
+
+    Misma política que `…/cftools`: el propio Steam64 sin `players.view` (200)
+    o `players.view` para el resto (403). `400` si el Steam64 no valida y `404`
+    si el servidor no existe.
+
+    `name` sigue la regla única de `names.resolve` (DayZ primero, si no Steam);
+    `dayz_name` sale de lo que el central ya tiene de **ese** servidor (fotos
+    del agente: lista de conectados y grupos), sin red. Lo que no se sabe va
+    como `""`, nunca inventado. Si no hay perfil o está caducado, se lanza el
+    refresco en segundo plano y se responde con lo que haya: esta ruta no
+    espera a Steam.
+    """
+    if not STEAM64_RE.fullmatch(steam64):
+        raise HTTPException(400, "Steam64 inválido")
+    server = _server_or_404(request, server_id)
+    own = str(principal.steam64 or "").strip()
+    is_own = bool(own) and steam64 == own
+    if not is_own and not principal.has("players.view"):
+        raise HTTPException(403, "permiso requerido: players.view")
+
+    central = _central(request)
+    moment = now(request)
+    profile = central.steam_profiles().get(steam64) or {}
+    _refresh_steam_profiles(request, [steam64], moment)
+    return JSONResponse(
+        {
+            "steam64": steam64,
+            **names.resolve(
+                central.dayz_name(server.id, steam64),
+                profile.get("name", ""),
+                profile.get("avatar_url", ""),
+            ),
+        }
+    )
 
 
 @router.get("/api/servers/{server_id}/players/{steam64}/cftools")

@@ -116,6 +116,18 @@ CREATE TABLE IF NOT EXISTS user_alts (
     PRIMARY KEY (steam64, alt_steam64),
     UNIQUE (alt_steam64)
 );
+
+-- Perfil público de **cualquier** Steam64, tenga o no cuenta en el panel
+-- (BRIEF v2.2 §1). `fetched_at` es la hora del último acierto: con
+-- `steam_name_attempts` se decide cuándo volver a preguntar (24 h tras un
+-- acierto, 1 h tras un fallo). Tabla aparte para no tocar la forma de `users`
+-- (§4 la fija): la ficha de un jugador de la foto también tiene nombre y foto.
+CREATE TABLE IF NOT EXISTS steam_profiles (
+    steam64    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    fetched_at REAL NOT NULL DEFAULT 0
+);
 """
 
 #: Columnas añadidas después de la primera versión de cada tabla (BRIEF H3).
@@ -316,6 +328,11 @@ def record_name_attempt(
     foto tal cual la dio Steam (``""`` si el perfil no trae ``<avatarMedium>``),
     de forma que un cambio de foto o su retirada se ven en el panel. Sin fila en
     ``users`` no hay nada que renombrar, pero el intento se registra igual.
+
+    BRIEF v2.2 §1: un acierto se guarda siempre en ``steam_profiles``, tenga o
+    no esa cuenta fila en ``users`` (es lo que da nombre y foto a un jugador de
+    la foto sin cuenta del panel). Si la tiene, ``users`` se sigue actualizando
+    como siempre. Un fallo no toca ninguna de las dos: lo último bueno se queda.
     """
     conn = audit.connect(db)
     try:
@@ -329,6 +346,19 @@ def record_name_attempt(
             cleaned = (name or "").strip()
             if cleaned:
                 conn.execute("UPDATE users SET name = ? WHERE steam64 = ?", (cleaned, steam64))
+                conn.execute(
+                    "INSERT INTO steam_profiles (steam64, name, avatar_url, fetched_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(steam64) DO UPDATE SET "
+                    "name = excluded.name, avatar_url = excluded.avatar_url, "
+                    "fetched_at = excluded.fetched_at",
+                    (
+                        steam64,
+                        cleaned,
+                        (avatar_url or "").strip(),
+                        float(now),
+                    ),
+                )
             conn.execute(
                 "UPDATE users SET avatar_url = ? WHERE steam64 = ?",
                 ((avatar_url or "").strip(), steam64),
@@ -336,6 +366,58 @@ def record_name_attempt(
         conn.commit()
     finally:
         conn.close()
+
+
+def steam_profile(db: Path, steam64: str) -> dict | None:
+    """Perfil de Steam guardado de un Steam64, o ``None`` si nunca se acertó.
+
+    Cualquier Steam64 vale, tenga o no cuenta en el panel (BRIEF v2.2 §1).
+    ``fetched_at`` es la hora del último acierto. En una BD sin la tabla, ``None``.
+    """
+    conn = audit.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT steam64, name, avatar_url, fetched_at FROM steam_profiles "
+            "WHERE steam64 = ?",
+            (str(steam64 or ""),),
+        ).fetchone()
+    except sqlite3.OperationalError:  # BD anterior a `steam_profiles`
+        return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {
+        "steam64": row["steam64"],
+        "name": row["name"],
+        "avatar_url": row["avatar_url"],
+        "fetched_at": float(row["fetched_at"]),
+    }
+
+
+def steam_profile_map(db: Path) -> dict[str, dict]:
+    """``steam64 -> {name, avatar_url, fetched_at}`` de todos los perfiles guardados.
+
+    Una sola lectura para el central (``Central.steam_profiles``). Sin la tabla
+    (BD anterior) o sin poder leerla, ``{}``.
+    """
+    conn = audit.connect(db)
+    try:
+        rows = conn.execute(
+            "SELECT steam64, name, avatar_url, fetched_at FROM steam_profiles"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+    return {
+        str(row["steam64"]): {
+            "name": str(row["name"] or ""),
+            "avatar_url": str(row["avatar_url"] or ""),
+            "fetched_at": float(row["fetched_at"]),
+        }
+        for row in rows
+    }
 
 
 def name_attempt_states(db: Path) -> dict[str, tuple[float, bool]]:

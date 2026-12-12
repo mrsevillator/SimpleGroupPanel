@@ -260,6 +260,35 @@
 
     <section id="tab-bans" class="view" role="tabpanel" aria-labelledby="nav-bans" hidden>
       <div class="view-title"><h1>Bans</h1></div>
+      <article id="cf-banlist" class="card" aria-labelledby="cf-banlist-title" hidden>
+        <div class="card-bar">
+          <h2 id="cf-banlist-title" tabindex="-1"><span data-icon="ban"></span>CFTools · lista maestra <span id="cf-ban-count" class="count">—</span></h2>
+          <span class="meta">Todos los servidores · Tiene prioridad sobre BattlEye</span>
+        </div>
+        <div id="cf-ban-status" class="notice" role="status">
+          <div>Cargando la lista de CFTools…</div>
+          <button type="button" class="button small" id="cf-ban-retry" hidden>Reintentar</button>
+        </div>
+        <div id="cf-ban-tools" hidden>
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar en la lista maestra</span>
+            <input id="cf-ban-search" type="search" placeholder="Nombre, Steam64, ID de CFTools o motivo" aria-controls="cf-ban-body"></label>
+          <div class="entry-filters" role="group" aria-label="Filtrar por duración">
+            <button type="button" data-filter="all" aria-pressed="true">Todos</button>
+            <button type="button" data-filter="permanent" aria-pressed="false">Permanentes</button>
+            <button type="button" data-filter="temporary" aria-pressed="false">Temporales</button>
+          </div>
+          <label class="meta" hidden><input id="cf-inactive" type="checkbox" aria-controls="cf-ban-body"> Mostrar también revocados y caducados (<span id="cf-inactive-count">0</span>)</label>
+          <span class="meta" id="cf-ban-results" role="status"></span>
+        </div>
+        <div class="table-wrap" hidden><table aria-labelledby="cf-banlist-title">
+          <thead><tr><th>Jugador</th><th>Motivo</th><th>Tiempo restante</th><th>Fecha del baneo</th><th><span class="sr-only">Acción</span></th></tr></thead>
+          <tbody id="cf-ban-body"></tbody>
+        </table></div>
+      </article>
+      <div id="be-scope" hidden>
+        <h2>BattlEye local · <span id="be-server"></span></h2>
+        <p class="meta">Archivo <code>bans.txt</code> de este servidor. Si el jugador sigue baneado en CFTools, volverá a ser bloqueado.</p>
+      </div>
       <p id="bans-status" class="notice error" role="status" hidden></p>
       <article class="card"><div class="card-bar"><h2><span data-icon="ban"></span>Por GUID <span id="guid-count" class="count">—</span></h2></div>
         <div class="table-wrap"><table aria-label="Bans por GUID"><thead><tr><th>Jugador / Steam64</th><th>GUID</th><th>Tiempo restante</th><th>Motivo</th><th><span class="sr-only">Acción</span></th></tr></thead>

@@ -40,7 +40,7 @@ from ..deps import (
 from ..routes.orders import actor_text
 from ..routes.state import me_payload, strip_positions
 from ..sources.serverlog import CATEGORIES
-from .cftools import BAN_ID_RE, CFTOOLS_ID_RE, CftoolsError, profile_url
+from .cftools import BAN_ID_RE, CFTOOLS_ID_RE, BanList, CftoolsError, profile_url
 from .commands import (
     BOT_ONLY_KINDS,
     INVENTORY_KINDS,
@@ -706,6 +706,56 @@ async def api_cftools_bans(
             "bans": bans,
             "unknown": False,
             "truncated": bool(truncated),
+        }
+    )
+
+
+@router.get("/api/cftools/banlist")
+async def api_cftools_banlist(
+    request: Request,
+    principal: Principal = Depends(require_perm("players.ban")),
+) -> JSONResponse:
+    """La lista de baneos **entera** de la banlist de CFTools (`players.ban`).
+
+    Va **antes** que `GET /api/cftools/{steam64}`, igual que la de `bans`: si
+    no, «banlist» entraría por el parámetro de ruta del perfil y sería un 400
+    «Steam64 inválido». Sin `banlist_id` no hay lista (`configured: false`).
+
+    Siempre 200 salvo los permisos y la espera de un 429 (503, como la ruta de
+    `bans`). Si CFTools falla, `unknown: true` con un `detail` corto y la lista
+    vacía: **nunca** «no hay baneos» (hoy el GET de bans contesta 500). La lista
+    entera se cachea 60 s en el cliente —también el fallo— y un baneo o un
+    desbaneo la invalidan.
+    """
+    central = _central(request)
+    client = central.cftools
+    if not client.knows_banlist():
+        return JSONResponse(
+            {"configured": False, "unknown": False, "truncated": False, "bans": []}
+        )
+    try:
+        snapshot = await _in_thread(client.list_all_bans, client.config.banlist_id)
+    except CftoolsError as exc:
+        _raise_if_waiting(exc)
+        # El cliente ya convierte cualquier otro fallo en `unknown`; esto es el
+        # cinturón por si algún día dejara de hacerlo: nunca una lista a secas.
+        snapshot = BanList([], bool(exc.too_large), exc.detail)
+    if snapshot.detail is not None:
+        return JSONResponse(
+            {
+                "configured": True,
+                "unknown": True,
+                "truncated": bool(snapshot.truncated),
+                "detail": snapshot.detail,
+                "bans": [],
+            }
+        )
+    return JSONResponse(
+        {
+            "configured": True,
+            "unknown": False,
+            "truncated": bool(snapshot.truncated),
+            "bans": _banlist_bans(snapshot.rows, central),
         }
     )
 
@@ -1408,9 +1458,10 @@ async def api_server_priority_remove(
 
 
 # -- 5. baneos: piezas compartidas ------------------------------------------
-# Las rutas `GET /api/cftools/bans` y `DELETE /api/cftools/bans/{ban_id}` se
-# registran **arriba**, antes de `GET /api/cftools/{steam64}` (si no, «bans»
-# entraría por el parámetro de ruta del perfil).
+# Las rutas `GET /api/cftools/bans`, `GET /api/cftools/banlist` y
+# `DELETE /api/cftools/bans/{ban_id}` se registran **arriba**, antes de
+# `GET /api/cftools/{steam64}` (si no, «bans» y «banlist» entrarían por el
+# parámetro de ruta del perfil).
 
 
 def _public_ban(row: dict[str, Any]) -> dict[str, Any]:
@@ -1422,6 +1473,62 @@ def _public_ban(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at"),
         "active": row.get("active") is True,
     }
+
+
+def _ban_order(row: dict[str, Any]) -> tuple[int, int, float, str]:
+    """Orden de la lista entera: activos primero y, dentro, el más reciente.
+
+    Sin `created_at` legible, la fila va al final; el `ban_id` cierra el empate
+    para que dos lecturas den siempre el mismo orden.
+    """
+    created = _epoch_of(row.get("created_at"))
+    return (
+        0 if row.get("active") is True else 1,
+        1 if created is None else 0,
+        -float(created or 0.0),
+        str(row.get("ban_id") or ""),
+    )
+
+
+def _banlist_item(row: dict[str, Any], known: dict[str, str]) -> dict[str, Any]:
+    """Un ban de la lista entera con la forma del contrato (BRIEF v2.2).
+
+    `cftools_id` es el `identifier` interno, solo si tiene la forma de CFTools;
+    `steam64` y `name` salen de la propia fila y, el nombre, de lo que el
+    central ya sepa de ese Steam64 (`known`). Nada de red por ban.
+    """
+    steam64 = str(row.get("steam64") or "").strip()
+    if not STEAM64_RE.fullmatch(steam64):
+        steam64 = ""
+    cftools_id = str(row.get("identifier") or "")
+    name = names.clean_name(row.get("name")) or (
+        names.clean_name(known.get(steam64)) if steam64 else ""
+    )
+    return {
+        "ban_id": str(row.get("ban_id") or ""),
+        "cftools_id": cftools_id if CFTOOLS_ID_RE.fullmatch(cftools_id) else None,
+        "steam64": steam64 or None,
+        "name": name or None,
+        "reason": str(row.get("reason") or ""),
+        "created_at": row.get("created_at"),
+        "expires_at": row.get("expires_at"),
+        "active": row.get("active") is True,
+    }
+
+
+def _banlist_bans(rows: list[dict[str, Any]], central: Any) -> list[dict[str, Any]]:
+    """Filas de la lista entera, ordenadas y con la forma pública.
+
+    `_known_names` (usuarios y últimas fotos) solo se lee si alguna fila trae
+    Steam64 y no trae nombre: es una lectura local, sin red.
+    """
+    ordered = sorted(rows, key=_ban_order)
+    needs_names = any(
+        row.get("steam64") and not names.clean_name(row.get("name"))
+        for row in ordered
+    )
+    known = _known_names(central) if needs_names else {}
+    return [_banlist_item(row, known) for row in ordered]
 
 
 # -- mapa --------------------------------------------------------------------

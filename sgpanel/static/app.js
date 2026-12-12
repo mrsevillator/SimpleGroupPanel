@@ -99,6 +99,8 @@ function renderServers() {
   const select = $("#server-select");
   put(select, servers.map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.id)}</option>`).join(""));
   select.value = server.id;
+  $("#be-scope").hidden = false;
+  $("#be-server").textContent = server.name || server.id;
   setCount("#server-count", servers.length);
   const status = (s) => `<span class="server-status ${esc(s.status)}">${esc(serverStatuses[s.status])}</span>`;
   const online = (n) => n == null ? "Sin recuento" : reading(n) + (n === 1 ? " jugador" : " jugadores");
@@ -307,18 +309,24 @@ function icon(name) {
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
-function steamAvatar(value) {
-  if (typeof value === "string" && value) {
-    try {
-      const url = new URL(value);
-      if (url.protocol === "https:" && /^(?:[a-z0-9-]+\.)+steamstatic\.com$/i.test(url.hostname) && !url.username && !url.password && !url.port) {
-        // El panel no descarga recursos de terceros. La foto sigue disponible a petición.
-        return `<a class="steam-avatar" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer" aria-label="Abrir avatar en Steam" title="Abrir avatar en Steam">${icon("user")}</a>`;
-      }
-    } catch { /* Una URL inválida conserva el icono local. */ }
-  }
-  return `<span class="steam-avatar" aria-hidden="true">${icon("user")}</span>`;
+const failedAvatars = new Set();
+function steamAvatar(value, emblem = false) {
+  // Comprobar la URL original: new URL normaliza incluso un puerto :443 explícito.
+  const valid = typeof value === "string" && /^https:\/\/(?:[a-z0-9-]+\.)+steamstatic\.com\/[^\s\\"'<>\x00-\x1f\x7f]+$/i.test(value);
+  const size = emblem ? 48 : 26;
+  const photo = valid && !failedAvatars.has(value) ? `<img src="${esc(value)}" alt="" width="${size}" height="${size}" loading="lazy" referrerpolicy="no-referrer">` : "";
+  return `<span class="steam-avatar${emblem ? " character-emblem" : ""}" aria-hidden="true">${icon("user")}${photo}</span>`;
 }
+document.addEventListener("error", (event) => {
+  const image = event.target;
+  if (!image.matches?.(".steam-avatar > img")) return;
+  failedAvatars.add(image.getAttribute("src"));
+  if (failedAvatars.size > 128) failedAvatars.delete(failedAvatars.values().next().value);
+  image.remove();
+}, true);
+document.addEventListener("load", (event) => {
+  if (event.target.matches?.(".steam-avatar > img")) event.target.classList.add("loaded");
+}, true);
 function accountCell(avatar, name, detail) {
   return `<div class="account-cell">${steamAvatar(avatar)}<div>${name}<span class="secondary mono">${detail}</span></div></div>`;
 }
@@ -410,7 +418,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
     (method === "DELETE" && /^\/api\/(?:servers\/[^/]+\/(?:whitelist|priority)|cftools\/bans)\/[^/]+$/.test(path))
   )) return;
   const payload = await response.json().catch(() => null);
-  const optionalProfile = method === "GET" && /^\/api\/servers\/[^/]+\/players\/\d+\/cftools$/.test(path);
+  const optionalProfile = method === "GET" && /^\/api\/servers\/[^/]+\/players\/\d+\/(?:cftools|identity)$/.test(path);
   const centralInventory = server && /^\/api\/servers\/[^/]+\/players\/\d+\/inventory(?:\/snapshot)?$/.test(path);
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
   // El POST puede contestar 202 solo con command_id, o 200 con el resultado del agente.
@@ -857,6 +865,113 @@ function renderAudit(entries) {
       <td class="mono">${actor}<span class="secondary">${esc(provenance)}</span></td><td class="mono">${linkedPlayers(e.target || "—", "target:" + e.id)}</td><td>${badge(...result)}</td><td>${linkedPlayers(detail || "—", "audit-detail:" + e.id)}</td></tr>`;
   }).join("") || empty(6, "Sin entradas de auditoría."));
 }
+// La lista es global. Ni el cambio de servidor ni una orden de RCon pendiente
+// invalidan esta lectura. Un cambio confirmado en CFTools sí la invalida.
+const masterBans = { data: null, controller: null, nextRead: 0, filter: "all" };
+function masterBanRow(ban) {
+  const { steam64, cftools_id, ban_id, expires_at } = ban;
+  const key = "master:" + ban_id, name = ban.name || "Sin nombre";
+  const steam = validSteam(steam64);
+  const player = steam ? playerLink(steam64, name, key) : /^[0-9a-f]{24}$/.test(cftools_id) ?
+    `<a class="row-link" href="https://app.cftools.cloud/profile/${cftools_id}" target="_blank" rel="noopener noreferrer" data-focus="${esc(key)}">${esc(name)}${icon("external")}<span class="sr-only"> (CFTools, nueva pestaña)</span></a>` : esc(name);
+  const minutes = Math.ceil((cfTimestamp(expires_at) - Date.now()) / 60000);
+  const remaining = !ban.active ? badge("Inactivo") : expires_at == null ? badge("Permanente", "warn") :
+    Number.isFinite(minutes) ? duration(Math.max(0, minutes)) : "—";
+  const account = steam ? steamProfileLink(steam64, key + ":steam") : cftools_id ? "CFTools · " + esc(cftools_id) : "—";
+  const copy = !steam && cftools_id ? `<button type="button" class="button small" data-copy-id="${esc(cftools_id)}" data-focus="${esc(key)}:copy" aria-label="Copiar ID de CFTools de ${esc(name)}">Copiar ID</button>` : "";
+  return `<tr${ban.active ? "" : ' class="ban-inactive"'}><td>${player}<span class="secondary mono">${account}</span></td>
+    <td>${esc(ban.reason || "Sin motivo indicado")}</td><td>${remaining}</td><td>${cfTime(ban.created_at)}</td>
+    <td><div class="actions">${copy}${revokeButton(ban, "master:")}</div></td></tr>`;
+}
+function renderMasterRows() {
+  const { data, filter } = masterBans;
+  const body = $("#cf-ban-body"), toggle = $("#cf-inactive");
+  const bans = data?.bans || [], active = bans.filter((ban) => ban.active);
+  const inactive = bans.length - active.length;
+  const visible = toggle.checked ? bans : active;
+  const term = $("#cf-ban-search").value.toLocaleLowerCase().trim();
+  const matches = visible.filter((ban) =>
+    (filter === "all" || (ban.expires_at == null ? "permanent" : "temporary") === filter) &&
+    [ban.name || "Sin nombre", ban.steam64, ban.cftools_id, ban.reason].some((value) => String(value ?? "").toLocaleLowerCase().includes(term)));
+  $("#cf-ban-count").textContent = data ? number.format(active.length) + (active.length === 1 ? " activo" : " activos") : "—";
+  $("#cf-ban-tools").hidden = !bans.length;
+  setCount("#cf-inactive-count", inactive);
+  toggle.parentElement.hidden = !inactive;
+  for (const button of $$("#cf-ban-tools [data-filter]")) button.setAttribute("aria-pressed", String(filter === button.dataset.filter));
+  $("#cf-ban-results").textContent = number.format(matches.length) + " de " + number.format(visible.length);
+  let rows = matches.map(masterBanRow).join("");
+  if (!rows && visible.length) rows = empty(5, "Sin coincidencias.");
+  if (!rows && data && $("#cf-ban-status").hidden) rows = empty(5, inactive ? "Sin baneos activos en CFTools." : "Sin baneos en CFTools.");
+  body.closest(".table-wrap").hidden = !rows;
+  put(body, rows);
+}
+function renderMasterBans(data, error) {
+  const card = $("#cf-banlist"), status = $("#cf-ban-status");
+  const hadFocus = card.contains(document.activeElement);
+  const stale = error && masterBans.data && transientCfError(error);
+  if (!stale) masterBans.data = data?.configured && data.unknown === false && Array.isArray(data.bans) ? data : null;
+  let message = "", detail = "", hint = "", tone = "", retry = false;
+  if (error) {
+    const wait = error.status === 429 || error.message === "CFTools pide esperar";
+    message = wait ? "CFTools pide esperar. Vuelve a intentarlo en unos instantes." : cfError(error);
+    if (stale) message = "Sin actualizar · " + message;
+    tone = wait || stale ? "warn" : "error";
+    retry = true;
+  } else if (data?.configured === false) {
+    message = "No hay lista de baneos de CFTools configurada en el central.";
+  } else if (!masterBans.data) {
+    message = "CFTools no devuelve la lista de baneos ahora mismo.";
+    detail = (data?.detail || "").replace(/^CFTools no devuelve la lista de baneos ahora mismo[. …]*/i, "");
+    hint = "El fallo de la consulta no modifica los baneos de CFTools. Para comprobar un jugador, abre su ficha o búscalo en CFTools.";
+    tone = "warn";
+    retry = true;
+  }
+  if (data?.truncated || masterBans.data?.truncated) {
+    message += (message ? " " : "") + "La lista de CFTools está incompleta.";
+    hint ||= "Algunos baneos pueden no aparecer aquí. Comprueba el jugador concreto desde su ficha.";
+    tone ||= "warn";
+  }
+  status.className = "notice " + tone;
+  put(status.firstElementChild, `<strong>${esc(message)}</strong>${detail ? ` <small>${esc(detail)}</small>` : ""}${hint ? `<p>${esc(hint)}</p>` : ""}`);
+  $("#cf-ban-retry").hidden = !retry;
+  status.hidden = !message;
+  renderMasterRows();
+  if (hadFocus && (!card.contains(document.activeElement) || !document.activeElement.getClientRects().length)) {
+    recoverFocus($("#cf-banlist-title"));
+  }
+}
+function masterBansBusy(busy) {
+  const retry = $("#cf-ban-retry");
+  if (busy) $("#cf-banlist").setAttribute("aria-busy", "true");
+  else $("#cf-banlist").removeAttribute("aria-busy");
+  retry.setAttribute("aria-disabled", String(busy));
+  retry.textContent = busy ? "Cargando…" : "Reintentar";
+}
+function invalidateMasterBans() {
+  masterBans.controller?.abort();
+  masterBans.controller = null;
+  masterBans.nextRead = 0;
+  masterBansBusy(false);
+  if (state.tab === "bans") loadMasterBans(true);
+}
+async function loadMasterBans(force = false) {
+  if (!server || !has("players.ban") || masterBans.controller || (!force && performance.now() < masterBans.nextRead)) return;
+  const controller = masterBans.controller = new AbortController();
+  $("#cf-banlist").hidden = false;
+  masterBansBusy(true);
+  try {
+    const data = await request("/api/cftools/banlist", undefined, "GET", controller.signal);
+    if (!controller.signal.aborted) renderMasterBans(data);
+  } catch (error) {
+    if (!controller.signal.aborted) renderMasterBans(null, error);
+  } finally {
+    if (!controller.signal.aborted) {
+      masterBans.controller = null;
+      masterBans.nextRead = performance.now() + CF_POLL_MS;
+      masterBansBusy(false);
+    }
+  }
+}
 function renderBans(data, error) {
   state.bans = data;
   state.bansRcon = data ? true : error?.status === 503 ? false : null;
@@ -1107,13 +1222,21 @@ function cftoolsButton(steam) {
   return state.me.cftools === true && validSteam(steam) ?
     `<button type="button" class="button small" data-cftools="${esc(steam)}" data-focus="cftools:${esc(steam)}" aria-label="Abrir perfil de CFTools en otra pestaña">CFTools${icon("external")}</button>` : "";
 }
-function characterHero(steam, name, badges, account) {
+function characterName(steam, ...names) {
+  return names.find((name) => name && name !== steam && name !== "Sin nombre") || "Sin nombre";
+}
+function profileSteam(steam, focus) {
+  const copy = validSteam(steam) ? `<button type="button" class="button small" data-copy-id="${esc(steam)}" data-focus="${esc(focus)}:copy" aria-label="Copiar Steam64">Copiar</button>` : "";
+  return `<div class="profile-steam">${steamProfileLink(steam, focus)}${copy}</div>`;
+}
+function characterHero(steam, name, badges, account, avatar, steamName) {
   const label = account && (account.alt ? "Cuenta alternativa" : "Cuenta principal");
   const emptyAccount = account && !account.player;
   const shortcut = cftoolsButton(steam);
-  return `<div class="character-hero"><span class="character-emblem">${icon("user")}</span><div>
-    ${account?.player ? '<p class="meta">' + label + "</p>" : ""}<h2${account ? "" : ' id="detail-title"'}>${emptyAccount ? label : esc(name || "Sin nombre")}</h2>
-    <p class="mono">${steamProfileLink(steam, "card-steam:" + steam)}</p>
+  return `<div class="character-hero">${steamAvatar(avatar || account?.avatar_url, true)}<div>
+    ${account ? '<p class="meta">' + label + "</p>" : ""}<h2${account ? "" : ' id="detail-title"'}>${esc(characterName(steam, name, account?.name, account?.steam_name))}</h2>
+    ${profileSteam(steam, "card-steam:" + steam)}
+    ${steamName && steamName !== name && steamName !== steam ? `<p class="meta">Steam · ${esc(steamName)}</p>` : ""}
     ${emptyAccount ? '<p class="muted">No tienes personaje en este servidor todavía</p>' : ""}
     <div class="character-badges">${badges}${shortcut}</div></div></div>` +
     (shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : "");
@@ -1122,7 +1245,7 @@ function characterOverview(card, account) {
   if (!card) return characterHero(account.steam64, "", "", account);
   const alive = card.alive == null ? badge("Vida · No disponible") : card.alive ? badge("Vivo", "good") : badge("Muerto", "bad");
   const online = card.online == null ? badge("Conexión · No disponible") : connection(card.online);
-  return characterHero(account?.steam64 || card.steam64, card.name, alive + online, account) +
+  return characterHero(account?.steam64 || card.steam64, card.name || card.steam_name, alive + online, account, card.avatar_url) +
     '<p class="uid-line">UID de DayZ <span class="mono">' + esc(card.uid || unavailable) + "</span></p>";
 }
 // Estadísticas del servidor. Una cifra ausente y un cero se presentan de forma distinta.
@@ -1150,10 +1273,13 @@ function played(seconds) {
 function metres(value) { return reading(value, (m) => number.format(m) + " m"); }
 const unknownBan = "Estado de baneo desconocido (CFTools no responde)";
 const unknownAccountBan = "Estado de baneo desconocido: CFTools aún no conoce esta cuenta (se registra al entrar en un servidor con CFTools)";
-function banLine(ban, canRevoke) {
+function revokeButton(ban, prefix = "") {
   const id = ban.ban_id;
-  const revoke = canRevoke && ban.active === true && typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id) ?
-    `<button type="button" class="button small danger" data-revoke="${esc(id)}" data-focus="revoke:${esc(id)}" aria-haspopup="dialog">Revocar</button>` : "";
+  return has("players.ban") && ban.active === true && typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id) ?
+    `<button type="button" class="button small danger" data-revoke="${esc(id)}" data-focus="${prefix}revoke:${esc(id)}" aria-haspopup="dialog">Revocar</button>` : "";
+}
+function banLine(ban, canRevoke) {
+  const revoke = canRevoke ? revokeButton(ban) : "";
   return `<span><b>${esc(ban.reason || "Sin motivo indicado")}</b> · ${expiry(ban.expires_at)}</span>${revoke}`;
 }
 function showPlayerStatus(view, overview, history) {
@@ -1311,10 +1437,21 @@ function playerStats(s, view, detail) {
 }
 function clearCftools(node) {
   node.profile?.controller.abort();
+  node.profile?.identityController?.abort();
   node.profile = null;
   put(node, "");
 }
-// La foto cambia cada 15 s. Conservar los controles y cancelar ambas lecturas al cambiar de ficha.
+// La identidad se pide una vez por ficha, al margen del sondeo de CFTools.
+async function loadIdentity(profile, selected) {
+  profile.identityController = new AbortController();
+  const { signal } = profile.identityController;
+  let identity;
+  try { identity = await request(playerPath(profile.steam, "identity"), undefined, "GET", signal); }
+  catch { return; }
+  if (signal.aborted || selected !== state.selected || identity.steam64 !== selected.id) return;
+  selected.identity = identity;
+  renderDetail();
+}
 function mountCftools(node, overview, steam) {
   if (!validSteam(steam) || !node.isConnected) return;
   const path = playerPath(steam, "cftools");
@@ -1322,6 +1459,7 @@ function mountCftools(node, overview, steam) {
     clearCftools(node);
     put(node, '<div class="cf-bans"></div><div class="cf-results"><p class="cf-loading meta" role="status">Cargando estadísticas…</p></div>');
     node.profile = { path, steam, nextRead: 0, bans: [], order: "kills", expanded: false };
+    if (overview.id === "detail-overview") loadIdentity(node.profile, state.selected);
   }
   const view = node.profile, history = node.querySelector(".cf-bans"), results = node.querySelector(".cf-results");
   const showStatus = () => showPlayerStatus(view, overview, history);
@@ -1460,7 +1598,7 @@ function snapshotProfile(player, account) {
   const steam = account?.steam64 || player.steam64;
   const focus = (account ? "account:" : "player:") + steam;
   const label = account ? account.alt ? "Cuenta alternativa" : "Cuenta principal" : "Jugador";
-  const name = player.name || player.dayz_name || "Sin nombre";
+  const name = characterName(steam, player.name, player.dayz_name, player.steam_name);
   const life = player.alive == null ? "" : player.alive ? badge("Vivo", "good") : badge("Muerto", "bad");
   const role = Object.hasOwn(roleNames, player.role) ? roleNames[player.role] : player.role;
   const group = [role, player.group_name].filter(Boolean).join(" de ");
@@ -1479,8 +1617,10 @@ function snapshotProfile(player, account) {
   return `<div class="profile-card">
     <header class="profile-portrait${name.length > 9 ? " long-name" : ""}">
       <svg viewBox="0 0 1000 260" preserveAspectRatio="xMaxYMid slice" aria-hidden="true"><use href="#woodland"/></svg>
+      ${steamAvatar(player.avatar_url || account?.avatar_url, true)}
       <div><span class="profile-label">${label}</span>
         <div class="profile-name"><h2${account ? "" : ' id="detail-title"'}>${esc(name)}</h2>${life}</div>
+        ${profileSteam(steam, focus + "-link")}
         ${group ? `<p>${icon("layers")}${esc(group)}</p>` : ""}</div>
     </header>
     <div class="profile-facts">
@@ -1490,8 +1630,7 @@ function snapshotProfile(player, account) {
       <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
     </div>
     <div class="cf-status" role="status"></div>
-    <div class="profile-footer"><div>${icon("user")}<span>${player.steam_name ? `Nombre en Steam · <b>${esc(player.steam_name)}</b>` :
-      `Steam64 · ${steamProfileLink(steam, focus + "-link")}`}</span>${shortcut}</div>${profileData(player, steam, focus)}</div>
+    <div class="profile-footer"><div>${player.steam_name ? `${icon("user")}<span>Nombre en Steam · <b>${esc(player.steam_name)}</b></span>` : ""}${shortcut}</div>${profileData(player, steam, focus)}</div>
   </div>${shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : ""}
   ${actions ? `<div class="actions character-actions">${actions}</div>` : ""}`;
 }
@@ -1506,7 +1645,7 @@ function emptyProfile(account) {
   // `hidden` (p. ej. "sin permiso") solo llega en una alternativa declarada sin
   // `players.view`: la ficha no puede enseñar sus datos de juego.
   const note = account.hidden ? "Datos ocultos: " + esc(account.hidden) : "Sin personaje en este servidor";
-  return `<div class="profile-strip"><span>${icon("user")}</span><div>
+  return `<div class="profile-strip">${steamAvatar(account.avatar_url, true)}<div>
     <h2>${account.alt ? "Cuenta alternativa" : "Cuenta principal"}</h2><p>${note}</p></div>
     ${steamProfileLink(account.steam64, "card-steam:" + account.steam64)}${shortcut}</div><div class="cf-status" role="status"></div>` +
     (shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : "");
@@ -1554,13 +1693,19 @@ function renderDetail() {
   $("#detail").classList.toggle("character-drawer", kind !== "group");
   $("#player-sections").hidden = !card && !centralPlayer;
   if (centralPlayer) {
-    if (card) renderProfile($("#detail-overview"), card);
+    const { identity, entry } = selected;
+    if (card) renderProfile($("#detail-overview"), {
+      ...card,
+      name: characterName(id, card.dayz_name, identity?.dayz_name, card.name, identity?.name, card.steam_name, identity?.steam_name),
+      steam_name: card.steam_name || identity?.steam_name,
+      avatar_url: card.avatar_url || identity?.avatar_url,
+    });
     else {
       // Historial y chat pueden sobrevivir a la foto. Las listas usan el Steam64,
       // pero se sigue necesitando la foto para las acciones del agente.
-      const entry = selected.entry;
       const shortcuts = entryShortcuts(id);
-      put($("#detail-overview"), characterHero(id, entry?.name || selected.name, "") +
+      const name = characterName(id, identity?.dayz_name, identity?.name, identity?.steam_name, entry?.name, selected.name);
+      put($("#detail-overview"), characterHero(id, name, "", null, identity?.avatar_url, identity?.steam_name) +
         '<p class="notice">No hay una ficha actual para este Steam64 en este servidor.</p><div class="cf-status" role="status"></div>' +
         (entry ? facts([["UID de DayZ", entry.uid || unavailable, true], ["Evento", entry.text],
           ["Fecha", cardDate(entry.t)], ["Posición", position(entry.pos), true]]) : "") +
@@ -2811,6 +2956,7 @@ async function submitAction(event) {
       result = { message: "CFTools no respondía: baneado solo en el servidor" + reason +
         "\nNo se ha registrado en CFTools ni en otros servidores de la red.", tone: "warn" };
     } else if (spec.banSteam && result.ok === true && result.via === "cftools") {
+      invalidateMasterBans();
       result = { message: "Baneo confirmado en CFTools." };
     } else if (spec.server && !spec.direct) {
       const completed = await commandResult(spec.server, result);
@@ -2935,15 +3081,31 @@ function removeEntry(list, opener) {
   }, opener);
 }
 function revokeBan(opener) {
-  const steam = state.selected?.id, id = opener.dataset.revoke;
-  if (!has("players.ban") || !validSteam(steam) || !id) return;
+  const id = opener.dataset.revoke, fromList = opener.closest("#cf-banlist");
+  const ban = fromList && masterBans.data?.bans?.find((item) => item.ban_id === id && item.active);
+  const steam = fromList ? ban?.steam64 : state.selected?.id;
+  if (!has("players.ban") || !id || (fromList ? !ban : !validSteam(steam))) return;
+  const account = steam || ban?.cftools_id;
+  const name = fromList ? ban.name : $("#detail-title")?.textContent;
+  const named = name && name !== "Sin nombre" && name !== account;
+  const target = named ? name + (account ? ` (${account})` : "") : account;
+  const reason = ban ? ban.reason || "Sin motivo indicado" : opener.closest("li, .cf-banned").querySelector("b").textContent;
   openAction({
     direct: true, title: "Revocar baneo de CFTools", submit: "Revocar",
-    description: `Se revocará el baneo de la cuenta ${steam} en CFTools.`,
-    fields: `<p>${esc(opener.closest("li, .cf-banned").querySelector("b").textContent)}</p><p class="meta">ID · ${esc(id)}</p>`,
+    description: (target ? `Se revocará el baneo de ${target} en CFTools.` : "Se revocará este baneo en CFTools.") +
+      " El cambio se aplica a todos los servidores.",
+    returnFocus: fromList && $("#cf-banlist-title"),
+    fields: `<p>${esc(reason)}</p><p class="meta">ID · ${esc(id)}</p>`,
     run: async () => {
       await request("/api/cftools/bans/" + encodeURIComponent(id), undefined, "DELETE");
-      refreshCftools(steam);
+      // Si falla la relectura, la copia conservada ya debe reflejar la revocación confirmada.
+      const cached = masterBans.data?.bans?.find((item) => item.ban_id === id);
+      if (cached) {
+        cached.active = false;
+        renderMasterRows();
+      }
+      if (validSteam(steam)) refreshCftools(steam);
+      invalidateMasterBans();
       return { message: "Baneo revocado en CFTools." };
     },
   }, opener);
@@ -4504,6 +4666,7 @@ async function loadView(name, force = false) {
   if (name === "self" && !server) return;
   const panel = $("#tab-" + name);
   if (server?.status === "unknown" && name === "map") return;
+  if (name === "bans") loadMasterBans(force);
   // GET bans envía una orden en el central. Una actualización no debe duplicarla.
   if (server && name === "bans" && panel.hasAttribute("aria-busy")) return;
   const poll = cfPolling[name];
@@ -4781,6 +4944,15 @@ function setupConsole() {
 }
 function setup() {
   $("#entry-lists").addEventListener("click", cftoolsAction);
+  $("#cf-ban-body").addEventListener("click", cftoolsAction);
+  $("#cf-inactive").addEventListener("change", renderMasterRows);
+  $("#cf-ban-search").addEventListener("input", renderMasterRows);
+  $("#cf-ban-tools .entry-filters").addEventListener("click", (event) => {
+    if (!event.target.dataset.filter) return;
+    masterBans.filter = event.target.dataset.filter;
+    renderMasterRows();
+  });
+  $("#cf-ban-retry").addEventListener("click", () => loadMasterBans(true));
   $("#detail-body").addEventListener("click", cftoolsAction);
   $("#server-select").addEventListener("change", (event) => selectServer(event.target.value));
   const toggle = $("#server-toggle");

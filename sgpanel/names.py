@@ -226,7 +226,8 @@ def http_get(url: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:
     3xx no se sigue y se propaga como ``HTTPError`` (fallo del intento).
     """
     _validate_profile_url(url)
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    # Sin `Accept`, Steam contesta 429 a menudo (medido: 4 de 7 sin él, 0 de 5 con él).
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/xml, */*"})
     with _build_opener().open(request, timeout=timeout) as response:
         status = int(getattr(response, "status", 200) or 200)
         if 300 <= status < 400:  # defensa si un handler no lanzara el HTTPError

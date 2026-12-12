@@ -664,6 +664,32 @@ def test_http_get_solo_acepta_https_en_steamcommunity(url: str, monkeypatch: pyt
         names.http_get(url)
 
 
+def test_http_get_envia_accept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sin cabecera `Accept`, Steam responde 429 a menudo: se envía siempre."""
+    sent: list[urllib.request.Request] = []
+
+    class _Response:
+        status = 200
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return b"<profile/>"
+
+    class _Opener:
+        def open(self, request: urllib.request.Request, timeout: float = 0) -> _Response:
+            sent.append(request)
+            return _Response()
+
+    monkeypatch.setattr(names, "_build_opener", lambda: _Opener())
+    names.http_get(f"https://steamcommunity.com/profiles/{STEAM64}/?xml=1")
+    assert sent and sent[0].get_header("Accept")
+
+
 # -- P1 #2: la foto solo es una URL completa y válida de steamstatic ---------
 
 

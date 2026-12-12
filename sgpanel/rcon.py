@@ -204,7 +204,9 @@ class RconClient:
         self.password = password or ""
         self.timeout = max(0.1, float(timeout))
         self._sock: socket.socket | None = None
-        self._seq = 0
+        # BattlEye numera los comandos de cada sesión desde 0 e ignora una sesión
+        # cuyo primer comando no lleva el 0: -1 hace que el primero sea 0.
+        self._seq = -1
         self.messages: list[str] = []
 
     # -- ciclo de vida ----------------------------------------------------
@@ -231,6 +233,7 @@ class RconClient:
             raise RconError(f"no se puede crear el socket UDP: {exc}") from exc
         sock.settimeout(min(0.5, self.timeout))
         self._sock = sock
+        self._seq = -1  # sesión nueva: el primer comando vuelve a llevar el 0
         deadline = time.monotonic() + self.timeout
         last_error = "sin respuesta"
         while time.monotonic() < deadline:
@@ -257,7 +260,7 @@ class RconClient:
 
     # -- comandos ---------------------------------------------------------
     def _next_seq(self) -> int:
-        self._seq = (self._seq % 255) + 1
+        self._seq = (self._seq + 1) % 256
         return self._seq
 
     def _send(self, packet_type: int, payload: bytes) -> None:

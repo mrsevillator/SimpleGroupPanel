@@ -466,7 +466,18 @@ function whenJoined(ms) { return ms == null ? "—" : age(ms / 1000) + " desde e
 function badge(label, tone = "") { return `<span class="badge ${tone}">${esc(label)}</span>`; }
 const unidentifiedHint = "No se puede abrir la ficha sin un Steam64 válido.";
 function connection(online) { return online == null ? badge("Sin confirmar", "warn") : online ? badge("En línea", "good") : badge("Desconectado"); }
-function onlineOf(player) { return state.data?.health.rcon.ok && player.steam64 ? player.online : null; }
+// Quién está conectado lo decide el agente (`online_source`): `players.json` de
+// StorageLogger, RCon o solo el total del latido. Un agente viejo sin ese campo
+// sigue dependiendo de RCon.
+function onlineListKnown(health = state.data?.health) {
+  if (!health) return false;
+  const source = health.online_source;
+  return source === "slplayers" || (source !== "heartbeat" && !!health.rcon?.ok);
+}
+function onlineCountKnown(health = state.data?.health) {
+  return !!health && (!!health.online_source || !!health.rcon?.ok);
+}
+function onlineOf(player) { return onlineListKnown() && player.steam64 ? player.online : null; }
 function empty(columns, message, error = false) { return `<tr><td class="empty${error ? " error-text" : ""}" colspan="${columns}">${icon(error ? "alert" : "inbox")}${esc(message)}</td></tr>`; }
 function facts(items) {
   return '<dl class="facts">' + items.map(([label, value, mono, render = esc]) =>
@@ -610,7 +621,7 @@ function indexPlayers() {
 }
 function renderPlayers() {
   const data = state.data;
-  setCount("#metric-online", data?.health.rcon.ok ? data.counts.online : null);
+  setCount("#metric-online", onlineCountKnown(data?.health) ? data.counts.online : null);
   setCount("#metric-players", data?.counts.players);
   setCount("#metric-groups", data?.counts.groups);
   const needle = state.filter.trim().toLocaleLowerCase("es");
@@ -653,7 +664,7 @@ function renderGroups() {
     return `<tr data-group="${esc(g.id)}">
     <td><button class="row-link" data-focus="group:${esc(g.id)}">${esc(g.name || g.id)}</button><span class="secondary">${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span></td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
-    <td class="num">${esc(g.member_count)}</td><td class="num">${state.data.health.rcon.ok ? esc(g.members_online) : "—"}</td>
+    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
     <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(position(g.flag_position))}</td></tr>`;
   }).join("");

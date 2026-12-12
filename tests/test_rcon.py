@@ -94,6 +94,7 @@ class ScriptedRconServer:
         self.bodies = bodies
         self.gap = gap
         self.commands: list[str] = []
+        self.seqs: list[int] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("127.0.0.1", 0))
         self._sock.settimeout(0.05)
@@ -126,6 +127,7 @@ class ScriptedRconServer:
                 ok = payload == self.PASSWORD.encode()
                 self._sock.sendto(rcon.build_packet(rcon.type_login, b"\x01" if ok else b"\x00"), addr)
             elif packet_type == rcon.type_command and payload:
+                self.seqs.append(payload[0])
                 self.commands.append(payload[1:].decode("utf-8", errors="replace"))
                 if self.bodies is None:
                     continue  # silencio: ni una respuesta
@@ -212,3 +214,20 @@ def test_chunk_header_detection():
     assert rcon.split_chunk_header(b"\x00\x02\x02") is None  # índice fuera de total
     assert rcon.split_chunk_header(b"\x00\x00\x00") is None  # total 0 no existe
 
+
+
+def test_each_session_numbers_its_commands_from_zero():
+    """BattlEye ignora una sesión cuyo primer comando no lleva el 0: el panel no
+    recibía nunca la respuesta a `players` (informe del 2026-12-12, §2.1)."""
+    with ScriptedRconServer(bodies=[b""]) as server:
+        with _client(server) as client:
+            client.command("players")
+            client.command("players")
+        with _client(server) as client:
+            client.command("players")
+    assert server.seqs == [0, 1, 0]
+
+
+def test_sequence_wraps_from_255_to_0():
+    client = RconClient("127.0.0.1", 1, "x")
+    assert [client._next_seq() for _ in range(257)][-2:] == [255, 0]

@@ -164,16 +164,21 @@ def _short(text: str) -> str:
     return text if len(text) <= SHORT_TEXT else text[: SHORT_TEXT - 1] + "…"
 
 
-def _pos(raw: str | None) -> list[float] | None:
-    """`<x, z, altura>` -> `[x, z]`; la altura (3er valor) se descarta (mapdata.py:130)."""
+def _pos(raw: str | None, *, height_second: bool = False) -> list[float] | None:
+    """Posición -> `[x, z]`, sin la altura.
+
+    El `.ADM` escribe `<x, z, altura>` (mapdata.py:130). StorageLogger escribe el
+    vector del motor tal cual, `<x, altura, z>` (`FormatPos` del mod), así que sus
+    líneas piden `height_second=True`: con el orden del ADM la altura salía como z.
+    """
     if not raw:
         return None
     parts = [chunk.strip() for chunk in raw.split(",")]
-    if len(parts) < 2:
+    if len(parts) < (3 if height_second else 2):
         return None
     try:
         x = float(parts[0])
-        z = float(parts[1])
+        z = float(parts[2] if height_second else parts[1])
     except ValueError:
         return None
     if not (math.isfinite(x) and math.isfinite(z)):
@@ -395,7 +400,7 @@ def _storage_event(t: float, rest: str) -> ServerEvent:
         steam64=steam64,
         uid=uid,
         name=match.group("name"),
-        pos=_pos(match.group("pos")),
+        pos=_pos(match.group("pos"), height_second=True),
         text=_short(body),
     )
 

@@ -436,7 +436,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
 }
 
 const number = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 2 });
-const eventNames = { connected: "Conexión", disconnected: "Desconexión", connecting: "Conectando", action: "Acción", other: "Otro evento" };
+const eventNames = { connected: "Conexión", disconnected: "Desconexión", connecting: "Conectando", action: "Acción", hit: "Daño", other: "Otro evento" };
 const roleNames = { leader: "Líder", member: "Miembro" };
 const groupStatusNames = { ok: "Legible", backup: "Copia de respaldo", missing: "Ausente", unreadable: "Ilegible" };
 function dateTime(iso) {
@@ -1342,7 +1342,8 @@ function mountCftools(node, overview, steam) {
     showStatus();
     const note = data.detail || "Sin estadísticas registradas en CFTools para este servidor.";
     if (!data.configured || !data.stats) {
-      put(results, data.configured ? `<p role="status" class="cf-loading meta">${esc(note)}</p>` : "");
+      put(results, `<p role="status" class="cf-loading meta">${esc(data.configured ? note :
+        "Estadísticas no disponibles: CFTools no está configurado en el panel central.")}</p>`);
       return;
     }
     const weapons = data.stats.weapons || [];
@@ -1410,6 +1411,19 @@ function snapshotEvent(event) {
       .replace(/^killed by /i, "Por ").replace(/^committed suicide$/i, "Suicidio")
       .replace(/^bled out$/i, "Desangramiento").replace(/^died\.?(?:\s+Stats>.*)?$/i, "");
     return { label: "Muerte", detail };
+  }
+  // «[HP: 10.99] hit by Player "Ana"»: un impacto. Con la vida a 0 es la muerte.
+  const hit = kind === "hit" ? text.match(/^(?:\[HP: ([\d.]+)\]\s*)?(?:hit by\s+)?(.*)$/i) :
+    text.match(/^(?:\[HP: ([\d.]+)\]\s*)?hit by\s+(.*)$/i);
+  if (hit) {
+    const hp = hit[1] == null ? null : Number(hit[1]);
+    const attacker = hit[2].match(/^Player "([^"]+)"/i);
+    const spanish = hit[2].replace(/^golpeado\s+/i, "");
+    const cause = attacker ? "Del jugador " + attacker[1] : spanish !== hit[2] ? spanish.charAt(0).toUpperCase() + spanish.slice(1) :
+      hit[2] ? "Por " + hit[2] : "";
+    const life = Number.isFinite(hp) && hp > 0 ? "vida " + reading(Math.round(hp * 10) / 10) : "";
+    if (hp === 0) return { label: "Muerte", detail: cause };
+    return { label: "Daño", detail: [cause, life].filter(Boolean).join(" · ") };
   }
   return { label: Object.hasOwn(eventNames, kind) ? eventNames[kind] : kind || "Sin registro",
     detail: kind === "connected" || kind === "connecting" ? "" : text };

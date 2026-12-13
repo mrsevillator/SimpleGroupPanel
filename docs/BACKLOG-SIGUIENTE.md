@@ -123,3 +123,23 @@ solo guarda el UID y el ADM solo cubre desde el último reinicio. Propuesta:
 
    Los grupos se quedan en SimpleGroup.
 4. Escritura atómica (el latido de hoy no lo es) y tamaño acotado.
+
+## Chatty: chat de los streamers y alerta anti stream sniping (después del inventario desde players.db)
+
+Pedido por el dueño el 2026-12-13. Va después de cerrar y enseñar el inventario.
+
+1. **Una vista nueva, «Chatty»**, debajo de Chat en el menú de administración. Desde ella se añade y se
+   quita el seguimiento de un streamer indicando su canal.
+2. **El servidor del panel se baja en directo** el chat y los eventos de esos canales (mensajes, entradas
+   y salidas, quién está viendo) y los guarda como logs descargables. El grupo usa hoy Chatty, pero no es
+   obligatorio: vale cualquier alternativa mejor para capturarlo en directo.
+3. **Buscar y filtrar** esos eventos en el panel, igual que la vista Eventos.
+4. **El bot del chat (NexoBot) puede consultarlos.**
+5. **Objetivo final: protección anti stream sniping.** Correlacionar los eventos del juego (un jugador mata
+   a alguien, un streamer mata a un jugador) con quién estaba a la vez en el chat de ese streamer.
+6. **Alerta nueva:** avisa cuando el nick actual o un nick pasado de Steam de un jugador conectado coincide
+   con alguien que está viendo un stream en directo.
+
+Sin decidir todavía: plataformas (¿solo Twitch o también Kick o YouTube?), cómo se obtiene la lista de
+espectadores (Twitch solo da la lista completa con un token de moderador del canal; hay que comprobarlo)
+y cómo se comparan los nicks (exacto o aproximado).

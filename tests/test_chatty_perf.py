@@ -312,3 +312,24 @@ def test_la_purga_por_lotes_no_bloquea_una_lectura(tmp_path: Path):
         f"lectura concurrente peor: {max(latencies) * 1000:.0f} ms "
         f"(mediana {sorted(latencies)[len(latencies) // 2] * 1000:.0f} ms)"
     )
+
+
+def test_la_purga_usa_una_sola_conexion_para_toda_la_pasada(tmp_path: Path, monkeypatch):
+    """Con una conexión por lote, la purga se quedaba a ratos sin conexión
+    abierta y, si la última en cerrarse era la de un lector, SQLite le hacía
+    pagar el checkpoint de todo el WAL (3,4 s en el runner de Windows de CI).
+    Con una sola conexión durante la pasada, ningún lector es la última."""
+    store, _cfg = _store(tmp_path)
+    channel = store.add_channel(login="canal_0")["id"]
+    _bulk_events(store, [channel], 3 * 10_000 + 7)
+    opened: list[str] = []
+    real_connect = audit.connect
+
+    def counting_connect(path):
+        opened.append(str(path))
+        return real_connect(path)
+
+    monkeypatch.setattr(audit, "connect", counting_connect)
+    counts = store.purge(now=T0 + 40 * 86400)
+    assert counts["events"] == 3 * 10_000 + 7
+    assert len(opened) == 1, f"la purga abrió {len(opened)} conexiones"

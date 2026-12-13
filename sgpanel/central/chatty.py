@@ -1782,33 +1782,45 @@ class ChattyStore:
         retention = float(self.config.retention_days) * 86400.0
         cutoff = stamp - retention
         names_cutoff = stamp - NAME_HISTORY_RETENTION_DAYS * 86400.0
-        counts = {
-            "events": self._purge_table("chatty_events", "at < ?", (cutoff,)),
-            "presence": self._purge_table(
-                "chatty_presence", "coalesce(left_at, last_seen) < ?", (cutoff,)
-            ),
-            "matches": self._purge_table("chatty_matches", "last_at < ?", (cutoff,)),
-            "names": self._purge_table(
-                "player_name_history", "last_seen < ?", (names_cutoff,)
-            ),
-        }
+        # Una sola conexión para toda la pasada. Con una por lote, la purga se
+        # quedaba a ratos sin conexión abierta, y si en ese momento la última
+        # que se cerraba era la de un lector, SQLite le hacía pagar a él el
+        # checkpoint de todo el WAL de los lotes: segundos de espera en un disco
+        # lento. Con la conexión de la purga abierta, ningún lector es la última,
+        # y el checkpoint final lo paga la purga al cerrar.
+        conn = self._conn()
+        try:
+            counts = {
+                "events": self._purge_table(conn, "chatty_events", "at < ?", (cutoff,)),
+                "presence": self._purge_table(
+                    conn, "chatty_presence", "coalesce(left_at, last_seen) < ?", (cutoff,)
+                ),
+                "matches": self._purge_table(
+                    conn, "chatty_matches", "last_at < ?", (cutoff,)
+                ),
+                "names": self._purge_table(
+                    conn, "player_name_history", "last_seen < ?", (names_cutoff,)
+                ),
+            }
+        finally:
+            conn.close()
         self._last_purge_day = day
         return counts
 
-    def _purge_table(self, table: str, where: str, params: tuple[Any, ...]) -> int:
+    def _purge_table(
+        self, conn: sqlite3.Connection, table: str, where: str, params: tuple[Any, ...]
+    ) -> int:
         total = 0
         while True:
-            conn = self._conn()
-            try:
-                cursor = conn.execute(
-                    f"DELETE FROM {table} WHERE rowid IN "
-                    f"(SELECT rowid FROM {table} WHERE {where} LIMIT {PURGE_BATCH})",
-                    params,
-                )
-                changed = max(0, cursor.rowcount)
-                conn.commit()
-            finally:
-                conn.close()
+            cursor = conn.execute(
+                f"DELETE FROM {table} WHERE rowid IN "
+                f"(SELECT rowid FROM {table} WHERE {where} LIMIT {PURGE_BATCH})",
+                params,
+            )
+            changed = max(0, cursor.rowcount)
+            # Un commit por lote: el autocheckpoint (PASSIVE) corre aquí, en el
+            # hilo de la purga, y no hace esperar a los lectores.
+            conn.commit()
             total += changed
             if changed < PURGE_BATCH:
                 return total

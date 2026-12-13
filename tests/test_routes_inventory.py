@@ -94,6 +94,8 @@ V3_ROUTER_MODULES: tuple[str, ...] = ("steam_auth", "me", "access", "sessions", 
 # ruta de más o de menos en el central falla aquí.
 CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("DELETE", "/api/cftools/bans/{ban_id}"),
+    ("DELETE", "/api/chatty/accounts/{account_id}"),
+    ("DELETE", "/api/chatty/channels/{channel_id}"),
     ("DELETE", "/api/me/alts/{alt}"),
     ("DELETE", "/api/servers/{server_id}/priority/{steam64}"),
     ("DELETE", "/api/servers/{server_id}/whitelist/{steam64}"),
@@ -109,6 +111,14 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/chat/messages"),
     ("GET", "/api/chat/participants"),
     ("GET", "/api/chat/unread"),
+    # PLAN-FINAL §4: Chatty (canales, presentes, eventos, descarga, cuentas).
+    ("GET", "/api/chatty/accounts"),
+    ("GET", "/api/chatty/accounts/device/{flow_id}"),
+    ("GET", "/api/chatty/channels"),
+    ("GET", "/api/chatty/channels/{channel_id}/present"),
+    ("GET", "/api/chatty/download"),
+    ("GET", "/api/chatty/events"),
+    ("GET", "/api/chatty/matches"),
     ("GET", "/api/incidents"),
     ("GET", "/api/inventory/classes"),
     ("GET", "/api/map"),
@@ -155,6 +165,10 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/bans/guid/{guid}/remove"),
     ("POST", "/api/chat/messages"),
     ("POST", "/api/chat/read"),
+    # PLAN-FINAL §4: Chatty (alta de canal y device flow de la cuenta).
+    ("POST", "/api/chatty/accounts/device"),
+    ("POST", "/api/chatty/channels"),
+    ("PATCH", "/api/chatty/channels/{channel_id}"),
     ("POST", "/api/groups/{group_id}/dissolve"),
     ("POST", "/api/groups/{group_id}/members/{steam64}/remove"),
     ("POST", "/api/me/alts"),
@@ -213,7 +227,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 84
+    assert len(actual) == len(CENTRAL_ROUTES) == 96
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

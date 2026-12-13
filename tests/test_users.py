@@ -89,6 +89,9 @@ def test_catalogo_de_permisos_es_el_de_la_spec() -> None:
         # BRIEF v2.1 §4: listas de CFTools del servidor.
         "whitelist.manage",
         "priority.manage",
+        # PLAN-FINAL §4.E: Chatty (ver y gestionar).
+        "chatty.view",
+        "chatty.manage",
         "perms.grant",
     )
     assert len(set(users.PERMISSIONS)) == len(users.PERMISSIONS)

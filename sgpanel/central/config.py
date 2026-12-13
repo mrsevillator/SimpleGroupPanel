@@ -49,6 +49,22 @@ DEFAULT_NEXOBOT_TOKEN_ENV = "SGPANEL_NEXOBOT_TOKEN"
 #: CFTools (BRIEF v2.1 §2): solo los **nombres** de las dos variables.
 DEFAULT_CFTOOLS_APPLICATION_ID_ENV = "SGPANEL_CFTOOLS_APPLICATIONID"
 DEFAULT_CFTOOLS_SECRET_ENV = "SGPANEL_CFTOOLS_SECRET"
+#: Chatty (PLAN-FINAL §4.A): solo los **nombres** de las dos variables. La
+#: `client_id` es de una app pública de Twitch y la clave es la de Fernet.
+DEFAULT_CHATTY_CLIENT_ID_ENV = "SGPANEL_TWITCH_CLIENT_ID"
+DEFAULT_CHATTY_KEY_ENV = "SGPANEL_CHATTY_KEY"
+#: Scopes del device flow (§4.A, `[EXACT]`), en este orden.
+CHATTY_SCOPES: tuple[str, ...] = (
+    "moderator:read:chatters",
+    "user:read:moderated_channels",
+    "chat:read",
+)
+#: Límite duro de Twitch: 100 canales por conexión de chat.
+CHATTY_MAX_CHANNELS = 100
+#: Rango válido de `match_threshold` (§4.B).
+CHATTY_MATCH_THRESHOLD_MIN = 0.70
+CHATTY_MATCH_THRESHOLD_MAX = 1.00
+
 DEFAULT_NEXOBOT_AGENT_FILE = "nexobot.md"
 DEFAULT_NEXOBOT_MAX_TOOL_ROUNDS = 8
 DEFAULT_NEXOBOT_TIMEOUT_SECONDS = 120.0
@@ -115,6 +131,47 @@ class CftoolsConfig:
 
 
 @dataclass(frozen=True)
+class ChattyConfig:
+    """`[central.chatty]` validado (PLAN-FINAL §4.A y §4.B).
+
+    Las credenciales **no** están aquí: solo el nombre de la variable del Client
+    ID (app pública de Twitch) y el de la clave Fernet con la que se cifran los
+    tokens en la base. Sin las dos, las cuentas están desactivadas y todo
+    funciona en modo IRC anónimo.
+    """
+
+    enabled: bool = False
+    retention_days: float = 30.0
+    max_channels: int = CHATTY_MAX_CHANNELS
+    match_threshold: float = 0.85
+    min_name_length: int = 5
+    ignore_names: tuple[str, ...] = (
+        "survivor",
+        "player",
+        "unknown",
+        "admin",
+        "dayz",
+        "test",
+        "user",
+    )
+    ignore_viewers: tuple[str, ...] = (
+        "nightbot",
+        "streamelements",
+        "moobot",
+        "streamlabs",
+        "fossabot",
+        "wizebot",
+        "sery_bot",
+    )
+    alert_close_after_seconds: float = 600.0
+    chatters_poll_seconds: float = 60.0
+    idle_expire_minutes: float = 30.0
+    download_max_rows: int = 200_000
+    client_id_env: str = DEFAULT_CHATTY_CLIENT_ID_ENV
+    key_env: str = DEFAULT_CHATTY_KEY_ENV
+
+
+@dataclass(frozen=True)
 class CentralSpec:
     """Configuración validada del modo central."""
 
@@ -127,6 +184,7 @@ class CentralSpec:
     maps: Mapping[str, Path] = field(default_factory=dict)
     nexobot: NexoBotConfig = field(default_factory=NexoBotConfig)
     cftools: CftoolsConfig = field(default_factory=CftoolsConfig)
+    chatty: ChattyConfig = field(default_factory=ChattyConfig)
 
     def server(self, server_id: str) -> ServerSpec | None:
         """El servidor con ese id, o None."""
@@ -512,6 +570,148 @@ def _parse_cftools(raw: Any) -> CftoolsConfig:
     )
 
 
+def _parse_chatty(raw: Any) -> ChattyConfig:
+    """`[central.chatty]` (PLAN-FINAL §4): claves cerradas y sin eco de valores.
+
+    El Client ID y la clave Fernet salen **solo** de las variables de entorno que
+    nombran `client_id_env` y `key_env`; el TOML nunca las contiene y ningún
+    `ConfigError` puede filtrarlas (solo se nombran claves). Un umbral fuera de
+    rango es `ConfigError` (fail-closed): un 0,3 avisaría de cualquiera.
+    """
+    table = _table(raw, "[central.chatty]")
+    unknown = sorted(
+        str(key)
+        for key in table
+        if key
+        not in {
+            "enabled",
+            "retention_days",
+            "max_channels",
+            "match_threshold",
+            "min_name_length",
+            "ignore_names",
+            "ignore_viewers",
+            "alert_close_after_seconds",
+            "chatters_poll_seconds",
+            "idle_expire_minutes",
+            "download_max_rows",
+            "client_id_env",
+            "key_env",
+        }
+    )
+    if unknown:
+        # Solo los nombres: una clave pegada por error puede llevar el secreto.
+        raise ConfigError(
+            "[central.chatty] tiene claves desconocidas: "
+            f"{', '.join(unknown)} (el Client ID y la clave van en las variables de "
+            "entorno que nombran `client_id_env` y `key_env`, nunca en panel.toml)"
+        )
+    enabled_raw = table.get("enabled", False)
+    if enabled_raw is None:
+        enabled_raw = False
+    if not isinstance(enabled_raw, bool):
+        raise ConfigError("central.chatty.enabled debe ser true o false")
+
+    problems: list[str] = []
+    retention = _number(table.get("retention_days"), "central.chatty.retention_days", 30.0)
+    if not math.isfinite(retention) or retention <= 0:
+        problems.append(f"central.chatty.retention_days debe ser > 0 (es {retention:g})")
+    try:
+        max_channels = _int(
+            table.get("max_channels"),
+            "central.chatty.max_channels",
+            CHATTY_MAX_CHANNELS,
+            minimum=1,
+            maximum=CHATTY_MAX_CHANNELS,
+        )
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+        max_channels = CHATTY_MAX_CHANNELS
+    threshold = _number(table.get("match_threshold"), "central.chatty.match_threshold", 0.85)
+    if (
+        not math.isfinite(threshold)
+        or threshold < CHATTY_MATCH_THRESHOLD_MIN
+        or threshold > CHATTY_MATCH_THRESHOLD_MAX
+    ):
+        problems.append(
+            "central.chatty.match_threshold debe estar en "
+            f"[{CHATTY_MATCH_THRESHOLD_MIN:g}, {CHATTY_MATCH_THRESHOLD_MAX:g}] (es {threshold:g})"
+        )
+    try:
+        min_name_length = _int(
+            table.get("min_name_length"),
+            "central.chatty.min_name_length",
+            5,
+            minimum=1,
+            maximum=64,
+        )
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+        min_name_length = 5
+    close_after = _number(
+        table.get("alert_close_after_seconds"), "central.chatty.alert_close_after_seconds", 600.0
+    )
+    if not math.isfinite(close_after) or close_after <= 0:
+        problems.append(
+            f"central.chatty.alert_close_after_seconds debe ser > 0 (es {close_after:g})"
+        )
+    poll = _number(table.get("chatters_poll_seconds"), "central.chatty.chatters_poll_seconds", 60.0)
+    if not math.isfinite(poll) or poll < 30:
+        # Twitch pide no sondear Get Chatters más de una vez por minuto y medio
+        # (el plan fija 30 s como mínimo).
+        problems.append(
+            f"central.chatty.chatters_poll_seconds no puede bajar de 30 (es {poll:g})"
+        )
+    idle = _number(table.get("idle_expire_minutes"), "central.chatty.idle_expire_minutes", 30.0)
+    if not math.isfinite(idle) or idle <= 0:
+        problems.append(f"central.chatty.idle_expire_minutes debe ser > 0 (es {idle:g})")
+    try:
+        download_max_rows = _int(
+            table.get("download_max_rows"),
+            "central.chatty.download_max_rows",
+            200_000,
+            minimum=1,
+            maximum=10_000_000,
+        )
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+        download_max_rows = 200_000
+
+    ignore_names = _text_list(table.get("ignore_names"), "central.chatty.ignore_names")
+    ignore_viewers = _text_list(table.get("ignore_viewers"), "central.chatty.ignore_viewers")
+
+    client_id_env = (
+        _text(
+            table.get("client_id_env"),
+            "central.chatty.client_id_env",
+            DEFAULT_CHATTY_CLIENT_ID_ENV,
+        )
+        or DEFAULT_CHATTY_CLIENT_ID_ENV
+    )
+    key_env = (
+        _text(table.get("key_env"), "central.chatty.key_env", DEFAULT_CHATTY_KEY_ENV)
+        or DEFAULT_CHATTY_KEY_ENV
+    )
+
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return ChattyConfig(
+        enabled=enabled_raw,
+        retention_days=retention,
+        max_channels=max_channels,
+        match_threshold=threshold,
+        min_name_length=min_name_length,
+        ignore_names=ignore_names or ChattyConfig().ignore_names,
+        ignore_viewers=ignore_viewers or ChattyConfig().ignore_viewers,
+        alert_close_after_seconds=close_after,
+        chatters_poll_seconds=poll,
+        idle_expire_minutes=idle,
+        download_max_rows=download_max_rows,
+        client_id_env=client_id_env,
+        key_env=key_env,
+    )
+
+
 def _parse_maps(raw: Any, base: Path) -> dict[str, Path]:
     table = _table(raw, "[central.maps]")
     maps: dict[str, Path] = {}
@@ -594,6 +794,12 @@ def load(cfg: Config) -> CentralSpec:
     except ConfigError as exc:
         problems.extend(str(exc).splitlines())
 
+    chatty = ChattyConfig()
+    try:
+        chatty = _parse_chatty(central.get("chatty"))
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+
     if problems:
         raise ConfigError("\n".join(problems))
 
@@ -607,4 +813,5 @@ def load(cfg: Config) -> CentralSpec:
         maps=maps,
         nexobot=nexobot,
         cftools=cftools,
+        chatty=chatty,
     )

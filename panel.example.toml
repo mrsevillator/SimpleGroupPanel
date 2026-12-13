@@ -92,6 +92,39 @@ secret_env = "SGPANEL_CFTOOLS_SECRET"
 # el agente). Con él, POST …/ban va primero a CFTools y el agente es el respaldo.
 banlist_id = ""
 
+[central.chatty]
+# Chatty (PLAN-FINAL §4): chat y presencia de Twitch en el central, alerta de
+# posible stream sniping y herramientas para NexoBot. Solo con
+# [role] mode = "central". Con `enabled = false` no arranca ningún hilo y todo
+# el resto del panel se comporta igual. Antes de activarlo, lee el Developer
+# Agreement vigente de Twitch y docs/chatty.md.
+enabled = false
+# Días que se guardan eventos, presencias y coincidencias (el dueño eligió 30).
+retention_days = 30
+# Canales seguidos a la vez. Tope duro 100: es el límite de Twitch por conexión.
+max_channels = 100
+# Parecido mínimo de nicks para avisar (0,70-1,00). 1,00 solo casa lo idéntico
+# tras normalizar; 0,85 avisa de «sniperjoe» contra «sniperjoettv».
+match_threshold = 0.85
+# Longitud mínima (ya normalizada) de los dos lados para comparar.
+min_name_length = 5
+# Nombres que nunca avisan: «Survivor» es el nombre por defecto de DayZ.
+ignore_names = ["survivor", "player", "unknown", "admin", "dayz", "test", "user"]
+# Cuentas de chat que nunca avisan (bots conocidos).
+ignore_viewers = ["nightbot", "streamelements", "moobot", "streamlabs", "fossabot", "wizebot", "sery_bot"]
+# Segundos sin cumplirse la condición para cerrar la incidencia sola.
+alert_close_after_seconds = 600
+# Cada cuánto se pide la lista completa (Get Chatters). Mínimo 30.
+chatters_poll_seconds = 60
+# En salas grandes (solo quien escribe): minutos sin mensajes para caducar.
+idle_expire_minutes = 30
+# Tope de filas de una descarga CSV/JSONL (por encima, 413 y a acotar filtros).
+download_max_rows = 200000
+# Las credenciales NO se escriben aquí: el Client ID de la app pública de Twitch
+# y la clave Fernet de los tokens van en estas variables de entorno.
+client_id_env = "SGPANEL_TWITCH_CLIENT_ID"
+key_env = "SGPANEL_CHATTY_KEY"
+
 # [[servers]] del central (varios servidores). Cada uno puede llevar el UUID que
 # CFTools le asigna; sin esa clave, ese servidor no tiene nada de CFTools y sus
 # rutas responden `configured: false`.

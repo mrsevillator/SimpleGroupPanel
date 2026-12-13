@@ -310,6 +310,36 @@ def list_users(db: Path) -> list[dict]:
     ]
 
 
+def _remember_chatty_name(
+    conn: sqlite3.Connection, steam64: str, source: str, name: str, now: float
+) -> None:
+    """Upsert en `player_name_history` de Chatty con la conexión del llamador.
+
+    La tabla la crea Chatty (`sgpanel/central/chatty.py`); en una BD sin ella
+    (modo password antiguo, tests que no inicializan Chatty) el histórico de
+    nicks simplemente no se escribe: esto es un extra, no un requisito.
+    """
+    try:
+        from .central.chatty import normalize_exact
+
+        conn.execute(
+            "INSERT INTO player_name_history "
+            "(steam64, source, name, name_norm, first_seen, last_seen) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(steam64, source, name) "
+            "DO UPDATE SET last_seen = excluded.last_seen, name_norm = excluded.name_norm",
+            (
+                str(steam64),
+                str(source),
+                str(name),
+                normalize_exact(str(name)),
+                float(now),
+                float(now),
+            ),
+        )
+    except sqlite3.OperationalError:
+        return
+
+
 def record_name_attempt(
     db: Path,
     steam64: str,
@@ -359,6 +389,11 @@ def record_name_attempt(
                         float(now),
                     ),
                 )
+                # Chatty (PLAN-BASE §4): cada nombre que confirma Steam queda en el
+                # histórico de nicks. El anterior conserva su `last_seen` porque la
+                # clave es `(steam64, source, name)`; así la alerta puede cruzar el
+                # nick pasado aunque el jugador ya se haya renombrado.
+                _remember_chatty_name(conn, steam64, "steam", cleaned, float(now))
             conn.execute(
                 "UPDATE users SET avatar_url = ? WHERE steam64 = ?",
                 ((avatar_url or "").strip(), steam64),

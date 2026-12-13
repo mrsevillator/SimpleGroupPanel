@@ -1,0 +1,308 @@
+"""Rutas de Chatty: permisos, validación, eventos, descarga y apagado (tests 10-14)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from sgpanel import audit
+
+from .central_helpers import CSRF, central_client, make_central_config, principal, post
+
+VIEW_ONLY = {"chatty.view"}
+
+
+def _central(tmp_path: Path, *, chatty: dict | None = None):
+    cfg = make_central_config(tmp_path, central={"chatty": chatty or {"enabled": True}})
+    return cfg
+
+
+def _channel(client, login: str = "canal_demo", **extra):
+    central = client.app.state.central
+    return central.chatty_store.add_channel(login=login, **extra)
+
+
+def _events(client, channel_id: int, count: int = 3, *, at: float = 1_800_000_000.0) -> None:
+    store = client.app.state.central.chatty_store
+    rows = [
+        {
+            "channel_id": channel_id,
+            "at": at + index,
+            "kind": "message" if index % 2 == 0 else "join",
+            "user_login": "ana" if index % 2 == 0 else "bea",
+            "user_name": "Ana" if index % 2 == 0 else "Bea",
+            "text": "Pepe dice hola" if index == 0 else f"linea {index}",
+            "extra": {"msg_id": f"m{index}"},
+            "source": "irc",
+            "dedup": f"irc:m{index}",
+        }
+        for index in range(count)
+    ]
+    store.add_events(rows, now=at)
+
+
+# -- 10. permisos ------------------------------------------------------------
+
+
+def test_sin_chatty_view_da_403(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal(owner=False)) as client:
+        assert client.get("/api/chatty/channels").status_code == 403
+        assert client.get("/api/chatty/events").status_code == 403
+        assert client.get("/api/chatty/accounts").status_code == 403
+        assert client.get("/api/chatty/matches").status_code == 403
+
+
+def test_sin_chatty_manage_no_se_puede_gestionar(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view")) as client:
+        response = post(client, "/api/chatty/channels", {"login": "canal_demo"})
+        assert response.status_code == 403
+        _channel(client)
+        channel_id = client.get("/api/chatty/channels").json()["channels"][0]["id"]
+        removed = client.delete(
+            f"/api/chatty/channels/{channel_id}", headers={"X-CSRF-Token": CSRF}
+        )
+        assert removed.status_code == 403
+
+
+def test_sin_csrf_no_escribe(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", "chatty.manage", owner=True)) as client:
+        response = client.post("/api/chatty/channels", json={"login": "canal_demo"})
+        assert response.status_code == 403
+        assert client.get("/api/chatty/channels").json()["channels"] == []
+
+
+def test_el_dueno_puede_gestionar(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        created = post(client, "/api/chatty/channels", {"login": "canal_demo"})
+        assert created.status_code == 201
+        channel = created.json()["channel"]
+        assert channel["login"] == "canal_demo"
+        assert channel["status"]["mode"] in ("irc", "down")
+        removed = client.delete(
+            f"/api/chatty/channels/{channel['id']}", headers={"X-CSRF-Token": CSRF}
+        )
+        assert removed.status_code == 200 and removed.json() == {"ok": True}
+        actions = [row["action"] for row in audit.recent(cfg.db_path, limit=20)]
+        assert "chatty_channel_add" in actions and "chatty_channel_remove" in actions
+
+
+# -- 11. validación ----------------------------------------------------------
+
+
+def test_validacion_de_canal(tmp_path: Path):
+    cfg = _central(tmp_path, chatty={"enabled": True, "max_channels": 2})
+    with central_client(cfg, principal(owner=True)) as client:
+        assert post(client, "/api/chatty/channels", {"login": "ab"}).status_code == 400
+        assert post(client, "/api/chatty/channels", {"login": "con espacio"}).status_code == 400
+        assert (
+            post(client, "/api/chatty/channels", {"login": "canal_demo", "platform": "kick"}).status_code
+            == 400
+        )
+        assert (
+            post(
+                client,
+                "/api/chatty/channels",
+                {"login": "canal_demo", "streamer_steam64": "123"},
+            ).status_code
+            == 400
+        )
+        assert post(client, "/api/chatty/channels", {"login": "canal_uno"}).status_code == 201
+        duplicate = post(client, "/api/chatty/channels", {"login": "canal_uno"})
+        assert duplicate.status_code == 409
+        assert duplicate.json()["ok"] is False
+        assert post(client, "/api/chatty/channels", {"login": "canal_dos"}).status_code == 201
+        limit = post(client, "/api/chatty/channels", {"login": "canal_tres"})
+        assert limit.status_code == 400
+        assert "límite" in limit.json()["error"]
+        assert client.get("/api/chatty/channels").json()["max_channels"] == 2
+
+
+def test_validacion_de_eventos(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"])
+        assert client.get("/api/chatty/events", params={"q": "x" * 101}).status_code == 400
+        assert client.get("/api/chatty/events", params={"kinds": "nope"}).status_code == 400
+        assert client.get("/api/chatty/events", params={"before": "basura"}).status_code == 400
+        assert client.get("/api/chatty/events", params={"limit": -1}).status_code == 400
+        assert client.get("/api/chatty/events", params={"channel": "999"}).status_code == 400
+        assert (
+            client.get(f"/api/chatty/channels/{channel['id']}/present", params={"q": "x" * 101}).status_code
+            == 400
+        )
+        assert (
+            client.get(f"/api/chatty/channels/{channel['id']}/present", params={"limit": -5}).status_code
+            == 400
+        )
+        assert client.get("/api/chatty/channels/999/present").status_code == 404
+        assert client.delete("/api/chatty/channels/999", headers={"X-CSRF-Token": CSRF}).status_code == 404
+
+
+# -- 12. eventos -------------------------------------------------------------
+
+
+def test_events_busca_sin_distinguir_y_filtra(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"], 6)
+        body = client.get("/api/chatty/events", params={"q": "pepe"}).json()
+        assert body["matched"] == 1
+        assert body["events"][0]["user"]["login"] == "ana"
+        assert body["kinds"]["join"] == 3
+        by_user = client.get("/api/chatty/events", params={"user": "bea"}).json()
+        assert by_user["matched"] == 3
+        by_kind = client.get("/api/chatty/events", params={"kinds": "join"}).json()
+        assert by_kind["matched"] == 3
+        ranged = client.get(
+            "/api/chatty/events",
+            params={"since": "1800000002", "until": "1800000003"},
+        ).json()
+        assert ranged["matched"] == 2
+
+
+def test_before_recorre_todas_las_paginas_una_sola_vez(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"], 7)
+        seen: list[int] = []
+        params = {"limit": 2}
+        for _ in range(10):
+            body = client.get("/api/chatty/events", params=params).json()
+            assert body["matched"] == 7
+            seen.extend(event["id"] for event in body["events"])
+            cursor = body["next_before"]
+            if cursor is None:
+                break
+            params["before"] = cursor
+        assert len(seen) == 7
+        assert len(set(seen)) == 7
+
+
+def test_presentes_marca_aproximado_y_coincidencias(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        store = client.app.state.central.chatty_store
+        store.open_presence(channel["id"], "sniperjoe", at=1_800_000_000.0, source="irc")
+        store.upsert_match(
+            channel_id=channel["id"],
+            steam64="76561190000000002",
+            viewer_login="sniperjoe",
+            player_name="Sniper Joe",
+            name_source="steam_current",
+            score=1.0,
+            at=1_800_000_001.0,
+        )
+        body = client.get(f"/api/chatty/channels/{channel['id']}/present").json()
+        assert body["approximate"] is True
+        assert body["total"] == 1
+        assert body["viewers"][0]["login"] == "sniperjoe"
+        assert body["viewers"][0]["suspect"] is True
+        filtered = client.get(
+            f"/api/chatty/channels/{channel['id']}/present", params={"q": "sniper"}
+        ).json()
+        assert filtered["total"] == 1
+
+
+def test_matches_filtra_por_canal_y_steam(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        store = client.app.state.central.chatty_store
+        store.upsert_match(
+            channel_id=channel["id"],
+            steam64="76561190000000002",
+            viewer_login="sniperjoe",
+            player_name="Sniper Joe",
+            name_source="steam_current",
+            score=0.92,
+            at=1_800_000_000.0,
+            server_id="nexo-1",
+        )
+        body = client.get("/api/chatty/matches", params={"channel": channel["id"]}).json()
+        assert len(body["matches"]) == 1
+        assert body["matches"][0]["score"] == 0.92
+        assert body["matches"][0]["server_id"] == "nexo-1"
+        assert client.get("/api/chatty/matches", params={"steam64": "123"}).status_code == 400
+
+
+# -- 13. descarga ------------------------------------------------------------
+
+
+def test_descarga_csv_con_bom_y_escape_de_formulas(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        store = client.app.state.central.chatty_store
+        store.add_events(
+            [
+                {
+                    "channel_id": channel["id"],
+                    "at": 1_800_000_000.0,
+                    "kind": "message",
+                    "user_login": "ana",
+                    "user_name": "Ana",
+                    "text": '=HYPERLINK("http://mal", "pincha")',
+                    "source": "irc",
+                    "dedup": "irc:1",
+                }
+            ]
+        )
+        response = client.get("/api/chatty/download")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/csv")
+        assert "attachment" in response.headers["content-disposition"]
+        assert "chatty-all-" in response.headers["content-disposition"]
+        by_channel = client.get(
+            "/api/chatty/download", params={"channel": str(channel["id"])}
+        )
+        assert "chatty-canal_demo" in by_channel.headers["content-disposition"]
+        text = response.content.decode("utf-8")
+        assert text.startswith("\ufeff")
+        assert "'=HYPERLINK" in text
+        rows = [line for line in text.splitlines() if line.strip()]
+        assert rows[0].lstrip("\ufeff").startswith("at_utc,channel,kind,user_login")
+        # La auditoría guarda los filtros y el número de filas, nunca el contenido.
+        recent = [row for row in audit.recent(cfg.db_path, limit=20) if row["action"] == "chatty_download"]
+        assert recent and "HYPERLINK" not in recent[0]["detail"]
+        assert "rows=1" in recent[0]["detail"]
+
+
+def test_descarga_jsonl_y_tope_de_filas(tmp_path: Path):
+    cfg = _central(tmp_path, chatty={"enabled": True, "download_max_rows": 2})
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"], 3)
+        too_many = client.get("/api/chatty/download", params={"format": "jsonl"})
+        assert too_many.status_code == 413
+        scoped = client.get(
+            "/api/chatty/download",
+            params={"format": "jsonl", "kinds": "join", "until": "1800000004"},
+        )
+        assert scoped.status_code == 200
+        lines = [line for line in scoped.text.splitlines() if line]
+        for line in lines:
+            doc = json.loads(line)
+            assert doc["kind"] == "join"
+        assert client.get("/api/chatty/download", params={"format": "xml"}).status_code == 400
+
+
+# -- 14. enabled = false -----------------------------------------------------
+
+
+def test_apagado_da_503_y_canales_vacio(tmp_path: Path):
+    cfg = _central(tmp_path, chatty={"enabled": False})
+    with central_client(cfg, principal(owner=True)) as client:
+        channels = client.get("/api/chatty/channels")
+        assert channels.status_code == 200
+        assert channels.json() == {"enabled": False, "channels": []}
+        assert client.get("/api/chatty/events").status_code == 503
+        assert client.get("/api/chatty/accounts").status_code == 503
+        assert post(client, "/api/chatty/channels", {"login": "canal_demo"}).status_code == 503

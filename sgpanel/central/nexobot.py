@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import queue
+import re
 import ssl
 import threading
 import urllib.error
@@ -168,6 +169,142 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+#: Tope de resultados de herramientas de Chatty (PLAN-BASE §8).
+CHATTY_RESULT_MAX_BYTES = 32 * 1024
+
+#: Texto de cada evento en las herramientas de Chatty.
+CHATTY_EVENT_TEXT_CHARS = 300
+
+#: Herramientas de Chatty (PLAN-FINAL §4.C). Solo se publican al modelo con
+#: Chatty activado, y `run_tool` exige además `chatty.view` al autor.
+CHATTY_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_channels",
+            "description": (
+                "Canales de Twitch seguidos por Chatty, con su modo de captura, si "
+                "están en directo, espectadores y presentes (lista aproximada)."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_present",
+            "description": (
+                "Cuentas de Twitch con el chat conectado ahora en un canal. Es una "
+                "lista aproximada: no son todos los que ven el directo."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "description": "login del canal"},
+                    "q": {"type": "string", "description": "filtro por login o nombre"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                },
+                "required": ["channel"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_search",
+            "description": (
+                "Busca en el chat y los eventos capturados (mensajes, entradas, "
+                "salidas, subs, raids, baneos)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "description": "login del canal"},
+                    "q": {"type": "string", "description": "texto a buscar"},
+                    "user": {"type": "string", "description": "login exacto"},
+                    "kinds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "tipos de evento",
+                    },
+                    "since_minutes": {"type": "integer", "minimum": 1, "maximum": 43200},
+                    "since": {"type": "string", "description": "ISO 8601 o epoch"},
+                    "until": {"type": "string", "description": "ISO 8601 o epoch"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_player_watch",
+            "description": (
+                "Para un jugador (steam64 o nombre), si algún nick suyo coincide con "
+                "alguien presente ahora o en las últimas horas en un directo seguido."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steam64": {"type": "string"},
+                    "name": {"type": "string"},
+                    "hours": {"type": "integer", "minimum": 1, "maximum": 168},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_present_at",
+            "description": (
+                "Quién estaba presente en el chat de un canal en un instante dado "
+                "(cuentas cuya presencia cubre ese momento) y quién escribió alrededor."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "description": "login del canal"},
+                    "at": {"type": "string", "description": "ISO 8601 o epoch"},
+                    "window_seconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+                },
+                "required": ["channel", "at"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chatty_cross_deaths",
+            "description": (
+                "Cruza muertes de los servidores con quién estaba en el chat del canal "
+                "del streamer implicado en ese momento y con sus nicks parecidos."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "description": "login del canal"},
+                    "steam64": {"type": "string", "description": "jugador a cruzar"},
+                    "since": {"type": "string", "description": "ISO 8601 o epoch"},
+                    "until": {"type": "string", "description": "ISO 8601 o epoch"},
+                },
+                "required": ["since", "until"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+def tools_for(chatty_enabled: bool) -> list[dict[str, Any]]:
+    """Las herramientas que se publican al modelo (las de Chatty, solo si está activo)."""
+    return [*TOOLS, *CHATTY_TOOLS] if chatty_enabled else list(TOOLS)
+
+
 class NexoBotError(Exception):
     """Fallo controlado de NexoBot; su texto es seguro para publicar."""
 
@@ -250,6 +387,7 @@ class NexoBot:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._busy = False
+        self._author = ""
         self.ensure_agent_file()
 
     # -- estado -----------------------------------------------------------
@@ -262,6 +400,13 @@ class NexoBot:
         """`true` mientras hay una respuesta en preparación (en curso o en cola)."""
         with self._lock:
             return self._busy or not self._queue.empty()
+
+    @property
+    def chatty_enabled(self) -> bool:
+        """Chatty activo en este central (si no, sus herramientas no se publican)."""
+        central = self.central
+        service = getattr(central, "chatty", None) if central is not None else None
+        return bool(service is not None and service.enabled)
 
     def _queued(self) -> int:
         return int(self._queue.qsize())
@@ -324,6 +469,9 @@ class NexoBot:
             message = self._queue.get()
             with self._lock:
                 self._busy = True
+            # Quién disparó la mención: lo exige el gate de permisos de las
+            # herramientas de Chatty (run_tool no puede fiarse del modelo).
+            self._author = str((message.get("author") or {}).get("id") or "")
             try:
                 try:
                     text = self.answer(message)
@@ -340,6 +488,7 @@ class NexoBot:
                     except Exception:  # noqa: BLE001
                         logger.exception("NexoBot no pudo publicar la respuesta")
             finally:
+                self._author = ""
                 with self._lock:
                     self._busy = False
                 self._queue.task_done()
@@ -469,7 +618,7 @@ class NexoBot:
         payload = {
             "model": self.config.model,
             "messages": messages,
-            "tools": TOOLS,
+            "tools": tools_for(self.chatty_enabled),
             "tool_choice": "auto",
         }
         body = self.transport.post(
@@ -527,15 +676,57 @@ class NexoBot:
         if not isinstance(args, dict):
             args = {}
         result = self.run_tool(name, args)
+        result = self._trim_chatty_result(name, result)
         return {
             "role": "tool",
             "tool_call_id": call_id,
             "content": json.dumps(result, ensure_ascii=False),
         }
 
+    @staticmethod
+    def _trim_chatty_result(name: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Recorta un resultado de Chatty a 32 KiB por el final (`truncated:true`)."""
+        if not name.startswith("chatty_") or not isinstance(result, dict):
+            return result
+        try:
+            size = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError):
+            return result
+        if size <= CHATTY_RESULT_MAX_BYTES:
+            return result
+        trimmed = dict(result)
+        # Se recortan las listas grandes por el final hasta caber; el tope
+        # global de 512 KiB de `MAX_TOOL_RESULTS_BYTES` sigue rigiendo aparte.
+        for key in ("events", "viewers", "matches", "channels", "deaths", "present", "messages"):
+            items = trimmed.get(key)
+            if not isinstance(items, list):
+                continue
+            while items and len(json.dumps(trimmed, ensure_ascii=False).encode("utf-8")) > CHATTY_RESULT_MAX_BYTES:
+                items.pop()
+            if not items:
+                trimmed.pop(key, None)
+        trimmed["truncated"] = True
+        return trimmed
+
     def run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Ejecuta una herramienta; un fallo vuelve al modelo como texto."""
         try:
+            if name.startswith("chatty_"):
+                denied = self._chatty_gate(name)
+                if denied is not None:
+                    return denied
+                if name == "chatty_channels":
+                    return self._chatty_channels()
+                if name == "chatty_present":
+                    return self._chatty_present(args)
+                if name == "chatty_search":
+                    return self._chatty_search(args)
+                if name == "chatty_player_watch":
+                    return self._chatty_player_watch(args)
+                if name == "chatty_present_at":
+                    return self._chatty_present_at(args)
+                if name == "chatty_cross_deaths":
+                    return self._chatty_cross_deaths(args)
             if name == "list_servers":
                 return {"servers": self.central.servers_json()}
             if name == "server_state":
@@ -632,3 +823,373 @@ class NexoBot:
         if not result.get("ok"):
             return {"error": str(result.get("detail") or "el agente rechazó la lectura")}
         return result.get("data") or {}
+
+    # -- herramientas de Chatty (PLAN-FINAL §4.C) -------------------------
+    def _chatty_gate(self, name: str) -> dict[str, Any] | None:
+        """Permiso del **autor** de la mención (no del modelo ni del bot).
+
+        La respuesta del bot la lee todo el chat, así que las herramientas no
+        pueden fiarse de quien las pide: se comprueba `chatty.view` del autor
+        que mencionó al bot (y `map.view` además para `chatty_cross_deaths`).
+        """
+        if not self.chatty_enabled:
+            return {"error": "Chatty no está activado en este central"}
+        central = self.central
+        author = str(self._author or "")
+        if not author:
+            return {
+                "error": "no consta quién ha hecho la mención: no puedo comprobar chatty.view"
+            }
+        perms = central.perms_of(author)
+        if not central.is_owner(author) and "chatty.view" not in perms:
+            return {"error": "quien te ha preguntado no tiene chatty.view"}
+        if name == "chatty_cross_deaths" and not central.is_owner(author) and "map.view" not in perms:
+            return {"error": "quien te ha preguntado no tiene map.view (lo exige chatty_cross_deaths)"}
+        return None
+
+    def _chatty_channel(self, login: Any) -> dict[str, Any] | None:
+        text = str(login or "").strip().lower()
+        if not text:
+            return None
+        return self.central.chatty_store.channel_by_login(text)
+
+    def _chatty_channels(self) -> dict[str, Any]:
+        store = self.central.chatty_store
+        service = self.central.chatty
+        channels = []
+        for row in store.channels(enabled_only=True):
+            status = service.channel_status(int(row["id"])) or row.get("status") or {}
+            channels.append(
+                {
+                    "login": str(row["login"]),
+                    "mode": status.get("mode"),
+                    "live": status.get("live"),
+                    "viewer_count": status.get("viewer_count"),
+                    "present": status.get("present"),
+                    "coverage": status.get("coverage"),
+                    "error": status.get("error") or "",
+                    "account": (row.get("account") or {}).get("login") or None,
+                }
+            )
+        return {"approximate": True, "note": APPROX_NOTE, "channels": channels}
+
+    def _chatty_present(self, args: dict[str, Any]) -> dict[str, Any]:
+        channel = self._chatty_channel(args.get("channel"))
+        if channel is None:
+            return {"error": "canal de Chatty desconocido"}
+        limit = args.get("limit")
+        size = 200
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            size = max(1, min(int(limit), 200))
+        store = self.central.chatty_store
+        viewers, total = store.present(
+            int(channel["id"]), q=str(args.get("q") or "").strip() or None, limit=size
+        )
+        status = self.central.chatty.channel_status(int(channel["id"])) or {}
+        return {
+            "channel": channel["login"],
+            "mode": status.get("mode"),
+            "approximate": True,
+            "live": status.get("live"),
+            "viewer_count": status.get("viewer_count"),
+            "total": total,
+            "viewers": viewers,
+            "note": APPROX_NOTE,
+        }
+
+    def _chatty_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .chatty import KINDS, parse_stamp
+
+        store = self.central.chatty_store
+        channel = None
+        if str(args.get("channel") or "").strip():
+            channel = self._chatty_channel(args.get("channel"))
+            if channel is None:
+                return {"error": "canal de Chatty desconocido"}
+        kinds_raw = args.get("kinds")
+        kinds: list[str] | None = None
+        if isinstance(kinds_raw, list) and kinds_raw:
+            kinds = [str(item).strip().lower() for item in kinds_raw if str(item).strip()]
+            unknown = [item for item in kinds if item not in KINDS]
+            if unknown:
+                return {"error": f"tipo de evento desconocido: {unknown[0]}"}
+        moment = float(self.central.clock())
+        since: float | None = None
+        until: float | None = None
+        minutes = args.get("since_minutes")
+        if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
+            since = moment - min(int(minutes), 43_200) * 60.0
+        for label, value in (("since", args.get("since")), ("until", args.get("until"))):
+            if value is None or str(value).strip() == "":
+                continue
+            try:
+                stamp = parse_stamp(value)
+            except ValueError:
+                return {"error": f"{label} no es un instante válido"}
+            if label == "since":
+                since = stamp
+            else:
+                until = stamp
+        limit = args.get("limit")
+        size = 100
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            size = max(1, min(int(limit), 100))
+        body = store.events(
+            channel_ids=[int(channel["id"])] if channel is not None else None,
+            kinds=kinds,
+            q=str(args.get("q") or "").strip() or None,
+            user=str(args.get("user") or "").strip().lower() or None,
+            since=since,
+            until=until,
+            limit=size,
+        )
+        events = []
+        for event in body["events"]:
+            user = dict(event.get("user") or {})
+            events.append(
+                {
+                    "at": event.get("at"),
+                    "channel": (event.get("channel") or {}).get("login"),
+                    "kind": event.get("kind"),
+                    "user": user.get("login"),
+                    "name": user.get("name"),
+                    "text": str(event.get("text") or "")[:CHATTY_EVENT_TEXT_CHARS],
+                }
+            )
+        return {
+            "events": events,
+            "kinds": body["kinds"],
+            "matched": body["matched"],
+            "next_before": body["next_before"],
+        }
+
+    def _chatty_player_watch(self, args: dict[str, Any]) -> dict[str, Any]:
+        from ..config import STEAM64_RE
+
+        store = self.central.chatty_store
+        config = self.central.chatty.config
+        hours = args.get("hours")
+        window = 24.0
+        if isinstance(hours, int) and not isinstance(hours, bool):
+            window = float(max(1, min(int(hours), 168)))
+        moment = float(self.central.clock())
+        since = moment - window * 3600.0
+        targets: list[str] = []
+        steam64 = str(args.get("steam64") or "").strip()
+        if steam64:
+            if not STEAM64_RE.fullmatch(steam64):
+                return {"error": "steam64 inválido"}
+            targets = [steam64]
+        else:
+            name = str(args.get("name") or "").strip()
+            if not name:
+                return {"error": "hace falta `steam64` o `name`"}
+            targets = store.steam64s_for_name(
+                name,
+                threshold=float(config.match_threshold),
+                min_length=int(config.min_name_length),
+            )
+        if not targets:
+            return {"matches": [], "note": "ningún jugador con ese nombre en el histórico"}
+        matches: list[dict[str, Any]] = []
+        for steam64 in targets[:10]:
+            for item in store.matches(steam64=steam64, since=since, limit=100):
+                channel_id = int((item.get("channel") or {}).get("id") or 0)
+                present = any(
+                    str(row["user_login"]) == str(item["viewer_login"])
+                    for row in store.open_presence_rows(channel_id)
+                )
+                matches.append({**item, "present_now": present})
+        return {
+            "steam64s": targets[:10],
+            "hours": window,
+            "approximate": True,
+            "matches": matches,
+            "note": "una coincidencia de nick es un indicio, no una prueba",
+        }
+
+    def _chatty_present_at(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .chatty import iso, parse_stamp
+
+        channel = self._chatty_channel(args.get("channel"))
+        if channel is None:
+            return {"error": "canal de Chatty desconocido"}
+        try:
+            at = parse_stamp(args.get("at"))
+        except ValueError:
+            return {"error": "`at` no es un instante válido"}
+        window = args.get("window_seconds")
+        seconds = 0.0
+        if isinstance(window, int) and not isinstance(window, bool):
+            seconds = float(max(0, min(int(window), 3600)))
+        store = self.central.chatty_store
+        channel_id = int(channel["id"])
+        rows = store.viewers_at(channel_id, at, window_seconds=seconds)
+        viewers = [
+            {
+                "login": str(row["user_login"]),
+                "name": str(row["user_name"] or ""),
+                "since": iso(row["first_seen"]),
+                "until": iso(row["left_at"]) if row["left_at"] else None,
+                "sources": [item for item in str(row["sources"] or "").split(",") if item],
+            }
+            for row in rows
+        ]
+        written = store.events(
+            channel_ids=[channel_id],
+            kinds=["message"],
+            since=at - seconds,
+            until=at + seconds,
+            limit=100,
+        )["events"]
+        return {
+            "channel": channel["login"],
+            "at": iso(at),
+            "window_seconds": seconds,
+            "approximate": True,
+            "total": len(viewers),
+            "viewers": viewers,
+            "messages": [
+                {
+                    "at": iso(item.get("at")),
+                    "user": (item.get("user") or {}).get("login"),
+                    "text": str(item.get("text") or "")[:CHATTY_EVENT_TEXT_CHARS],
+                }
+                for item in written
+            ],
+            "note": APPROX_NOTE,
+        }
+
+    def _chatty_cross_deaths(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .chatty import parse_stamp
+        from .chatty_match import find_matches
+
+        store = self.central.chatty_store
+        config = self.central.chatty.config
+        try:
+            since = parse_stamp(args.get("since"))
+            until = parse_stamp(args.get("until"))
+        except ValueError:
+            return {"error": "since/until no son instantes válidos"}
+        if until <= since:
+            return {"error": "`until` tiene que ser posterior a `since`"}
+        if until - since > 7 * 86400:
+            return {"error": "la ventana no puede pasar de 7 días"}
+        channel = None
+        if str(args.get("channel") or "").strip():
+            channel = self._chatty_channel(args.get("channel"))
+            if channel is None:
+                return {"error": "canal de Chatty desconocido"}
+        steam64 = str(args.get("steam64") or "").strip()
+        targets = {steam64} if steam64 else set()
+        if channel is not None and channel.get("streamer_steam64"):
+            targets.add(str(channel["streamer_steam64"]))
+        if not targets:
+            return {"error": "hace falta `steam64` o un canal con `streamer_steam64`"}
+        if channel is not None:
+            candidates = [channel]
+        else:
+            candidates = [
+                row
+                for row in store.channels(enabled_only=True)
+                if str(row.get("streamer_steam64") or "") in targets
+            ]
+        deaths: list[dict[str, Any]] = []
+        for server in self.central.spec.servers:
+            body = self.central.store.events(
+                server.id,
+                since=since,
+                until=until,
+                categories=["death"],
+                limit=1000,
+            )
+            for event in body["events"]:
+                victim = str(event.get("steam64") or "")
+                if victim not in targets:
+                    continue
+                at = event.get("t")
+                if not isinstance(at, (int, float)) or isinstance(at, bool):
+                    continue
+                killer = _killer_of(str(event.get("text") or ""))
+                entry: dict[str, Any] = {
+                    "server_id": server.id,
+                    "at": float(at),
+                    "victim": {"steam64": victim, "name": str(event.get("name") or "")},
+                    "text": str(event.get("text") or "")[:CHATTY_EVENT_TEXT_CHARS],
+                    "killer_name": killer,
+                    "channels": [],
+                }
+                for row in candidates:
+                    streamer = str(row.get("streamer_steam64") or "")
+                    if channel is None and streamer != victim:
+                        continue
+                    viewers = store.viewers_at(int(row["id"]), float(at))
+                    matches: list[dict[str, Any]] = []
+                    if killer:
+                        players = {"killer": [(_norm_loose(killer), killer, "evento")]}
+                        matches = find_matches(
+                            players,
+                            [
+                                {
+                                    "user_login": str(item["user_login"]),
+                                    "user_name": str(item["user_name"] or ""),
+                                    "first_seen": float(item["first_seen"]),
+                                }
+                                for item in viewers
+                            ],
+                            threshold=float(config.match_threshold),
+                            min_name_length=int(config.min_name_length),
+                            ignore_names=config.ignore_names,
+                        )
+                    entry["channels"].append(
+                        {
+                            "channel": str(row["login"]),
+                            "present": [
+                                {
+                                    "login": str(item["user_login"]),
+                                    "name": str(item["user_name"] or ""),
+                                }
+                                for item in viewers
+                            ],
+                            "nick_matches": matches,
+                        }
+                    )
+                deaths.append(entry)
+        return {
+            "since": since,
+            "until": until,
+            "targets": sorted(targets),
+            "deaths": deaths,
+            "note": (
+                "el asesino solo viene como nombre en el texto del evento: "
+                "`killer_name` es lo que se pudo extraer y puede faltar"
+            ),
+        }
+
+
+#: Texto fijo de aproximación (la UI y las herramientas dicen lo mismo).
+APPROX_NOTE = (
+    "Lista de cuentas de Twitch con el chat conectado: quien mira sin iniciar "
+    "sesión o con el chat cerrado no aparece, y una coincidencia de nick no "
+    "prueba nada"
+)
+
+
+def _norm_loose(name: str) -> str:
+    """Normalización laxa de Chatty (import perezoso: evita un ciclo de módulos)."""
+    from .chatty import normalize_loose
+
+    return normalize_loose(name)
+
+
+def _killer_of(text: str) -> str:
+    """Nombre del asesino si el texto del evento lo trae (`por el jugador "X"`)."""
+    match = re.search(r'por\s+el jugador\s+"([^"]+)"', str(text or ""), re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"por\s+([^,.]+?)(?:\s+con\s+|\s+a\s+\d|\s*[,.]|$)", str(text or ""))
+    if match:
+        candidate = match.group(1).strip().strip('"')
+        if candidate and not candidate.lower().startswith("un infectado"):
+            return candidate
+    return ""

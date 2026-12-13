@@ -42,6 +42,10 @@ PERMISSIONS: tuple[str, ...] = (
     # BRIEF v2.1 §4: listas de CFTools del servidor (solo en el central).
     "whitelist.manage",
     "priority.manage",
+    # Chatty (PLAN-FINAL §4.E): ver canales, presentes, eventos y coincidencias
+    # (y descargarlos) y gestionar canales y cuentas de Twitch.
+    "chatty.view",
+    "chatty.manage",
     PERM_GRANT,
 )
 
@@ -76,6 +80,10 @@ ROLE_TEMPLATES: dict[str, tuple[str, ...]] = {
         # `Moderador`).
         "whitelist.manage",
         "priority.manage",
+        # PLAN-FINAL §4.E: ver y gestionar Chatty (`Admin`, no `Moderador`); el
+        # dueño puede concederlos sueltos.
+        "chatty.view",
+        "chatty.manage",
     ),
 }
 

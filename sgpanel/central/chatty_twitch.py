@@ -1,0 +1,988 @@
+"""Cuentas de Twitch del panel: device flow desde la web y tokens cifrados.
+
+PLAN-FINAL §4.A. El dueño registra **una vez** una app **pública** de Twitch
+(sin client secret) y pone su Client ID en la variable de entorno que nombra
+`[central.chatty] client_id_env` (`SGPANEL_TWITCH_CLIENT_ID`). Los tokens se
+guardan cifrados con `cryptography.fernet.Fernet` y la clave de `key_env`
+(`SGPANEL_CHATTY_KEY`). Si falta cualquiera de las dos, las cuentas están
+desactivadas (`capabilities.accounts = false`) y Chatty sigue en IRC anónimo.
+
+Flujo (Device Code Grant Flow, sin URL de retorno pública):
+
+1. `POST https://id.twitch.tv/oauth2/device` -> `device_code, user_code,
+   verification_uri, interval, expires_in`.
+2. Sondeo de `POST https://id.twitch.tv/oauth2/token` con
+   `grant_type=urn:ietf:params:oauth:grant-type:device_code`, como mucho una vez
+   por `interval` y sin hilo propio (lo pide la vista con un GET).
+3. Al aceptar: `access_token, refresh_token, expires_in, scope`; después
+   `GET https://id.twitch.tv/oauth2/validate` da `user_id, login, scopes`.
+4. Refresco con `grant_type=refresh_token` (sin secret en cliente público). El
+   refresh token es **de un solo uso**: el nuevo se guarda cifrado en la misma
+   transacción.
+5. Revocación al borrar la cuenta (mejor esfuerzo).
+
+**Nada de esto sale nunca en una respuesta HTTP, en la auditoría, en el log ni
+en una herramienta de NexoBot:** el `device_code` se queda en memoria del
+servidor y los tokens solo se leen aquí para llamar a Twitch.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import os
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+from .. import audit
+from .chatty import ChattyStore
+from .config import CHATTY_SCOPES, ChattyConfig
+
+logger = logging.getLogger("sgpanel.chatty")
+
+DEVICE_URL = "https://id.twitch.tv/oauth2/device"
+TOKEN_URL = "https://id.twitch.tv/oauth2/token"
+VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
+REVOKE_URL = "https://id.twitch.tv/oauth2/revoke"
+HELIX_URL = "https://api.twitch.tv/helix"
+
+#: Se refresca el token de acceso este margen antes de que caduque.
+REFRESH_MARGIN_SECONDS = 120.0
+
+#: Flujos de device code vivos a la vez (PLAN-FINAL §4.A).
+MAX_LIVE_FLOWS = 5
+
+#: Tope de páginas de `moderation/channels` (100 por página): 100 canales.
+MAX_MODERATED_PAGES = 20
+
+#: Tope de bytes de una respuesta de Twitch que se acepta.
+MAX_HTTP_BYTES = 4 * 1024 * 1024
+
+#: Intervalo de validación de tokens (requisito de Twitch: cada hora).
+VALIDATE_INTERVAL_SECONDS = 3600.0
+
+
+class TwitchError(Exception):
+    """Fallo de Twitch con su código HTTP y su `message` (`authorization_pending`…).
+
+    El texto es el de Twitch, que no lleva tokens; nunca se construye con el
+    `device_code` ni con un token.
+    """
+
+    def __init__(self, status: int, code: str = "", detail: str = "") -> None:
+        self.status = int(status)
+        self.code = str(code or "")
+        self.detail = str(detail or "")
+        super().__init__(f"Twitch respondió {self.status}" + (f": {self.code}" if self.code else ""))
+
+
+class SecretKeyError(ValueError):
+    """`SGPANEL_CHATTY_KEY` no es una clave Fernet válida (sin enseñar el valor)."""
+
+
+@dataclass(frozen=True)
+class HttpResult:
+    """Respuesta mínima de un transporte HTTP (real o falso en tests)."""
+
+    status: int
+    body: bytes = b""
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    def json(self) -> dict[str, Any]:
+        try:
+            doc = json.loads(self.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, ValueError):
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """No sigue ningún 3xx: un token no se reenvía a otro origen."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+class UrllibTwitchHttp:
+    """Transporte real: `urllib` con TLS verificado, sin redirecciones ni proxy."""
+
+    def __init__(self) -> None:
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            _NoRedirect(),
+        )
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        form: Mapping[str, str] | None = None,
+        timeout: float = 20.0,
+    ) -> HttpResult:
+        data = None
+        send_headers = {"User-Agent": "sgpanel-chatty"}
+        send_headers.update(dict(headers or {}))
+        if form is not None:
+            data = urllib.parse.urlencode(dict(form)).encode("utf-8")
+            send_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        request = urllib.request.Request(url, data=data, headers=send_headers, method=method)
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                body = response.read(MAX_HTTP_BYTES + 1)
+                status = int(response.status)
+                head = {str(key): str(value) for key, value in response.headers.items()}
+        except urllib.error.HTTPError as exc:
+            body = exc.read(MAX_HTTP_BYTES + 1) if exc.fp is not None else b""
+            status = int(exc.code)
+            head = {str(key): str(value) for key, value in (exc.headers or {}).items()}
+        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+            raise TwitchError(0, "", f"no se pudo conectar con Twitch ({type(exc).__name__})") from None
+        if len(body) > MAX_HTTP_BYTES:
+            raise TwitchError(status, "", "respuesta demasiado grande")
+        return HttpResult(status=status, body=body, headers=head)
+
+
+# -- cifrado ----------------------------------------------------------------
+
+
+class SecretBox:
+    """Cifra y descifra los tokens con Fernet (la clave nunca se registra)."""
+
+    def __init__(self, key: str) -> None:
+        from cryptography.fernet import Fernet
+
+        try:
+            self._fernet = Fernet(str(key).strip().encode("ascii"))
+        except (ValueError, TypeError, UnicodeEncodeError) as exc:
+            raise SecretKeyError(
+                "SGPANEL_CHATTY_KEY no es una clave Fernet válida "
+                "(genérala con `python -c \"from cryptography.fernet import Fernet; "
+                "print(Fernet.generate_key().decode())\"`)"
+            ) from exc
+
+    def encrypt(self, text: str) -> bytes:
+        return self._fernet.encrypt(str(text).encode("utf-8"))
+
+    def decrypt(self, blob: Any) -> str:
+        from cryptography.fernet import InvalidToken
+
+        if blob is None:
+            return ""
+        data = bytes(blob) if not isinstance(blob, str) else blob.encode("utf-8")
+        try:
+            return self._fernet.decrypt(data).decode("utf-8")
+        except InvalidToken as exc:
+            raise SecretKeyError(
+                "un token guardado no se puede descifrar con SGPANEL_CHATTY_KEY"
+            ) from exc
+
+
+def load_secret_box(config: ChattyConfig, env: Mapping[str, str]) -> SecretBox | None:
+    """El `SecretBox` del proceso, o None si no hay clave (cuentas desactivadas)."""
+    key = str(env.get(config.key_env, "") or "").strip()
+    if not key:
+        return None
+    return SecretBox(key)
+
+
+# -- cliente de Twitch ------------------------------------------------------
+
+
+class TwitchClient:
+    """Las llamadas de Twitch que usa Chatty (OAuth y Helix), con transporte inyectable."""
+
+    def __init__(
+        self,
+        client_id: str,
+        *,
+        http: Any | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.client_id = str(client_id or "")
+        self.http = http if http is not None else UrllibTwitchHttp()
+        self.timeout = float(timeout)
+
+    # -- utilidades ------------------------------------------------------
+    @staticmethod
+    def _error(result: HttpResult) -> TwitchError:
+        detail = ""
+        code = ""
+        try:
+            doc = result.json()
+        except Exception:  # noqa: BLE001 - un cuerpo raro no cambia el error
+            doc = {}
+        if isinstance(doc, dict):
+            code = str(doc.get("message") or doc.get("error") or "")
+            detail = str(doc.get("error_description") or "")
+        return TwitchError(result.status, code, detail)
+
+    def _json(self, result: HttpResult) -> dict[str, Any]:
+        if result.status < 200 or result.status >= 300:
+            raise self._error(result)
+        return result.json()
+
+    def _helix(self, path: str, token: str, params: Iterable[tuple[str, str]]) -> dict[str, Any]:
+        query = urllib.parse.urlencode(list(params), doseq=True)
+        url = f"{HELIX_URL}{path}" + (f"?{query}" if query else "")
+        result = self.http.request(
+            "GET",
+            url,
+            headers={"Client-Id": self.client_id, "Authorization": f"Bearer {token}"},
+            timeout=self.timeout,
+        )
+        return self._json(result)
+
+    # -- OAuth -----------------------------------------------------------
+    def device_start(self) -> dict[str, Any]:
+        """`POST /oauth2/device`: `device_code, user_code, verification_uri…`."""
+        result = self.http.request(
+            "POST",
+            DEVICE_URL,
+            form={"client_id": self.client_id, "scopes": " ".join(CHATTY_SCOPES)},
+            timeout=self.timeout,
+        )
+        doc = self._json(result)
+        for key in ("device_code", "user_code", "verification_uri"):
+            if not isinstance(doc.get(key), str) or not doc.get(key):
+                raise TwitchError(result.status, "", f"respuesta de device sin `{key}`")
+        return doc
+
+    def device_poll(self, device_code: str) -> dict[str, Any]:
+        """Un sondeo del device flow. `authorization_pending` llega como `TwitchError`."""
+        result = self.http.request(
+            "POST",
+            TOKEN_URL,
+            form={
+                "client_id": self.client_id,
+                "scopes": " ".join(CHATTY_SCOPES),
+                "device_code": str(device_code),
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+            timeout=self.timeout,
+        )
+        return self._json(result)
+
+    def refresh(self, refresh_token: str) -> dict[str, Any]:
+        """`grant_type=refresh_token`; devuelve los tokens nuevos (rotados)."""
+        result = self.http.request(
+            "POST",
+            TOKEN_URL,
+            form={
+                "grant_type": "refresh_token",
+                "refresh_token": str(refresh_token),
+                "client_id": self.client_id,
+            },
+            timeout=self.timeout,
+        )
+        return self._json(result)
+
+    def validate(self, access_token: str) -> dict[str, Any]:
+        """`GET /oauth2/validate` -> `client_id, login, scopes, user_id, expires_in`."""
+        result = self.http.request(
+            "GET",
+            VALIDATE_URL,
+            headers={"Authorization": f"OAuth {access_token}"},
+            timeout=self.timeout,
+        )
+        return self._json(result)
+
+    def revoke(self, token: str) -> None:
+        """`POST /oauth2/revoke` (mejor esfuerzo: un fallo no impide el borrado)."""
+        self.http.request(
+            "POST",
+            REVOKE_URL,
+            form={"client_id": self.client_id, "token": str(token)},
+            timeout=self.timeout,
+        )
+
+    # -- Helix -----------------------------------------------------------
+    def get_users(
+        self, token: str, *, login: str = "", user_id: str = ""
+    ) -> list[dict[str, Any]]:
+        params: list[tuple[str, str]] = []
+        if login:
+            params.append(("login", str(login).lower()))
+        if user_id:
+            params.append(("id", str(user_id)))
+        doc = self._helix("/users", token, params)
+        data = doc.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def get_streams(self, token: str, logins: Iterable[str]) -> list[dict[str, Any]]:
+        params = [("user_login", str(item).lower()) for item in logins if str(item)]
+        if not params:
+            return []
+        doc = self._helix("/streams", token, params)
+        data = doc.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def get_chatters(
+        self, token: str, *, broadcaster_id: str, moderator_id: str
+    ) -> list[dict[str, Any]]:
+        """Todas las páginas de `chat/chatters` (la lista completa de logueados)."""
+        out: list[dict[str, Any]] = []
+        after = ""
+        for _ in range(MAX_MODERATED_PAGES):
+            params = [
+                ("broadcaster_id", str(broadcaster_id)),
+                ("moderator_id", str(moderator_id)),
+                ("first", "1000"),
+            ]
+            if after:
+                params.append(("after", after))
+            doc = self._helix("/chat/chatters", token, params)
+            data = doc.get("data")
+            if isinstance(data, list):
+                out.extend(item for item in data if isinstance(item, dict))
+            pagination = doc.get("pagination")
+            cursor = ""
+            if isinstance(pagination, dict):
+                cursor = str(pagination.get("cursor") or "")
+            if not cursor:
+                break
+            after = cursor
+        return out
+
+    def get_moderated_channels(self, token: str, user_id: str) -> list[str]:
+        """Ids de los canales donde esa cuenta es moderadora (paginado)."""
+        out: list[str] = []
+        after = ""
+        for _ in range(MAX_MODERATED_PAGES):
+            params = [("user_id", str(user_id)), ("first", "100")]
+            if after:
+                params.append(("after", after))
+            doc = self._helix("/moderation/channels", token, params)
+            data = doc.get("data")
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        broadcaster = str(item.get("broadcaster_id") or "")
+                        if broadcaster:
+                            out.append(broadcaster)
+            pagination = doc.get("pagination")
+            cursor = ""
+            if isinstance(pagination, dict):
+                cursor = str(pagination.get("cursor") or "")
+            if not cursor:
+                break
+            after = cursor
+        return out
+
+
+# -- cuentas ----------------------------------------------------------------
+
+
+class ChattyAccounts:
+    """Cuentas de Twitch guardadas (cifradas) y flujos de device code vivos."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        config: ChattyConfig,
+        store: ChattyStore | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        http: Any | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.config = config
+        self.store = store
+        self._env = env
+        self._http = http
+        self._clock = clock if clock is not None else time.time
+        self._lock = threading.RLock()
+        self._flows: dict[str, dict[str, Any]] = {}
+        self._box_error = ""
+        self._box: SecretBox | None = None
+        self._client: TwitchClient | None = None
+        self._build()
+
+    # -- configuración ---------------------------------------------------
+    def _env_map(self) -> Mapping[str, str]:
+        return self._env if self._env is not None else os.environ
+
+    def _build(self) -> None:
+        env = self._env_map()
+        client_id = str(env.get(self.config.client_id_env, "") or "").strip()
+        try:
+            self._box = load_secret_box(self.config, env)
+            self._box_error = ""
+        except SecretKeyError as exc:
+            # Nunca el valor: solo que la variable no sirve.
+            self._box = None
+            self._box_error = str(exc)
+        if client_id and self._box is not None:
+            self._client = TwitchClient(client_id, http=self._http)
+
+    @property
+    def enabled(self) -> bool:
+        """Las cuentas solo funcionan con Client ID **y** clave Fernet válida."""
+        return self._client is not None and self._box is not None
+
+    @property
+    def client(self) -> TwitchClient | None:
+        """El cliente de Twitch (None si faltan variables)."""
+        return self._client
+
+    @property
+    def box(self) -> SecretBox | None:
+        return self._box
+
+    def reconfigure(
+        self, *, env: Mapping[str, str] | None = None, http: Any | None = None
+    ) -> None:
+        """Reconstruye el cliente con otras variables o transporte (tests).
+
+        Nunca registra valores: solo se vuelve a leer si están las dos.
+        """
+        if env is not None:
+            self._env = env
+        if http is not None:
+            self._http = http
+        self._build()
+
+    def missing_env(self) -> list[str]:
+        """Qué variable falta (solo nombres; la UI lo explica, nunca el valor)."""
+        env = self._env_map()
+        missing: list[str] = []
+        if not str(env.get(self.config.client_id_env, "") or "").strip():
+            missing.append(self.config.client_id_env)
+        if self._box is None:
+            missing.append(self.config.key_env)
+        return missing
+
+    def capabilities(self) -> dict[str, bool]:
+        """Booleanos para la UI: cuentas, IRC autenticado, Get Chatters y directo."""
+        rows = self.account_rows() if self.enabled else []
+        ok = [row for row in rows if str(row["status"]) == "ok"]
+        scopes = {str(row["login"]): set(str(row["scopes"] or "").split()) for row in ok}
+        return {
+            "accounts": bool(self.enabled),
+            "irc_auth": any("chat:read" in item for item in scopes.values()),
+            "helix_chatters": any(
+                {"moderator:read:chatters", "user:read:moderated_channels"} <= item
+                for item in scopes.values()
+            ),
+            "live": bool(ok),
+        }
+
+    # -- filas -----------------------------------------------------------
+    def account_rows(self) -> list[dict[str, Any]]:
+        """Filas internas (con los blobs cifrados) en orden de alta."""
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM chatty_accounts ORDER BY added_at, id"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+
+    def account_row(self, account_id: int) -> dict[str, Any] | None:
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM chatty_accounts WHERE id = ?", (int(account_id),)
+            ).fetchone()
+        finally:
+            conn.close()
+        return dict(row) if row is not None else None
+
+    def _channel_ids(self, account_id: int) -> list[int]:
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT id FROM chatty_channels WHERE account_id = ? AND enabled = 1 "
+                "ORDER BY id",
+                (int(account_id),),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [int(row["id"]) for row in rows]
+
+    @staticmethod
+    def _public(row: dict[str, Any]) -> dict[str, Any]:
+        """Forma del contrato **sin** tokens ni blobs."""
+        return {
+            "id": int(row["id"]),
+            "login": str(row["login"]),
+            "display_name": str(row["display_name"] or ""),
+            "scopes": [item for item in str(row["scopes"] or "").split() if item],
+            "status": str(row["status"]),
+            "error": str(row["error"] or ""),
+            "expires_at": float(row["expires_at"] or 0.0),
+            "validated_at": None if row["validated_at"] is None else float(row["validated_at"]),
+            "channel_ids": [],
+        }
+
+    def accounts(self) -> list[dict[str, Any]]:
+        """Cuentas para `GET /api/chatty/accounts` (nunca tokens)."""
+        out = []
+        for row in self.account_rows():
+            item = self._public(row)
+            item["channel_ids"] = self._channel_ids(int(row["id"]))
+            out.append(item)
+        return out
+
+    # -- tokens ----------------------------------------------------------
+    def _now(self, now: float | None) -> float:
+        return float(self._clock() if now is None else now)
+
+    def _write_tokens(
+        self,
+        *,
+        user_id: str,
+        login: str,
+        display_name: str,
+        scopes: str,
+        access: str,
+        refresh: str,
+        expires_at: float,
+        validated_at: float | None,
+        status: str = "ok",
+        error: str = "",
+        added_by: str = "",
+        now: float,
+    ) -> int:
+        box = self._box
+        if box is None:
+            raise SecretKeyError("no hay clave para cifrar los tokens")
+        access_enc = box.encrypt(access)
+        refresh_enc = box.encrypt(refresh)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO chatty_accounts "
+                "(user_id, login, display_name, scopes, access_enc, refresh_enc, expires_at, "
+                " validated_at, status, error, added_by, added_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET login = excluded.login, "
+                "display_name = excluded.display_name, scopes = excluded.scopes, "
+                "access_enc = excluded.access_enc, refresh_enc = excluded.refresh_enc, "
+                "expires_at = excluded.expires_at, validated_at = excluded.validated_at, "
+                "status = excluded.status, error = excluded.error",
+                (
+                    str(user_id),
+                    str(login),
+                    str(display_name or ""),
+                    str(scopes or ""),
+                    access_enc,
+                    refresh_enc,
+                    float(expires_at),
+                    None if validated_at is None else float(validated_at),
+                    str(status),
+                    str(error or ""),
+                    str(added_by or ""),
+                    float(now),
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM chatty_accounts WHERE user_id = ?", (str(user_id),)
+            ).fetchone()
+            conn.commit()
+        finally:
+            conn.close()
+        return int(row["id"]) if row is not None else 0
+
+    def _refresh_row(self, row: dict[str, Any], now: float) -> dict[str, Any] | None:
+        """Refresca el token de una cuenta y persiste el **nuevo** refresh token.
+
+        Twitch rota el refresh token en cada refresco: si no se guarda el nuevo,
+        la cuenta se pierde. Un 401/400 en el refresco deja `status='invalid'`.
+        """
+        box = self._box
+        client = self._client
+        if box is None or client is None:
+            return None
+        try:
+            refresh_token = box.decrypt(row["refresh_enc"])
+        except SecretKeyError as exc:
+            self._mark_invalid(int(row["id"]), str(exc))
+            return None
+        if not refresh_token:
+            self._mark_invalid(int(row["id"]), "la cuenta no tiene refresh token")
+            return None
+        try:
+            doc = client.refresh(refresh_token)
+        except TwitchError as exc:
+            if exc.status in (400, 401):
+                self._mark_invalid(int(row["id"]), "el refresh token ya no vale")
+            return None
+        access = str(doc.get("access_token") or "")
+        new_refresh = str(doc.get("refresh_token") or "") or refresh_token
+        if not access:
+            self._mark_invalid(int(row["id"]), "Twitch no devolvió token de acceso")
+            return None
+        expires_in = doc.get("expires_in")
+        seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
+        scopes = str(doc.get("scope") or " ".join(CHATTY_SCOPES))
+        account_id = self._write_tokens(
+            user_id=str(row["user_id"]),
+            login=str(row["login"]),
+            display_name=str(row["display_name"] or ""),
+            scopes=scopes,
+            access=access,
+            refresh=new_refresh,
+            expires_at=now + max(0.0, seconds),
+            validated_at=now,
+            status="ok",
+            error="",
+            added_by=str(row["added_by"] or ""),
+            now=now,
+        )
+        fresh = self.account_row(account_id)
+        return fresh
+
+    def refresh_account(
+        self, account_id: int, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """Refresca la cuenta y devuelve su fila nueva (None si no se pudo).
+
+        Es la pieza que usa el sondeo ante un 401 de Helix y el refresco
+        programado: el refresh token rotado se guarda en la misma transacción.
+        """
+        row = self.account_row(account_id)
+        if row is None:
+            return None
+        return self._refresh_row(row, self._now(now))
+
+    def _mark_invalid(self, account_id: int, error: str) -> None:
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE chatty_accounts SET status = 'invalid', error = ? WHERE id = ?",
+                (str(error or "token no válido"), int(account_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def access_token(
+        self, row: dict[str, Any] | None, now: float | None = None
+    ) -> str | None:
+        """Token de acceso utilizable, refrescando si toca. None si no se puede."""
+        if row is None or self._box is None or self._client is None:
+            return None
+        moment = self._now(now)
+        if str(row["status"]) != "ok":
+            return None
+        expires = float(row["expires_at"] or 0.0)
+        if expires - REFRESH_MARGIN_SECONDS <= moment:
+            fresh = self._refresh_row(row, moment)
+            if fresh is None:
+                return None
+            row.update(fresh)
+        try:
+            return self._box.decrypt(row["access_enc"])
+        except SecretKeyError as exc:
+            self._mark_invalid(int(row["id"]), str(exc))
+            return None
+
+    def token_for_helix(self, now: float | None = None) -> tuple[dict[str, Any], str] | None:
+        """La cuenta `ok` más antigua y su token (para Get Streams y Get Users)."""
+        for row in self.account_rows():
+            token = self.access_token(row, now)
+            if token:
+                return row, token
+        return None
+
+    def token_for_irc(self) -> tuple[str, str] | None:
+        """`(login, token)` de la cuenta `ok` más antigua con `chat:read`."""
+        for row in self.account_rows():
+            if str(row["status"]) != "ok":
+                continue
+            if "chat:read" not in str(row["scopes"] or "").split():
+                continue
+            token = self.access_token(row)
+            if token:
+                return str(row["login"]), token
+        return None
+
+    # -- validación ------------------------------------------------------
+    def validate_all(self, now: float | None = None) -> int:
+        """Valida cada cuenta (obligatorio al arrancar y cada hora en Twitch).
+
+        Renueva `validated_at` y `expires_at`, refresca si el token de acceso
+        caducó y marca `invalid` lo que Twitch ya no acepta.
+        """
+        moment = self._now(now)
+        client = self._client
+        box = self._box
+        if client is None or box is None:
+            return 0
+        checked = 0
+        for row in self.account_rows():
+            account_id = int(row["id"])
+            token = self.access_token(row, moment)
+            if not token:
+                continue
+            try:
+                doc = client.validate(token)
+            except TwitchError as exc:
+                if exc.status in (400, 401):
+                    self._mark_invalid(account_id, "Twitch ya no acepta el token")
+                continue
+            expires_in = doc.get("expires_in")
+            seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
+            scopes = doc.get("scopes")
+            scope_text = " ".join(str(item) for item in scopes) if isinstance(scopes, list) else str(
+                row["scopes"] or ""
+            )
+            conn = audit.connect(self.db_path)
+            try:
+                conn.execute(
+                    "UPDATE chatty_accounts SET validated_at = ?, expires_at = ?, "
+                    "scopes = ?, status = 'ok', error = '' WHERE id = ?",
+                    (moment, moment + max(0.0, seconds), scope_text, account_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            checked += 1
+        return checked
+
+    # -- device flow -----------------------------------------------------
+    def start_flow(self, *, author: str, now: float | None = None) -> dict[str, Any]:
+        """Arranca un device flow. El `device_code` se queda en memoria."""
+        client = self._client
+        if client is None:
+            raise TwitchError(503, "accounts_disabled", "las cuentas de Twitch están desactivadas")
+        moment = self._now(now)
+        with self._lock:
+            alive = {
+                key: value
+                for key, value in self._flows.items()
+                if float(value["expires_at"]) > moment
+            }
+            if len(alive) >= MAX_LIVE_FLOWS:
+                raise TwitchError(
+                    429, "too_many_flows", f"ya hay {MAX_LIVE_FLOWS} flujos de cuenta vivos"
+                )
+            self._flows = alive
+        doc = client.device_start()
+        expires_in = doc.get("expires_in")
+        seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 1800.0
+        interval = doc.get("interval")
+        interval_s = float(interval) if isinstance(interval, (int, float)) and interval > 0 else 5.0
+        flow_id = uuid.uuid4().hex
+        with self._lock:
+            self._flows[flow_id] = {
+                "device_code": str(doc["device_code"]),
+                "author": str(author or ""),
+                "interval": interval_s,
+                "next_poll": moment,
+                "expires_at": moment + seconds,
+            }
+        return {
+            "flow_id": flow_id,
+            "user_code": str(doc["user_code"]),
+            # Twitch devuelve `verification_uri`; se acepta también la variante
+            # `verification_url` de algunos ejemplos antiguos.
+            "verification_uri": str(
+                doc.get("verification_uri") or doc.get("verification_url") or ""
+            ),
+            "expires_in": int(seconds),
+            "interval": int(max(1, round(interval_s))),
+        }
+
+    def poll_flow(
+        self, flow_id: str, *, author: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """Estado del flujo; sondea Twitch como mucho una vez por `interval`.
+
+        `None` = flujo desconocido o de otro autor (la ruta devuelve 404).
+        """
+        client = self._client
+        box = self._box
+        if client is None or box is None:
+            raise TwitchError(503, "accounts_disabled", "las cuentas de Twitch están desactivadas")
+        moment = self._now(now)
+        with self._lock:
+            flow = self._flows.get(str(flow_id))
+            if flow is None or str(flow.get("author") or "") != str(author or ""):
+                return None
+            if moment >= float(flow["expires_at"]):
+                self._flows.pop(str(flow_id), None)
+                return {"status": "expired"}
+            if moment < float(flow["next_poll"]):
+                return {"status": "pending"}
+            flow["next_poll"] = moment + float(flow["interval"])
+        try:
+            tokens = client.device_poll(str(flow["device_code"]))
+        except TwitchError as exc:
+            code = exc.code.lower()
+            if code in ("authorization_pending", ""):
+                if code == "" and exc.status not in (400, 428):
+                    return {"status": "error", "error": "Twitch no respondió al sondeo"}
+                return {"status": "pending"}
+            if code == "slow_down":
+                with self._lock:
+                    live = self._flows.get(str(flow_id))
+                    if live is not None:
+                        live["interval"] = float(live["interval"]) + 5.0
+                        live["next_poll"] = moment + float(live["interval"])
+                return {"status": "pending"}
+            if code in ("expired_token", "expired"):
+                with self._lock:
+                    self._flows.pop(str(flow_id), None)
+                return {"status": "expired"}
+            if code in ("access_denied", "denied"):
+                with self._lock:
+                    self._flows.pop(str(flow_id), None)
+                return {"status": "denied"}
+            return {"status": "error", "error": "Twitch rechazó el flujo del dispositivo"}
+        access = str(tokens.get("access_token") or "")
+        refresh = str(tokens.get("refresh_token") or "")
+        if not access or not refresh:
+            return {"status": "error", "error": "Twitch no devolvió los tokens"}
+        expires_in = tokens.get("expires_in")
+        seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
+        try:
+            info = client.validate(access)
+        except TwitchError:
+            return {"status": "error", "error": "Twitch no validó el token de la cuenta"}
+        user_id = str(info.get("user_id") or "")
+        login = str(info.get("login") or "")
+        if not user_id or not login:
+            return {"status": "error", "error": "Twitch no devolvió la cuenta"}
+        scopes_raw = info.get("scopes")
+        scopes = (
+            " ".join(str(item) for item in scopes_raw)
+            if isinstance(scopes_raw, list)
+            else str(tokens.get("scope") or " ".join(CHATTY_SCOPES))
+        )
+        account_id = self._write_tokens(
+            user_id=user_id,
+            login=login,
+            display_name=str(info.get("login") or login),
+            scopes=scopes,
+            access=access,
+            refresh=refresh,
+            expires_at=moment + max(0.0, seconds),
+            validated_at=moment,
+            status="ok",
+            error="",
+            added_by=str(author or ""),
+            now=moment,
+        )
+        with self._lock:
+            self._flows.pop(str(flow_id), None)
+        row = self.account_row(account_id)
+        account = self._public(row) if row is not None else None
+        if account is not None:
+            account["channel_ids"] = self._channel_ids(account_id)
+        return {"status": "ok", "account": account}
+
+    def live_flows(self) -> int:
+        with self._lock:
+            return len(self._flows)
+
+    # -- borrado ---------------------------------------------------------
+    def delete_account(self, account_id: int, *, now: float | None = None) -> list[int]:
+        """Desasocia sus canales, revoca el token (mejor esfuerzo) y borra.
+
+        Devuelve los ids de los canales que se quedaron sin cuenta: la ruta los
+        pasa a IRC y les deja el evento `capture_degraded reason=account_removed`.
+        """
+        moment = self._now(now)
+        row = self.account_row(account_id)
+        if row is None:
+            return []
+        channels = self._channel_ids(account_id)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE chatty_channels SET account_id = NULL, account_role = '', "
+                "account_checked_at = ? WHERE account_id = ?",
+                (moment, int(account_id)),
+            )
+            conn.execute("DELETE FROM chatty_accounts WHERE id = ?", (int(account_id),))
+            conn.commit()
+        finally:
+            conn.close()
+        client = self._client
+        box = self._box
+        if client is not None and box is not None:
+            for column in ("access_enc", "refresh_enc"):
+                try:
+                    token = box.decrypt(row[column])
+                except SecretKeyError:
+                    continue
+                if not token:
+                    continue
+                try:
+                    client.revoke(token)
+                except TwitchError:
+                    # Mejor esfuerzo: el borrado local ya está hecho.
+                    pass
+                break
+        return channels
+
+    # -- moderador -------------------------------------------------------
+    def channel_role(
+        self, channel: dict[str, Any], *, now: float | None = None
+    ) -> tuple[str, str]:
+        """`('broadcaster'|'moderator'|'', broadcaster_id)` de la cuenta del canal.
+
+        Es la comprobación de PLAN-FINAL §4.A: Get Users para el `broadcaster_id`
+        y, si la cuenta no es el streamer, Get Moderated Channels paginado. Un
+        fallo de Twitch devuelve `('', id)` (nunca se inventa un rol).
+        """
+        account = channel.get("account")
+        if not isinstance(account, dict):
+            return "", ""
+        row = self.account_row(int(account.get("id") or 0))
+        if row is None:
+            return "", ""
+        token = self.access_token(row, now)
+        client = self._client
+        if not token or client is None:
+            return "", ""
+        broadcaster_id = str(channel.get("broadcaster_id") or "")
+        if not broadcaster_id and self.store is not None:
+            raw = self.store.channel_row(int(channel.get("id") or 0))
+            broadcaster_id = str((raw or {}).get("broadcaster_id") or "")
+        try:
+            if not broadcaster_id:
+                users = client.get_users(token, login=str(channel.get("login") or ""))
+                broadcaster_id = str(users[0].get("id") or "") if users else ""
+            if not broadcaster_id:
+                return "", ""
+            if self.store is not None:
+                self.store.update_channel(
+                    int(channel.get("id") or 0), broadcaster_id=broadcaster_id
+                )
+            if str(row["user_id"]) == broadcaster_id:
+                return "broadcaster", broadcaster_id
+            moderated = client.get_moderated_channels(token, str(row["user_id"]))
+        except TwitchError:
+            return "", broadcaster_id
+        return ("moderator" if broadcaster_id in moderated else ""), broadcaster_id
+
+
+def env_capabilities(accounts: ChattyAccounts | None) -> dict[str, bool]:
+    """`capabilities` con la forma del contrato aunque no haya cuentas."""
+    if accounts is None:
+        return {
+            "accounts": False,
+            "irc_auth": False,
+            "helix_chatters": False,
+            "live": False,
+        }
+    return accounts.capabilities()

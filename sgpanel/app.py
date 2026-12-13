@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import logging
 import sqlite3
 import threading
 import time
@@ -1060,9 +1061,22 @@ def create_app(
 
                 sweeper = asyncio.create_task(_maintenance_loop())
                 tasks.append(sweeper)
+        # Chatty (PLAN-FINAL §4): los hilos de captura solo arrancan con
+        # `[central.chatty] enabled = true`; el `bind` deja que los tests
+        # inyecten el IRC y el transporte HTTP falsos en `app.state`.
+        if central is not None:
+            try:
+                central.chatty.bind(_app.state)
+                central.chatty.start()
+            except Exception:  # noqa: BLE001 - Chatty no impide servir el panel
+                logging.getLogger("sgpanel.chatty").exception(
+                    "Chatty no pudo arrancar la captura"
+                )
         try:
             yield
         finally:
+            if central is not None:
+                central.chatty.stop()
             for task in tasks:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1139,6 +1153,7 @@ def create_app(
     if central is not None:
         from .central import api_agent
         from .central import chat_routes
+        from .central import chatty_routes
         from .central import routes as central_routes
 
         application_routers = (
@@ -1150,6 +1165,7 @@ def create_app(
             routes.audit.router,
             central_routes.router,
             chat_routes.router,
+            chatty_routes.router,
             api_agent.router,
         )
         # Solo con `role == "central"`: las rutas del agente no usan cookie ni

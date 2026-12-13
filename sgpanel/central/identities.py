@@ -56,6 +56,13 @@ _COLUMNS = "cftools_id, steam64, name, name_source, fetched_at, miss_until"
 _CHUNK = 400
 
 
+def _remember_chatty_name(conn: Any, steam64: str, name: str, now: float) -> None:
+    """Histórico de nicks de Chatty, en la conexión del llamador (sin commit)."""
+    from ..users import _remember_chatty_name as remember
+
+    remember(conn, steam64, "cftools", name, now)
+
+
 def _valid_ids(cftools_ids: Iterable[Any]) -> list[str]:
     """`cftools_id` válidos, sin repetidos y en su orden (nada de basura a SQL)."""
     out: list[str] = []
@@ -193,6 +200,10 @@ class CftoolsIdentities:
                     "fetched_at = excluded.fetched_at, miss_until = NULL",
                     (cftools_id, steam64, name, float(now)),
                 )
+                # Chatty (PLAN-BASE §4): el nombre de CFTools entra en el
+                # histórico de nicks con su Steam64 cuando se conoce.
+                if steam64 and name:
+                    _remember_chatty_name(conn, steam64, name, float(now))
             conn.commit()
         finally:
             conn.close()
@@ -218,6 +229,26 @@ class CftoolsIdentities:
             "fetched_at = excluded.fetched_at, miss_until = NULL",
             (str(cftools_id), text, float(now)),
         )
+        self._remember_from_row(str(cftools_id), text, float(now))
+
+    def _remember_from_row(self, cftools_id: str, name: str, now: float) -> None:
+        """Copia el nombre al histórico de Chatty si esa fila ya tiene Steam64."""
+        if not str(name or "").strip():
+            return
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT steam64 FROM cftools_identities WHERE cftools_id = ?",
+                (str(cftools_id),),
+            ).fetchone()
+            steam64 = str((row["steam64"] if row is not None else "") or "").strip()
+            if steam64:
+                _remember_chatty_name(conn, steam64, str(name), float(now))
+                conn.commit()
+        except Exception:  # noqa: BLE001 - el histórico es un extra
+            conn.rollback()
+        finally:
+            conn.close()
 
     def mark_miss(self, cftools_id: str, until: float) -> None:
         """Apunta que CFTools no tiene a ese jugador hasta `until` (24 h)."""

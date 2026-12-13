@@ -14,6 +14,7 @@ cambios: implementa los pocos atributos que usan (`auth`, `fingerprint`,
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from typing import Any, Callable
@@ -23,6 +24,9 @@ from ..auth import AuthService
 from ..config import Config
 from . import store as store_mod
 from .chat import BOT_ID, BOT_NAME, ChatStore
+from .chatty import ChattyStore
+from .chatty_capture import ChattyService
+from .chatty_twitch import ChattyAccounts
 from .cftools import CftoolsClient
 from .commands import CommandQueue
 from .config import CentralSpec
@@ -33,6 +37,8 @@ from .store import Store
 
 #: Misma clave que `app.PURGE_STATE_KEY`: la purga de auditoría es diaria.
 PURGE_STATE_KEY = "audit_purge_day"
+
+logger = logging.getLogger("sgpanel.central")
 
 
 def _fingerprint(cfg: Config) -> str:
@@ -97,6 +103,24 @@ class Central:
         # BD del central para que sobrevivan al reinicio.
         self.identities = CftoolsIdentities(cfg.db_path)
         self.cftools = CftoolsClient(spec.cftools, identities=self.identities)
+        # Chatty (PLAN-FINAL §4.E): esquema y datos, cuentas de Twitch y el
+        # servicio de captura. El servicio no arranca hilos hasta que el
+        # `lifespan` llama a `start()` y `[central.chatty] enabled = true`.
+        self.chatty_store = ChattyStore(cfg.db_path, spec.chatty, clock=self.clock)
+        # Siembra idempotente del histórico de nicks desde lo que ya hay en la BD
+        # (`steam_profiles` y `cftools_identities`); el pasado no se recupera.
+        self.chatty_store.seed_names(now=self.clock())
+        self.chatty_accounts = ChattyAccounts(
+            cfg.db_path, spec.chatty, self.chatty_store, clock=self.clock
+        )
+        self.chatty = ChattyService(
+            cfg,
+            spec,
+            self.chatty_store,
+            self.chatty_accounts,
+            clock=self.clock,
+            central=self,
+        )
         self.fingerprint = _fingerprint(cfg)
 
     # -- lateral ----------------------------------------------------------
@@ -312,6 +336,18 @@ class Central:
         except sqlite3.OperationalError:  # modo password / BD sin `grants`
             return frozenset()
 
+    def perms_of(self, steam64: str) -> frozenset[str]:
+        """Permisos concedidos a una cuenta (público: lo usa el gate de NexoBot).
+
+        El dueño no está aquí: sus permisos son implícitos y el gate lo
+        comprueba aparte con `cfg.auth.owner_steam64`.
+        """
+        return self._perms_of(steam64)
+
+    def is_owner(self, steam64: str) -> bool:
+        """¿Ese Steam64 es dueño del panel (`[auth] owner_steam64`)?"""
+        return str(steam64 or "") in {str(item) for item in self.cfg.auth.owner_steam64}
+
     def _link_map(self) -> dict[str, frozenset[str]]:
         try:
             return users.link_map(self.cfg.db_path)
@@ -358,6 +394,12 @@ class Central:
                     )
                     break
         self.store.purge_events(moment)
+        # Chatty (PLAN-FINAL §4.B): alerta de sniping, nicks DayZ, refresco de
+        # perfiles de Steam de los conectados y retención de 30 días.
+        try:
+            summary["chatty"] = self.chatty.evaluate(moment)
+        except Exception:  # noqa: BLE001 - Chatty no puede tumbar la bandeja
+            logger.exception("Chatty: falló el ciclo de reglas")
         return summary
 
     # -- mantenimiento (el `lifespan` de create_app lo llama igual) --------

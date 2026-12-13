@@ -42,6 +42,9 @@ def test_catalog_is_the_spec_table_in_order():
         # BRIEF v2.1 §4: listas de CFTools del servidor.
         "whitelist.manage",
         "priority.manage",
+        # PLAN-FINAL §4.E: Chatty (ver y gestionar).
+        "chatty.view",
+        "chatty.manage",
         "perms.grant",
     )
 

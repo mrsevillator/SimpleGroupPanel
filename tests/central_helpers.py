@@ -79,6 +79,32 @@ class NoSteamGet:
         raise OSError("sin red en los tests")
 
 
+class OfflineIrc:
+    """Conexión de IRC que falla al instante: los tests del central no usan red.
+
+    Chatty arranca con el `lifespan` si está activado; con este doble el hilo de
+    IRC reintenta con backoff sin abrir un socket. Quien necesite una conexión
+    de mentira de verdad (para leer líneas) inyecta la suya antes del
+    `TestClient`.
+    """
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        self.sent: list[str] = []
+        self.connected = False
+
+    def connect(self) -> None:
+        raise OSError("sin red en los tests")
+
+    def send(self, line: str) -> None:
+        self.sent.append(str(line))
+
+    def read(self, timeout: float = 0.5) -> str | None:
+        return None
+
+    def close(self) -> None:
+        self.connected = False
+
+
 @contextlib.contextmanager
 def central_client(
     cfg: Config,
@@ -94,6 +120,9 @@ def central_client(
     app = create_app(cfg, queued_poll_interval=None, incidents_interval=0, **app_kwargs)
     app.state.steam_get = NoSteamGet()
     app.state.name_spawn = lambda job: job()
+    # Chatty (PLAN-FINAL §4): sin esto, con `enabled = true` el `lifespan`
+    # abriría un socket de verdad a Twitch en plena suite.
+    app.state.chatty_irc_factory = OfflineIrc
     # La tanda de nombres de CFTools (BRIEF v2.2) tampoco corre sola en los
     # tests: sin esto, cada lista podría dejar un hilo hablando con el CFTools
     # falso después de cerrarse. Quien la necesite inyecta su propio `spawn`.

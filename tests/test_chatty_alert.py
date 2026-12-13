@@ -1,0 +1,294 @@
+"""Alerta anti stream sniping: coincidencia, exclusiones y ciclo de vida (15-21).
+
+Se hace con la app central completa para comprobar lo que no se puede fallar:
+la incidencia lleva `server_id` del servidor donde juega el jugador y sale en
+`GET /api/servers/{id}/incidents`. El reloj es el del test (`Clock`), así que la
+foto sigue fresca aunque se evalúe «un día después».
+"""
+
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+
+from sgpanel import audit
+
+from .central_helpers import (
+    PLAYER,
+    T0,
+    TOKEN_A,
+    central_client,
+    make_central_config,
+    online_player,
+    principal,
+    snapshot_payload,
+)
+from .chatty_helpers import Clock
+
+RULE = "stream_sniping_suspect"
+
+
+def _send_snapshot(
+    client, players, *, now: float, server_id: str = "nexo-1", token: str = TOKEN_A
+) -> None:
+    body = snapshot_payload(server_id, players=players, sent_at=now)
+    response = client.post(
+        "/agent/v1/snapshot", json=body, headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 200, response.text
+
+
+def _set_steam_profile(cfg, steam64: str, name: str) -> None:
+    conn = audit.connect(cfg.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO steam_profiles (steam64, name, avatar_url, fetched_at) "
+            "VALUES (?, ?, '', ?) ON CONFLICT(steam64) DO UPDATE SET name = excluded.name",
+            (steam64, name, T0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def env(tmp_path: Path, *, players=None, chatty: dict | None = None):
+    """App central con Chatty activo, reloj de test y una foto fresca."""
+    cfg = make_central_config(tmp_path, central={"chatty": chatty or {"enabled": True}})
+    clock = Clock(T0)
+    with central_client(cfg, principal(owner=True), clock=clock) as client:
+        central = client.app.state.central
+        _send_snapshot(
+            client,
+            players if players is not None else [online_player(PLAYER, name="Jugador")],
+            now=clock(),
+        )
+        channel = central.chatty_store.add_channel(login="canal_demo")
+        yield client, central, cfg, channel, clock
+
+
+def _incidents(cfg) -> list[dict]:
+    return audit.active_incidents(cfg.db_path, RULE)
+
+
+def _viewers(central, channel, *logins: str, at: float) -> None:
+    for login in logins:
+        central.chatty_store.open_presence(int(channel["id"]), login, at=at, source="irc")
+
+
+# -- 15. nick de Steam actual y bandeja del servidor -------------------------
+
+
+def test_nick_de_steam_actual_abre_aviso_en_el_servidor_correcto(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        _set_steam_profile(cfg, PLAYER, "Sn1per Joe")
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        found = _incidents(cfg)
+        assert len(found) == 1
+        incident = found[0]
+        assert incident["severity"] == "warning"
+        assert incident["server_id"] == "nexo-1"
+        assert "sniperjoe" in incident["title"]
+        evidence = incident["evidence"]
+        assert evidence["match_rule"] == "approx"
+        assert evidence["score"] == 1.0
+        assert evidence["name_source"] == "steam_current"
+        assert evidence["server_id"] == "nexo-1"
+        # Y sale en la bandeja del servidor donde juega el jugador.
+        inbox = client.get("/api/servers/nexo-1/incidents").json()
+        assert any(item["rule"] == RULE for item in inbox["incidents"])
+        other = client.get("/api/servers/nexo-2/incidents").json()
+        assert not any(item["rule"] == RULE for item in other["incidents"])
+
+
+# -- 16-17. otros orígenes del nick -----------------------------------------
+
+
+def test_nick_pasado_de_steam(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        _set_steam_profile(cfg, PLAYER, "Otro Nombre")
+        central.chatty_store.remember_name(PLAYER, "steam", "Sniper Joe", now=clock() - 86400)
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        incident = _incidents(cfg)[0]
+        assert incident["evidence"]["name_source"] == "steam_past"
+        assert incident["evidence"]["player_name"] == "Sniper Joe"
+
+
+def test_nombre_dayz_de_la_foto(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="Sn1per_Joe99")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        incident = _incidents(cfg)[0]
+        assert incident["evidence"]["name_source"] == "dayz"
+        assert incident["evidence"]["player_name"] == "Sn1per_Joe99"
+
+
+def test_nombre_de_cftools(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        central.chatty_store.remember_name(PLAYER, "cftools", "Sniper Joe", now=clock())
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        incident = _incidents(cfg)[0]
+        assert incident["evidence"]["name_source"] == "cftools"
+
+
+# -- 18. exclusiones ---------------------------------------------------------
+
+
+def _replace_photo(central, name: str, now: float) -> None:
+    central.store.apply_snapshot(
+        snapshot_payload("nexo-1", players=[online_player(PLAYER, name=name)], sent_at=now)
+    )
+
+
+def test_exclusiones_no_abren_incidencia(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        store = central.chatty_store
+        channel_id = int(channel["id"])
+
+        # Nombre corto (< 5): nunca.
+        _replace_photo(central, "Alx", clock())
+        _viewers(central, channel, "alx", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+
+        # Nombre común por defecto de DayZ.
+        _replace_photo(central, "Survivor", clock())
+        store.open_presence(channel_id, "survivor", at=clock() - 30)
+        central.evaluate_incidents(clock() + 1)
+        assert _incidents(cfg) == []
+
+        # Bot del chat.
+        store.remember_name(PLAYER, "dayz", "Nightbot", now=clock())
+        store.open_presence(channel_id, "nightbot", at=clock() - 30)
+        central.evaluate_incidents(clock() + 2)
+        assert _incidents(cfg) == []
+
+        # El propio streamer.
+        store.remember_name(PLAYER, "dayz", "Sniper Joe", now=clock())
+        store.set_streamer_steam64(channel_id, PLAYER)
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock() + 3)
+        assert _incidents(cfg) == []
+
+        # Al quitar el streamer del canal vuelve a coincidir.
+        store.set_streamer_steam64(channel_id, "")
+        central.evaluate_incidents(clock() + 4)
+        assert len(_incidents(cfg)) == 1
+
+        # Directo apagado (`live = false`): no se evalúa.
+        for incident in _incidents(cfg):
+            audit.close_incident(cfg.db_path, int(incident["id"]), by="test", note="limpieza")
+        central.chatty._rt(channel_id)["live"] = False
+        central.evaluate_incidents(clock() + 5)
+        assert _incidents(cfg) == []
+
+
+# -- 19. coincidencia aproximada --------------------------------------------
+
+
+def test_sn1per_joe99_casa_con_sniperjoe_y_sniperjoettv(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="Sn1per_Joe99")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        _viewers(central, channel, "sniperjoe", "sniperjoettv", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        found = _incidents(cfg)
+        # Un aviso por jugador, canal y día; las dos cuentas van en la evidencia.
+        assert len(found) == 1
+        pairs = {item["viewer_login"]: item["score"] for item in found[0]["evidence"]["matches"]}
+        assert pairs["sniperjoe"] == 1.0
+        assert 0.85 <= pairs["sniperjoettv"] < 1.0
+        assert found[0]["evidence"]["viewer_login"] == "sniperjoe"
+        assert "idéntico a" in found[0]["title"] or "parecido al 100 %" in found[0]["title"]
+
+
+def test_nombres_cortos_y_parecidos_lejanos_no_casan(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="alexis")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        # `alex` normaliza a 4 caracteres: por debajo de `min_name_length`.
+        _viewers(central, channel, "alex", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+        # `ramiro` se queda por debajo del umbral 0,85.
+        _viewers(central, channel, "ramiro", at=clock() - 30)
+        central.evaluate_incidents(clock() + 1)
+        assert _incidents(cfg) == []
+
+
+# -- 20. ciclo de vida -------------------------------------------------------
+
+
+def test_touch_mientras_sigue_y_cierre_automatico(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        _set_steam_profile(cfg, PLAYER, "Sniper Joe")
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        first = _incidents(cfg)[0]
+        central.evaluate_incidents(clock() + 20)
+        again = _incidents(cfg)[0]
+        assert again["id"] == first["id"]
+        assert float(again["updated_at"]) > float(first["updated_at"])
+        # El espectador se va: a los 600 s sin condición se cierra sola.
+        central.chatty_store.close_presence(int(channel["id"]), "sniperjoe", at=clock() + 21)
+        central.evaluate_incidents(clock() + 21 + 570)
+        assert [item["state"] for item in _incidents(cfg)] == ["open"]
+        summary = central.evaluate_incidents(clock() + 21 + 601)
+        assert summary["chatty"]["closed"] == 1
+        assert _incidents(cfg) == []
+        closed = audit.list_incidents(cfg.db_path, state="closed", limit=10)
+        assert any(item["rule"] == RULE for item in closed)
+
+
+def test_cierre_manual_no_reabre_ese_dia_y_si_al_siguiente(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        _set_steam_profile(cfg, PLAYER, "Sniper Joe")
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        incident = _incidents(cfg)[0]
+        audit.close_incident(cfg.db_path, int(incident["id"]), by="test", note="revisado")
+        central.evaluate_incidents(clock() + 5)
+        assert _incidents(cfg) == []
+        # Al día siguiente la clave (con el día) cambia y vuelve a avisar; el
+        # agente sigue publicando fotos, así que el jugador sigue en línea.
+        clock.advance(86400)
+        _replace_photo(central, "Sniper Joe", clock())
+        central.evaluate_incidents(clock())
+        assert len(_incidents(cfg)) == 1
+
+
+# -- 21. registro de coincidencias ------------------------------------------
+
+
+def test_la_coincidencia_sobrevive_al_aviso(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        _set_steam_profile(cfg, PLAYER, "Sniper Joe")
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        central.evaluate_incidents(clock() + 20)
+        matches = central.chatty_store.matches(steam64=PLAYER)
+        assert len(matches) == 1
+        assert matches[0]["viewer_login"] == "sniperjoe"
+        assert matches[0]["name_source"] == "steam_current"
+        assert matches[0]["match_rule"] == "approx"
+        assert matches[0]["last_at"] == clock() + 20
+        assert matches[0]["incident_id"] == int(_incidents(cfg)[0]["id"])
+        listed = client.get("/api/chatty/matches", params={"steam64": PLAYER}).json()
+        assert len(listed["matches"]) == 1

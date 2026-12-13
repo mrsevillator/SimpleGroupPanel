@@ -89,6 +89,9 @@ SEVERITY = {
     # V3 §10: el solape es el aviso importante; el del cierre reciente es menor.
     "panel_while_playing": "critical",
     "panel_while_playing_recent": "warning",
+    # Chatty (PLAN-FINAL §4.B): un nick parecido es un indicio para revisar a
+    # mano, nunca una prueba; jamás pasa de `warning`.
+    "stream_sniping_suspect": "warning",
 }
 
 SEVERITY_VALUES = ("critical", "warning")

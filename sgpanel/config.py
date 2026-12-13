@@ -130,6 +130,10 @@ class DayzConfig:
     # "local" = la máquina del panel (que es la del servidor: lee sus ficheros);
     # o un nombre IANA ("Europe/Madrid") vía `zoneinfo`.
     adm_timezone: str = "local"
+    # B3 §3 (PLAN §2): lista de mods de reserva cuando no se puede leer la línea
+    # de comandos del `DayZServer_x64.exe`. Rutas relativas a `server_dir` o
+    # absolutas; **nunca** se recorren todos los `@*`.
+    mods: tuple[str, ...] = ()
 
 
 @dataclass
@@ -283,6 +287,23 @@ class Config:
             if not Path(self.dayz.server_dir).is_dir():
                 problems.append(
                     f"dayz.server_dir no es un directorio: {self.dayz.server_dir}"
+                )
+
+        # B3 §3: `[dayz] mods` es una lista de carpetas de mod, no una línea de
+        # comandos. Una ruta relativa necesita `server_dir` para resolverse.
+        for entry in self.dayz.mods:
+            text = str(entry).strip()
+            if not text or "\x00" in text or ";" in text:
+                problems.append(
+                    f"dayz.mods tiene una entrada inválida: {entry!r} "
+                    "(una carpeta por elemento, sin «;»)"
+                )
+                continue
+            if not Path(text).expanduser().is_absolute() and (
+                self.dayz.server_dir is None or str(self.dayz.server_dir).strip() == ""
+            ):
+                problems.append(
+                    f"dayz.mods relativo exige dayz.server_dir: {text!r}"
                 )
 
         # BRIEF h4-admtime: la hora del ADM se lee en esta zona.
@@ -660,6 +681,7 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
         types_xml=_resolve(dayz.get("types_xml"), "dayz.types_xml", base),
         adm_timezone=_as_str(dayz.get("adm_timezone"), "dayz.adm_timezone", "local").strip()
         or "local",
+        mods=_as_str_list(dayz.get("mods"), "dayz.mods", ()),
     )
     cfg.rcon = RconConfig(
         host=_as_str(rcon.get("host"), "rcon.host", "127.0.0.1"),

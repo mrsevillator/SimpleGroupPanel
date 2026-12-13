@@ -219,7 +219,7 @@ def _photo(cfg: Config, db: Path, steam64: str) -> dict[str, Any] | None:
             doc, source_mod = inventorysource.read_photo(profile, steam64)
             if doc is not None:
                 # `read_photo` ya validó: se recuenta sin fiarse del documento.
-                count = inventory.validate_snapshot(doc)
+                count = inventory.validate_photo(doc)
                 return {
                     "doc": doc,
                     "count": count,
@@ -243,7 +243,7 @@ def _photo(cfg: Config, db: Path, steam64: str) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
     try:
-        count = inventory.validate_snapshot(data)
+        count = inventory.validate_photo(data)
     except inventory.SnapshotDataError:
         return None
     taken = _epoch(data.get("taken_at"))

@@ -30,6 +30,7 @@ from typing import Any, Callable, Mapping
 
 from .commands import CommandExecutor
 from .config import AgentConfig
+from .invdb import build_agent_inventory
 from .snapshot import SnapshotBuilder, iso_z
 
 logger = logging.getLogger("sgpanel.agent")
@@ -182,6 +183,7 @@ class AgentRunner:
         sleep: Callable[[float], None] | None = None,
         builder: SnapshotBuilder | None = None,
         executor: CommandExecutor | None = None,
+        inventory: Any | None = None,
     ) -> None:
         self.cfg = cfg
         self.agent = agent
@@ -190,7 +192,16 @@ class AgentRunner:
         self.clock = clock if clock is not None else time.time
         self.status = AgentStatus(self.clock)
         self.builder = builder if builder is not None else SnapshotBuilder(clock=self.clock)
-        self.executor = executor if executor is not None else CommandExecutor(cfg, clock=self.clock)
+        # B3: `players.db` como fuente de `inventory_photo`. Sin `server_dir` no
+        # hay catálogo y el ejecutor se queda con la foto del mod.
+        self.inventory = (
+            inventory if inventory is not None else build_agent_inventory(cfg, clock=self.clock)
+        )
+        self.executor = (
+            executor
+            if executor is not None
+            else CommandExecutor(cfg, clock=self.clock, inventory=self.inventory)
+        )
         # Cursor de eventos que el central confirmó (o el local si no dijo nada).
         self.events_cursor: str | None = None
         self._pending_results: list[dict[str, Any]] = []
@@ -392,6 +403,10 @@ class AgentRunner:
         if self._threads:
             return
         self._stop.clear()
+        # B3: catálogo en su propio hilo (no bloquea `/healthz`) y vigía de
+        # guardados. Los dos son demonio y nunca lanzan.
+        if self.inventory is not None:
+            self.inventory.start()
         for target, name in (
             (self.publish_forever, "sgpanel-agent-publish"),
             (self.poll_forever, "sgpanel-agent-poll"),
@@ -403,6 +418,8 @@ class AgentRunner:
     def stop(self) -> None:
         """Señala la parada y espera un poco a los hilos (son demonio)."""
         self._stop.set()
+        if self.inventory is not None:
+            self.inventory.stop()
         for thread in self._threads:
             thread.join(timeout=2.0)
         self._threads.clear()

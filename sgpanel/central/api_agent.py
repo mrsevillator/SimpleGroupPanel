@@ -188,6 +188,14 @@ async def api_agent_results(
     results = body.get("results")
     if not isinstance(results, list):
         raise HTTPException(400, "results debe ser una lista")
+    # Cada elemento es un resultado del contrato, es decir un objeto. Un cuerpo
+    # cuyo `results` es una lista anidada de listas (miles de niveles) no es un
+    # lote de resultados y se rechaza con 400 en vez de aceptarlo en silencio:
+    # hasta Python 3.13 lo cortaba `json.loads` con `RecursionError`, y desde
+    # 3.14 ese anidamiento se parsea sin más (sospecha 2 de Neon).
+    for index, result in enumerate(results):
+        if not isinstance(result, dict):
+            raise HTTPException(400, f"results[{index}] debe ser un objeto")
     central = _central(request)
     await asyncio.to_thread(central.commands.record_results, server_id, results)
     return JSONResponse({"ok": True})

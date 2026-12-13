@@ -409,7 +409,12 @@ def test_a_nested_status_json_does_not_crash_the_agent(tmp_path: Path):
 
     status = adminqueue.channel_status(profile, base=base)
     assert status["alive"] is False
-    assert "ilegible" in status["reason"]
+    # Según la versión de Python, `json.loads` corta el anidamiento con
+    # `RecursionError` («ilegible») o lo parsea y entonces el documento no es un
+    # objeto («no es un objeto JSON»). Desde 3.14 pasa lo segundo; las dos cosas
+    # dicen lo mismo: el latido no sirve.
+    assert "status.json" in status["reason"]
+    assert "ilegible" in status["reason"] or "objeto" in status["reason"]
 
     result = _executor(profile, tmp_path).handle(_command("c_nested_status", "inventory_photo", PLAYER))
     assert result["ok"] is True

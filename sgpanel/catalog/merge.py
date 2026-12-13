@@ -1,0 +1,316 @@
+"""Mezcla de los configs de varios addons imitando al motor de DayZ.
+
+Pasos:
+1. `CfgPatches` y `requiredAddons` de cada addon.
+2. Orden topológico estable (Kahn) por `requiredAddons`, desempatando por el
+   orden de la lista de mods y después por la ruta. Un ciclo o un requisito
+   ausente se anota y se cae a ese mismo orden.
+3. Aplicación en orden sobre un árbol **sin resolver** de `CfgVehicles`,
+   `CfgWeapons` y `CfgMagazines`, sin distinguir mayúsculas y conservando el
+   nombre canónico. Reabrir una clase pisa propiedad a propiedad (también con
+   arrays vacíos), `+=` concatena y `delete` borra la clase.
+4. Resolución al final, subiendo por los padres con memo y corte de ciclos, para
+   que el override de una base alcance a sus derivadas.
+5. Rejilla: `itemsCargoSize` directo o el de la subclase `Cargo` (que también
+   se hereda), el más cercano en la cadena. Si ambos están en el mismo nivel,
+   gana el directo y se marca `cargo_ambiguous`.
+"""
+
+from __future__ import annotations
+
+import heapq
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from .rap import OP_APPEND, OP_DELETE, OP_SET, RapClass
+
+#: Raíces que entran en el catálogo, en orden de preferencia ante colisiones.
+ROOT_NAMES = ("cfgvehicles", "cfgweapons", "cfgmagazines")
+
+#: Se sube a la huella de caché: cambiar el lector invalida lo resuelto.
+READER_REVISION = "catalog-b1-1"
+
+
+@dataclass
+class Addon:
+    """Un PBO con config: sus árboles por miembro, su mod y su posición."""
+
+    key: str
+    mod: str | None
+    order: int
+    configs: list[RapClass] = field(default_factory=list)
+    partial: bool = False
+    path: Path | None = None
+
+    def patches(self) -> dict[str, list[str]]:
+        """`CfgPatches` de todos sus miembros: nombre -> requiredAddons."""
+        found: dict[str, list[str]] = {}
+        for config in self.configs:
+            patches = config.child("CfgPatches")
+            if patches is None:
+                continue
+            for node in patches.classes.values():
+                if node.extern or node.deleted:
+                    continue
+                required = _strings(node.own("requiredAddons"))
+                found[node.name] = required
+        return found
+
+    def required_names(self) -> list[str]:
+        names: list[str] = []
+        for required in self.patches().values():
+            for name in required:
+                if name not in names:
+                    names.append(name)
+        return names
+
+
+def _key(name: str) -> str:
+    return name.lower()
+
+
+def _strings(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _grid(value: Any) -> list[int] | None:
+    """Par [ancho, alto] positivo a partir de un valor de config, o None.
+
+    Un `{0,0}` del config no es una rejilla usable (p. ej. `Weapon_Base`), así
+    que se devuelve None en vez de pintar una cuadrícula vacía.
+    """
+    if not isinstance(value, list) or len(value) != 2:
+        return None
+    out: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        out.append(int(item))
+    if out[0] <= 0 or out[1] <= 0:
+        return None
+    return out
+
+
+def _number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _fold(ops: Iterable[tuple[str, Any]], inherited: Any) -> Any:
+    value = inherited
+    for op, payload in ops:
+        if op == OP_SET:
+            value = payload
+        elif op == OP_APPEND:
+            base = value if isinstance(value, list) else []
+            value = list(base) + list(payload)
+        else:  # OP_DELETE
+            value = None
+    return value
+
+
+def order_addons(addons: list[Addon]) -> tuple[list[Addon], list[str]]:
+    """Orden topológico estable; devuelve (addons ordenados, avisos)."""
+    warnings: list[str] = []
+    providers: dict[str, list[int]] = {}
+    for index, addon in enumerate(addons):
+        for patch in addon.patches():
+            providers.setdefault(_key(patch), []).append(index)
+
+    dependencies: list[set[int]] = [set() for _ in addons]
+    for index, addon in enumerate(addons):
+        for required in addon.required_names():
+            targets = providers.get(_key(required))
+            if not targets:
+                warnings.append(f"{addon.key}: requiredAddons ausente «{required}»")
+                continue
+            for target in targets:
+                if target != index:
+                    dependencies[index].add(target)
+
+    dependents: list[list[int]] = [[] for _ in addons]
+    indegree = [0] * len(addons)
+    for index, required_by in enumerate(dependencies):
+        indegree[index] = len(required_by)
+        for target in required_by:
+            dependents[target].append(index)
+
+    heap: list[tuple[int, str, int]] = [
+        (addons[index].order, addons[index].key, index)
+        for index in range(len(addons))
+        if indegree[index] == 0
+    ]
+    heapq.heapify(heap)
+    ordered: list[Addon] = []
+    while heap:
+        _, _, index = heapq.heappop(heap)
+        ordered.append(addons[index])
+        for dependent in dependents[index]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                heapq.heappush(
+                    heap, (addons[dependent].order, addons[dependent].key, dependent)
+                )
+
+    if len(ordered) < len(addons):
+        remaining = [addon for index, addon in enumerate(addons) if indegree[index] > 0]
+        remaining.sort(key=lambda addon: (addon.order, addon.key))
+        names = ", ".join(addon.key for addon in remaining)
+        warnings.append(f"ciclo en requiredAddons; se cae al orden de la lista: {names}")
+        ordered.extend(remaining)
+    return ordered, warnings
+
+
+def build_roots(addons: list[Addon]) -> dict[str, RapClass]:
+    """Aplica los addons ya ordenados sobre un árbol sin resolver."""
+    roots: dict[str, RapClass] = {}
+    for addon in addons:
+        for config in addon.configs:
+            for name, node in config.classes.items():
+                if name not in ROOT_NAMES or node.deleted:
+                    continue
+                target = roots.get(name)
+                if target is None:
+                    target = RapClass(name=node.name)
+                    roots[name] = target
+                target.absorb(node, addon.mod)
+    return roots
+
+
+class _Resolver:
+    """Resuelve propiedades subiendo por los padres, con memo y corte de ciclos."""
+
+    def __init__(self, roots: dict[str, RapClass], warnings: list[str]):
+        self.roots = roots
+        self.warnings = warnings
+        self._memo: dict[int, dict[str, Any]] = {}
+
+    # -- propiedades ----------------------------------------------------
+    def props(self, node: RapClass, lookup: Callable[[str], RapClass | None]) -> dict[str, Any]:
+        return self._resolve(node, lookup, frozenset())
+
+    def _resolve(
+        self,
+        node: RapClass,
+        lookup: Callable[[str], RapClass | None],
+        stack: frozenset[int],
+    ) -> dict[str, Any]:
+        cached = self._memo.get(id(node))
+        if cached is not None:
+            return cached
+        inherited: dict[str, Any] = {}
+        if node.parent:
+            parent = lookup(node.parent)
+            if parent is None:
+                self.warnings.append(f"{node.name}: padre ausente «{node.parent}»")
+            elif id(parent) in stack or id(parent) == id(node):
+                self.warnings.append(f"{node.name}: ciclo de herencia con «{node.parent}»")
+            else:
+                inherited = self._resolve(parent, lookup, stack | {id(node)})
+        resolved = dict(inherited)
+        for key, ops in node.ops.items():
+            resolved[key] = _fold(ops, inherited.get(key))
+        self._memo[id(node)] = resolved
+        return resolved
+
+    def root_lookup(self, root_key: str) -> Callable[[str], RapClass | None]:
+        root = self.roots[root_key]
+
+        def lookup(name: str) -> RapClass | None:
+            return root.classes.get(_key(name))
+
+        return lookup
+
+    def chain(self, root_key: str, node: RapClass) -> list[RapClass]:
+        """Cadena de ancestros de `node` (él primero), cortando ciclos."""
+        lookup = self.root_lookup(root_key)
+        out: list[RapClass] = []
+        seen: set[int] = set()
+        current: RapClass | None = node
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            out.append(current)
+            current = lookup(current.parent) if current.parent else None
+        return out
+
+    def nested_props(self, node: RapClass, chain: list[RapClass]) -> dict[str, Any]:
+        """Propiedades de una clase anidada (p. ej. `Cargo`), con su ámbito."""
+        scopes = list(chain)
+
+        def lookup(name: str) -> RapClass | None:
+            for scope in scopes:
+                found = scope.classes.get(_key(name))
+                if found is not None:
+                    return found
+            for root in self.roots.values():
+                found = root.classes.get(_key(name))
+                if found is not None:
+                    return found
+            return None
+
+        return self.props(node, lookup)
+
+
+def _entry(node: RapClass, props: dict[str, Any], chain: list[RapClass], resolver: _Resolver) -> dict[str, Any]:
+    size = _grid(props.get("itemsize"))
+    cargo, ambiguous = _cargo(chain, resolver)
+    display_name = props.get("displayname")
+    if not isinstance(display_name, str) or not display_name or display_name.lower().startswith("$str_"):
+        display_name = None
+    return {
+        "name": node.name,
+        "display_name": display_name,
+        "size": size,
+        "cargo": cargo,
+        "cargo_ambiguous": ambiguous,
+        "attachments": _strings(props.get("attachments")),
+        "slots": _strings(props.get("inventoryslot")),
+        "qmax": _number(props.get("varquantitymax")),
+        "mod": node.mod,
+    }
+
+
+def _cargo(chain: list[RapClass], resolver: _Resolver) -> tuple[list[int] | None, bool]:
+    for level in chain:
+        declared = level.declares("itemscargosize")
+        direct = _grid(level.own("itemscargosize")) if declared else None
+        cleared = declared and direct is None
+        cargo_node = level.classes.get("cargo")
+        cargo = None
+        if cargo_node is not None and not cargo_node.extern and not cargo_node.deleted:
+            nested = resolver.nested_props(cargo_node, chain)
+            cargo = _grid(nested.get("itemscargosize"))
+        if direct is not None and cargo is not None:
+            return direct, True
+        if direct is not None:
+            return direct, False
+        if cargo is not None:
+            return cargo, False
+        if cleared:
+            return None, False
+    return None, False
+
+
+def build_entries(addons: list[Addon]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Mezcla los addons y devuelve ({clase en minúsculas: entrada}, avisos)."""
+    ordered, warnings = order_addons(addons)
+    roots = build_roots(ordered)
+    resolver = _Resolver(roots, warnings)
+    entries: dict[str, dict[str, Any]] = {}
+    for root_key in ROOT_NAMES:
+        root = roots.get(root_key)
+        if root is None:
+            continue
+        for key, node in root.classes.items():
+            if node.extern or node.deleted or key in entries:
+                continue
+            chain = resolver.chain(root_key, node)
+            props = resolver.props(node, resolver.root_lookup(root_key))
+            entries[key] = _entry(node, props, chain, resolver)
+    return entries, warnings

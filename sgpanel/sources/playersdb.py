@@ -1,7 +1,10 @@
 """Lectura de `players.db` (SQLite vanilla) y backup/update para el reset (SPEC §4.3, §5.3).
 
 Reglas: lectura siempre `mode=ro`, `timeout=2`, solo `Id, Alive, UID, length(Data)`.
-Nunca se parsea ni se edita el blob `Data`.
+Este módulo **no** parsea el blob `Data`: solo mide su longitud. El inventario real
+lo lee `sgpanel/inventory_db.py`, que usa `connect_readonly` de aquí y el lector
+`sgpanel/sources/playersdb_blob.py` sobre una única fila (`SELECT Alive, Data FROM
+Players WHERE UID=?`). El blob sigue sin editarse en ningún sitio.
 """
 
 from __future__ import annotations

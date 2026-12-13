@@ -28,7 +28,82 @@ AUTH_MODES = ("steam", "password")
 TLS_MODES = ("proxy", "self")
 CONFLICT_SCOPES = ("privileged", "all")
 # V3 §2 y §3: Steam64 sintáctico (sin la parte de cuenta individual de Steam).
-STEAM64_RE = re.compile(r"^7656119[0-9]{10}$")
+# `\A…\Z` y no `^…$`: `$` acepta un `\n` final (`…%0A`), que colaba un Steam64
+# con salto de línea por todas las rutas (revisión de Neon, P1 #4).
+STEAM64_RE = re.compile(r"\A7656119[0-9]{10}\Z")
+
+
+#: Papeles del panel 2.0 (SPEC-F1).
+ROLES = ("standalone", "agent", "central")
+
+#: Nada de esto forma parte de una carpeta de mod en `[dayz] mods`.
+MOD_FORBIDDEN_CHARS = (";", "~", "\x00", "\r", "\n")
+
+
+def _mod_segments(text: str) -> list[str]:
+    return [part for part in re.split(r"[\\/]+", text) if part]
+
+
+def mod_entry_problem(entry: Any, server_dir: str | Path | None) -> str | None:
+    """Motivo por el que `[dayz] mods` rechaza esta entrada, o `None` si vale.
+
+    Fail-closed (revisión de Neon, P1 #6). Una entrada es una carpeta de mod:
+    relativa a `dayz.server_dir` o una ruta absoluta local. Se rechazan las
+    entradas vacías, `;`, `~`, los caracteres de control, los segmentos `.`/`..`,
+    las rutas UNC o de dispositivo (`\\\\host\\share`, `//host/share`) y todo lo
+    que al resolverlo se salga de `server_dir` (incluidos `/Windows`, `\\Windows`
+    y `D:foo`, que `Path.is_absolute()` no considera absolutos en Windows).
+
+    Se usa desde `Config.validate()` y desde el agente (`resolve_mods`): una
+    `Config` construida sin `validate()` tampoco se cuela por el otro lado.
+    """
+    text = str(entry).strip() if isinstance(entry, str) else ""
+    if not text:
+        return "entrada vacía"
+    for bad in MOD_FORBIDDEN_CHARS:
+        if bad in text:
+            return f"no se admite {bad!r}"
+    if text.startswith(("\\\\", "//")):
+        return "no se admiten rutas UNC"
+    if any(segment in (".", "..") for segment in _mod_segments(text)):
+        return "no se admiten segmentos «.» ni «..»"
+    path = Path(text)
+    # En Windows una ruta UNC acaba en `drive`, no en `root`.
+    if path.drive.startswith(("\\\\", "//")):
+        return "no se admiten rutas UNC"
+    if path.is_absolute():
+        if path.drive and not path.root:
+            return "ruta absoluta sin raíz"
+        return None
+    # Relativa: con unidad (`D:foo`) o con raíz (`/Windows`, `\Windows`) se
+    # descartaría `server_dir` al unirla, así que no es una carpeta de mod.
+    if path.drive or path.root:
+        return "ruta relativa con unidad o raíz"
+    if server_dir is None or str(server_dir).strip() == "":
+        return "una ruta relativa exige dayz.server_dir"
+    root = Path(server_dir)
+    try:
+        resolved_root = root.resolve()
+        resolved = (root / path).resolve()
+    except (OSError, RuntimeError):
+        return "ruta no resoluble"
+    if resolved == resolved_root:
+        return "apunta a dayz.server_dir, no a un mod"
+    if not resolved.is_relative_to(resolved_root):
+        return "se sale de dayz.server_dir"
+    return None
+
+
+def resolve_mod_entry(entry: Any, server_dir: str | Path | None) -> Path | None:
+    """Carpeta del mod ya unida a `server_dir`, o `None` si no es segura."""
+    if mod_entry_problem(entry, server_dir) is not None:
+        return None
+    path = Path(str(entry).strip())
+    if path.is_absolute():
+        return path
+    if server_dir is None:
+        return None
+    return Path(server_dir) / path
 
 
 class ConfigError(Exception):
@@ -115,6 +190,8 @@ class StorageConfig:
 class DayzConfig:
     profile_dir: Path | None = None
     players_db: Path | None = None
+    # BRIEF v2.1 §1: carpeta del servidor DayZ, raíz de las órdenes `fs_*` del agente.
+    server_dir: Path | None = None
     adm_glob: str = "*.ADM"
     # V2b §8.3: `types.xml` de la misión (ruta o glob) para el buscador de clases.
     types_xml: Path | None = None
@@ -122,6 +199,10 @@ class DayzConfig:
     # "local" = la máquina del panel (que es la del servidor: lee sus ficheros);
     # o un nombre IANA ("Europe/Madrid") vía `zoneinfo`.
     adm_timezone: str = "local"
+    # B3 §3 (PLAN §2): lista de mods de reserva cuando no se puede leer la línea
+    # de comandos del `DayZServer_x64.exe`. Rutas relativas a `server_dir` o
+    # absolutas; **nunca** se recorren todos los `@*`.
+    mods: tuple[str, ...] = ()
 
 
 @dataclass
@@ -155,6 +236,9 @@ class IncidentsConfig:
 class MapConfig:
     # §2 V1.6: tamaño del mundo en metros (Chernarus = 15360).
     world_size: int = 15360
+    #: `True` si el `panel.toml` fija `[map] world_size`: entonces manda la
+    #: config. Si no, se toma el del mundo del latido (BRIEF §3).
+    world_size_set: bool = False
     # Imagen del mapa (PNG/JPG/WebP) que cubre el mundo entero; None = solo rejilla.
     image: Path | None = None
 
@@ -173,6 +257,11 @@ class Config:
     conflict: ConflictConfig = field(default_factory=ConflictConfig)
     audit: AuditConfig = field(default_factory=AuditConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
+    #: Panel 2.0 (SPEC-F1): standalone | agent | central. `standalone` es el panel 1.x.
+    role: str = "standalone"
+    #: Documento TOML completo: `[agent]`, `[central]`, `[[servers]]` y `[[agents]]` los
+    #: parsean y validan sus propios paquetes (`sgpanel.agent`, `sgpanel.central`).
+    raw: dict[str, Any] = field(default_factory=dict)
 
     @property
     def auth_mode(self) -> str:
@@ -231,6 +320,9 @@ class Config:
         """
         problems: list[str] = []
         mode = self.auth_mode
+        is_agent = self.role == "agent"
+        if self.role not in ROLES:
+            problems.append(f"role.mode debe ser uno de {', '.join(ROLES)} (es {self.role!r})")
 
         if mode not in AUTH_MODES:
             problems.append(
@@ -238,8 +330,10 @@ class Config:
             )
 
         password_hash = (self.auth.password_hash or "").strip()
-        if mode == "password":
-            # Rama V2, sin cambios: el panel no arranca sin contraseña.
+        if mode == "password" and not is_agent:
+            # Rama V2, sin cambios: el panel no arranca sin contraseña. El
+            # agente 2.0 no tiene interfaz ni usuarios: no hay contraseña que
+            # exigir (`docs/AGENT-PROTOCOL.md` §Agent behaviour).
             if not password_hash:
                 problems.append(
                     "auth.password_hash está vacío: genera uno con "
@@ -250,10 +344,30 @@ class Config:
                     "auth.password_hash no parece un hash argon2 (debe empezar por $argon2)"
                 )
 
-        if self.dayz.profile_dir is None or str(self.dayz.profile_dir).strip() == "":
+        if self.role == "central":
+            pass  # el central no lee ficheros de DayZ (SPEC-F1)
+        elif self.dayz.profile_dir is None or str(self.dayz.profile_dir).strip() == "":
             problems.append("falta dayz.profile_dir (carpeta -profiles= del servidor)")
         elif not Path(self.dayz.profile_dir).is_dir():
             problems.append(f"dayz.profile_dir no es un directorio: {self.dayz.profile_dir}")
+
+        # BRIEF v2.1 §1: si está puesta, la raíz de las órdenes `fs_*` tiene que existir.
+        if self.dayz.server_dir is not None and str(self.dayz.server_dir).strip() != "":
+            if not Path(self.dayz.server_dir).is_dir():
+                problems.append(
+                    f"dayz.server_dir no es un directorio: {self.dayz.server_dir}"
+                )
+
+        # B3 §3: `[dayz] mods` es una lista de carpetas de mod, no una línea de
+        # comandos. Fail-closed: una entrada vacía, con `;`, con `~`, con `..`,
+        # una ruta UNC o una que se salga de `server_dir` no arranca el proceso
+        # (revisión de Neon, P1 #6).
+        for entry in self.dayz.mods:
+            problem = mod_entry_problem(entry, self.dayz.server_dir)
+            if problem is not None:
+                problems.append(
+                    f"dayz.mods tiene una entrada inválida: {entry!r} ({problem})"
+                )
 
         # BRIEF h4-admtime: la hora del ADM se lee en esta zona.
         adm_timezone = (self.dayz.adm_timezone or "").strip() or "local"
@@ -286,13 +400,19 @@ class Config:
                 f'server.tls = "proxy" exige server.bind en loopback (efectivo {bind!r}): '
                 "Caddy termina TLS y el panel no debe ser alcanzable directamente"
             )
+        if is_agent and bind and not _is_loopback(bind):
+            problems.append(
+                f'role.mode = "agent" exige server.bind en loopback (efectivo {bind!r}): '
+                "el agente no escucha en la red, solo sirve /healthz en loopback"
+            )
 
         public_url = (self.server.public_url or "").strip()
         if public_url:
             problem = _public_url_problem(public_url)
             if problem:
                 problems.append(f"server.public_url {problem}: {public_url!r}")
-        elif mode == "steam":
+        elif mode == "steam" and not is_agent:
+            # El agente no sirve login ni interfaz: no necesita URL pública.
             problems.append(
                 'auth.mode = "steam" exige server.public_url '
                 '(p. ej. "https://panel.example.duckdns.org")'
@@ -312,11 +432,11 @@ class Config:
                     'auth.mode = "steam" exige al menos un auth.owner_steam64 '
                     "(Steam64 de los dueños irrevocables)"
                 )
-            invalid = [o for o in owners if not STEAM64_RE.match(o)]
+            invalid = [o for o in owners if not STEAM64_RE.fullmatch(o)]
             if invalid:
                 problems.append(
                     "auth.owner_steam64 contiene Steam64 no válidos "
-                    f"(^7656119[0-9]{{10}}$): {', '.join(invalid)}"
+                    f"(17 cifras, \\A7656119[0-9]{{10}}\\Z): {', '.join(invalid)}"
                 )
 
         if self.auth.max_failures < 1:
@@ -579,12 +699,20 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
 
     # §2: el modo se lee antes que `[server]` porque cambia sus valores por
     # defecto. `password` reproduce V2 tal cual (0.0.0.0, TLS propio); `steam`
-    # asume Caddy delante (loopback, TLS en el proxy).
+    # asume Caddy delante (loopback, TLS en el proxy). El agente 2.0 no escucha
+    # en la red: su bind por defecto también es loopback (SPEC-F1).
     mode = (_as_str(auth.get("mode"), "auth.mode", "password") or "password").strip().lower()
-    default_bind = "127.0.0.1" if mode == "steam" else "0.0.0.0"
+    role = (
+        (_as_str(_section(doc, "role").get("mode"), "role.mode", "standalone") or "standalone")
+        .strip()
+        .lower()
+    )
+    default_bind = "127.0.0.1" if mode == "steam" or role == "agent" else "0.0.0.0"
     default_tls = "proxy" if mode == "steam" else "self"
 
     cfg = Config(path=cfg_path)
+    cfg.raw = doc
+    cfg.role = role
     cfg.server = ServerConfig(
         bind=_as_str(server.get("bind"), "server.bind", default_bind).strip(),
         port=_as_int(server.get("port"), "server.port", 8443),
@@ -611,10 +739,12 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
     cfg.dayz = DayzConfig(
         profile_dir=_resolve(dayz.get("profile_dir"), "dayz.profile_dir", base),
         players_db=_resolve(dayz.get("players_db"), "dayz.players_db", base),
+        server_dir=_resolve(dayz.get("server_dir"), "dayz.server_dir", base),
         adm_glob=_as_str(dayz.get("adm_glob"), "dayz.adm_glob", "*.ADM") or "*.ADM",
         types_xml=_resolve(dayz.get("types_xml"), "dayz.types_xml", base),
         adm_timezone=_as_str(dayz.get("adm_timezone"), "dayz.adm_timezone", "local").strip()
         or "local",
+        mods=_as_str_list(dayz.get("mods"), "dayz.mods", ()),
     )
     cfg.rcon = RconConfig(
         host=_as_str(rcon.get("host"), "rcon.host", "127.0.0.1"),
@@ -625,6 +755,7 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
     cfg.reset = ResetConfig(mode=(_as_str(reset.get("mode"), "reset.mode", "delete") or "delete").strip().lower())
     cfg.map = MapConfig(
         world_size=_as_int(map_section.get("world_size"), "map.world_size", 15360),
+        world_size_set=map_section.get("world_size") is not None,
         image=_resolve(map_section.get("image"), "map.image", base),
     )
     cfg.incidents = IncidentsConfig(

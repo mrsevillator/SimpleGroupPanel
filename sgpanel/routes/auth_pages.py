@@ -175,6 +175,11 @@ async def session_touch(request: Request):
     return JSONResponse({"ok": True})
 
 
+@router.get("/static/favicon.svg")
+async def favicon_svg():
+    return static_response("favicon.svg", "image/svg+xml")
+
+
 @router.get("/static/login.css")
 async def login_css():
     return static_response("login.css", "text/css")
@@ -188,3 +193,16 @@ async def app_css():
 @router.get("/static/app.js", dependencies=[Depends(require_session)])
 async def app_js():
     return static_response("app.js", "application/javascript")
+
+
+# B3 §7 (PLAN §4): los dos ficheros del visor del inventario de `players.db`,
+# con sesión, igual que `app.css` y `app.js`. La CSP es `default-src 'self'`:
+# sin estas rutas el front no puede cargarlos.
+@router.get("/static/inventory-db.css", dependencies=[Depends(require_session)])
+async def inventory_db_css():
+    return static_response("inventory-db.css", "text/css")
+
+
+@router.get("/static/inventory-db.js", dependencies=[Depends(require_session)])
+async def inventory_db_js():
+    return static_response("inventory-db.js", "application/javascript")

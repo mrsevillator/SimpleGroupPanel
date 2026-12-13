@@ -30,7 +30,7 @@ ANA_STEAM = "76561190000000002"
 BERTO_STEAM = "76561190000000003"
 SAMPLE = FIXTURES / "serverlog"
 
-STORAGE_PREFIX = f'[StorageLog] [{DEV_STEAM}] "Dev" [<8089.30, 3332.20, 6.63>] '
+STORAGE_PREFIX = f'[StorageLog] [{DEV_STEAM}] "Dev" [<8089.30, 6.63, 3332.20>] '
 
 
 def _at(hms: str, text: str) -> str:
@@ -43,7 +43,7 @@ def _parse(line: str, date: dt.date = DATE) -> serverlog.ServerEvent | None:
 
 
 def _storage(action: str, body: str) -> serverlog.ServerEvent:
-    line = f"18:00:10 | [StorageLog] [{action}] [{DEV_STEAM}] " f'"Dev" [<8089.30, 3332.20, 6.63>] {body}'
+    line = f"18:00:10 | [StorageLog] [{action}] [{DEV_STEAM}] " f'"Dev" [<8089.30, 6.63, 3332.20>] {body}'
     event = _parse(line)
     assert event is not None, line
     return event
@@ -657,4 +657,5 @@ def test_spawn_is_a_connection_event(body, text):
     assert event is not None
     assert (event.kind, event.category, event.text) == ("spawn", "connection", text)
     assert event.steam64 == DEV_STEAM and event.name == "Dev"
-    assert event.pos is not None
+    # StorageLogger escribe el vector del motor, <x, altura, z>: z es el tercero.
+    assert event.pos == [4600.0, 10400.0]

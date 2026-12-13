@@ -13,7 +13,8 @@ Flujo (Device Code Grant Flow, sin URL de retorno pública):
    verification_uri, interval, expires_in`.
 2. Sondeo de `POST https://id.twitch.tv/oauth2/token` con
    `grant_type=urn:ietf:params:oauth:grant-type:device_code`, como mucho una vez
-   por `interval` y sin hilo propio (lo pide la vista con un GET).
+   por `interval` y sin hilo propio (lo pide la vista con un POST, porque el
+   canje que termina bien persiste la cuenta).
 3. Al aceptar: `access_token, refresh_token, expires_in, scope`; después
    `GET https://id.twitch.tv/oauth2/validate` da `user_id, login, scopes`.
 4. Refresco con `grant_type=refresh_token` (sin secret en cliente público). El
@@ -69,6 +70,31 @@ MAX_HTTP_BYTES = 4 * 1024 * 1024
 
 #: Intervalo de validación de tokens (requisito de Twitch: cada hora).
 VALIDATE_INTERVAL_SECONDS = 3600.0
+
+
+@dataclass(frozen=True)
+class Chatters:
+    """Resultado de Get Chatters: las filas y si se recorrieron **todas** páginas.
+
+    Con más de `MAX_MODERATED_PAGES` páginas la lista es parcial: la ausencia de
+    una cuenta no dice nada y el servicio no puede cerrar presencias con ella.
+    """
+
+    rows: list[dict[str, Any]]
+    complete: bool
+
+
+def normalize_scopes(value: Any) -> str:
+    """`scope` de Twitch (texto o array) -> el formato separado por espacios.
+
+    `/oauth2/validate` devuelve `scopes` como array y el refresco `scope` a
+    veces como array y a veces como texto: se guarda siempre igual que la
+    validación, que es lo que leen `capabilities`, `token_for_irc` y Get
+    Chatters.
+    """
+    if isinstance(value, (list, tuple, set)):
+        return " ".join(str(item).strip() for item in value if str(item).strip())
+    return str(value or "").strip()
 
 
 class TwitchError(Exception):
@@ -333,10 +359,16 @@ class TwitchClient:
 
     def get_chatters(
         self, token: str, *, broadcaster_id: str, moderator_id: str
-    ) -> list[dict[str, Any]]:
-        """Todas las páginas de `chat/chatters` (la lista completa de logueados)."""
+    ) -> Chatters:
+        """Todas las páginas de `chat/chatters` (o las que quepan en el tope).
+
+        `complete` es False si se agotaron las `MAX_MODERATED_PAGES` páginas y
+        Twitch seguía dando cursor: la lista es parcial y sus ausencias no
+        valen para cerrar presencias.
+        """
         out: list[dict[str, Any]] = []
         after = ""
+        complete = True
         for _ in range(MAX_MODERATED_PAGES):
             params = [
                 ("broadcaster_id", str(broadcaster_id)),
@@ -354,9 +386,11 @@ class TwitchClient:
             if isinstance(pagination, dict):
                 cursor = str(pagination.get("cursor") or "")
             if not cursor:
+                complete = True
                 break
             after = cursor
-        return out
+            complete = False
+        return Chatters(rows=out, complete=complete)
 
     def get_moderated_channels(self, token: str, user_id: str) -> list[str]:
         """Ids de los canales donde esa cuenta es moderadora (paginado)."""
@@ -408,6 +442,12 @@ class ChattyAccounts:
         self._clock = clock if clock is not None else time.time
         self._lock = threading.RLock()
         self._flows: dict[str, dict[str, Any]] = {}
+        # Un lock por cuenta: el refresco y el borrado de la misma fila no
+        # pueden pisarse (el refresh token es de un solo uso).
+        self._account_locks: dict[int, threading.RLock] = {}
+        # Generación de credenciales: el hilo de IRC la compara con la que
+        # registró su conexión para reconectar cuando cambie la cuenta o el token.
+        self._generation = 0
         self._box_error = ""
         self._box: SecretBox | None = None
         self._client: TwitchClient | None = None
@@ -439,6 +479,33 @@ class ChattyAccounts:
     def client(self) -> TwitchClient | None:
         """El cliente de Twitch (None si faltan variables)."""
         return self._client
+
+    # -- serialización y generación --------------------------------------
+    def _lock_for(self, account_id: int) -> threading.RLock:
+        """Lock reentrante por `account_id` (serializa refresco y borrado)."""
+        with self._lock:
+            lock = self._account_locks.get(int(account_id))
+            if lock is None:
+                lock = threading.RLock()
+                self._account_locks[int(account_id)] = lock
+            return lock
+
+    @property
+    def generation(self) -> int:
+        """Contador de cambios de credenciales (alta, borrado o rotación).
+
+        El hilo de IRC compara este número con el que registró al conectar: si
+        ha cambiado, la conexión usa credenciales de otra generación y hay que
+        reconectar (para enviar `PASS` al autorizar o dejar de usarlas al
+        borrar la cuenta).
+        """
+        with self._lock:
+            return self._generation
+
+    def _bump(self) -> None:
+        """Marca un cambio de credenciales para que IRC reconecte."""
+        with self._lock:
+            self._generation += 1
 
     @property
     def box(self) -> SecretBox | None:
@@ -598,56 +665,135 @@ class ChattyAccounts:
             conn.commit()
         finally:
             conn.close()
+        # Alta o cambio de tokens: la cuenta que usa IRC puede ser otra.
+        self._bump()
         return int(row["id"]) if row is not None else 0
 
     def _refresh_row(self, row: dict[str, Any], now: float) -> dict[str, Any] | None:
         """Refresca el token de una cuenta y persiste el **nuevo** refresh token.
 
-        Twitch rota el refresh token en cada refresco: si no se guarda el nuevo,
-        la cuenta se pierde. Un 401/400 en el refresco deja `status='invalid'`.
+        Todo el ciclo va bajo el lock de la cuenta y la escritura es
+        condicional (`WHERE id = ? AND refresh_enc = ?`, la credencial con la
+        que empezó el refresco):
+
+        - si la cuenta se borró mientras se esperaba a Twitch, no se recrea;
+        - un 400/401 tardío no invalida una fila que otro refresco ya renovó;
+        - si otro refresco ya dejó un token vigente, se usa ese y no se pide otro.
         """
         box = self._box
         client = self._client
         if box is None or client is None:
             return None
+        account_id = int(row.get("id") or 0)
+        if not account_id:
+            return None
+        with self._lock_for(account_id):
+            current = self.account_row(account_id)
+            if current is None:
+                # La cuenta se borró mientras se esperaba: no se resucita.
+                return None
+            started = current["refresh_enc"]
+            if (
+                bytes(started or b"") != bytes(row.get("refresh_enc") or b"")
+                and str(current["status"]) == "ok"
+                and float(current["expires_at"] or 0.0) - REFRESH_MARGIN_SECONDS > now
+            ):
+                # Otro refresco ya renovó esta cuenta: su token vale.
+                return current
+            try:
+                refresh_token = box.decrypt(started)
+            except SecretKeyError as exc:
+                self._mark_invalid(account_id, str(exc), refresh_enc=started)
+                return None
+            if not refresh_token:
+                self._mark_invalid(
+                    account_id, "la cuenta no tiene refresh token", refresh_enc=started
+                )
+                return None
+            try:
+                doc = client.refresh(refresh_token)
+            except TwitchError as exc:
+                if exc.status in (400, 401):
+                    self._mark_invalid(
+                        account_id, "el refresh token ya no vale", refresh_enc=started
+                    )
+                return None
+            access = str(doc.get("access_token") or "")
+            new_refresh = str(doc.get("refresh_token") or "") or refresh_token
+            if not access:
+                self._mark_invalid(
+                    account_id,
+                    "Twitch no devolvió token de acceso",
+                    refresh_enc=started,
+                )
+                return None
+            expires_in = doc.get("expires_in")
+            seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
+            # Twitch puede devolver `scope` como array: se guarda en el mismo
+            # formato separado por espacios que la validación del token.
+            scopes = normalize_scopes(doc.get("scope")) or " ".join(CHATTY_SCOPES)
+            stored = self._store_refresh(
+                account_id=account_id,
+                refresh_enc=started,
+                login=str(current["login"]),
+                display_name=str(current["display_name"] or ""),
+                scopes=scopes,
+                access=access,
+                refresh=new_refresh,
+                expires_at=now + max(0.0, seconds),
+                validated_at=now,
+            )
+            if not stored:
+                return None
+            return self.account_row(account_id)
+
+    def _store_refresh(
+        self,
+        *,
+        account_id: int,
+        refresh_enc: Any,
+        login: str,
+        display_name: str,
+        scopes: str,
+        access: str,
+        refresh: str,
+        expires_at: float,
+        validated_at: float | None,
+    ) -> bool:
+        """Persiste el token rotado **solo** si la fila sigue siendo la misma.
+
+        `False` si la fila cambió (otro refresco) o se borró: en ese caso no se
+        escribe nada y, en particular, no se vuelve a insertar la cuenta.
+        """
+        box = self._box
+        if box is None:
+            return False
+        conn = audit.connect(self.db_path)
         try:
-            refresh_token = box.decrypt(row["refresh_enc"])
-        except SecretKeyError as exc:
-            self._mark_invalid(int(row["id"]), str(exc))
-            return None
-        if not refresh_token:
-            self._mark_invalid(int(row["id"]), "la cuenta no tiene refresh token")
-            return None
-        try:
-            doc = client.refresh(refresh_token)
-        except TwitchError as exc:
-            if exc.status in (400, 401):
-                self._mark_invalid(int(row["id"]), "el refresh token ya no vale")
-            return None
-        access = str(doc.get("access_token") or "")
-        new_refresh = str(doc.get("refresh_token") or "") or refresh_token
-        if not access:
-            self._mark_invalid(int(row["id"]), "Twitch no devolvió token de acceso")
-            return None
-        expires_in = doc.get("expires_in")
-        seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
-        scopes = str(doc.get("scope") or " ".join(CHATTY_SCOPES))
-        account_id = self._write_tokens(
-            user_id=str(row["user_id"]),
-            login=str(row["login"]),
-            display_name=str(row["display_name"] or ""),
-            scopes=scopes,
-            access=access,
-            refresh=new_refresh,
-            expires_at=now + max(0.0, seconds),
-            validated_at=now,
-            status="ok",
-            error="",
-            added_by=str(row["added_by"] or ""),
-            now=now,
-        )
-        fresh = self.account_row(account_id)
-        return fresh
+            cursor = conn.execute(
+                "UPDATE chatty_accounts SET login = ?, display_name = ?, scopes = ?, "
+                "access_enc = ?, refresh_enc = ?, expires_at = ?, validated_at = ?, "
+                "status = 'ok', error = '' "
+                "WHERE id = ? AND refresh_enc = ?",
+                (
+                    str(login),
+                    str(display_name or ""),
+                    str(scopes or ""),
+                    box.encrypt(access),
+                    box.encrypt(refresh),
+                    float(expires_at),
+                    None if validated_at is None else float(validated_at),
+                    int(account_id),
+                    bytes(refresh_enc or b""),
+                ),
+            )
+            changed = int(cursor.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
+        if changed:
+            self._bump()
+        return bool(changed)
 
     def refresh_account(
         self, account_id: int, now: float | None = None
@@ -662,16 +808,38 @@ class ChattyAccounts:
             return None
         return self._refresh_row(row, self._now(now))
 
-    def _mark_invalid(self, account_id: int, error: str) -> None:
+    def _mark_invalid(
+        self, account_id: int, error: str, *, refresh_enc: Any = None
+    ) -> None:
+        """Marca la cuenta como inválida, **solo** si sigue siendo esa fila.
+
+        Con `refresh_enc` la escritura es condicional: un 400 tardío de un
+        refresco no invalida una cuenta que otro refresco ya renovó.
+        """
         conn = audit.connect(self.db_path)
         try:
-            conn.execute(
-                "UPDATE chatty_accounts SET status = 'invalid', error = ? WHERE id = ?",
-                (str(error or "token no válido"), int(account_id)),
-            )
+            if refresh_enc is None:
+                cursor = conn.execute(
+                    "UPDATE chatty_accounts SET status = 'invalid', error = ? WHERE id = ?",
+                    (str(error or "token no válido"), int(account_id)),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE chatty_accounts SET status = 'invalid', error = ? "
+                    "WHERE id = ? AND refresh_enc = ?",
+                    (
+                        str(error or "token no válido"),
+                        int(account_id),
+                        bytes(refresh_enc or b""),
+                    ),
+                )
+            changed = int(cursor.rowcount or 0)
             conn.commit()
         finally:
             conn.close()
+        if changed:
+            # La cuenta que elige IRC puede haber cambiado.
+            self._bump()
 
     def access_token(
         self, row: dict[str, Any] | None, now: float | None = None
@@ -691,7 +859,9 @@ class ChattyAccounts:
         try:
             return self._box.decrypt(row["access_enc"])
         except SecretKeyError as exc:
-            self._mark_invalid(int(row["id"]), str(exc))
+            self._mark_invalid(
+                int(row["id"]), str(exc), refresh_enc=row.get("refresh_enc")
+            )
             return None
 
     def token_for_helix(self, now: float | None = None) -> tuple[dict[str, Any], str] | None:
@@ -736,24 +906,39 @@ class ChattyAccounts:
                 doc = client.validate(token)
             except TwitchError as exc:
                 if exc.status in (400, 401):
-                    self._mark_invalid(account_id, "Twitch ya no acepta el token")
+                    self._mark_invalid(
+                        account_id, "Twitch ya no acepta el token", refresh_enc=row["refresh_enc"]
+                    )
                 continue
             expires_in = doc.get("expires_in")
             seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 0.0
             scopes = doc.get("scopes")
-            scope_text = " ".join(str(item) for item in scopes) if isinstance(scopes, list) else str(
-                row["scopes"] or ""
+            scope_text = (
+                normalize_scopes(scopes) if scopes is not None else str(row["scopes"] or "")
             )
             conn = audit.connect(self.db_path)
             try:
-                conn.execute(
+                # Condicional a la fila que se validó: no pisa un refresco
+                # concurrente (que ya guardó tokens y scopes nuevos).
+                cursor = conn.execute(
                     "UPDATE chatty_accounts SET validated_at = ?, expires_at = ?, "
-                    "scopes = ?, status = 'ok', error = '' WHERE id = ?",
-                    (moment, moment + max(0.0, seconds), scope_text, account_id),
+                    "scopes = ?, status = 'ok', error = '' "
+                    "WHERE id = ? AND refresh_enc = ?",
+                    (
+                        moment,
+                        moment + max(0.0, seconds),
+                        scope_text,
+                        account_id,
+                        row["refresh_enc"],
+                    ),
                 )
+                changed = int(cursor.rowcount or 0)
                 conn.commit()
             finally:
                 conn.close()
+            if changed and scope_text != str(row["scopes"] or ""):
+                # Scopes distintos cambian qué cuenta usa IRC o Get Chatters.
+                self._bump()
             checked += 1
         return checked
 
@@ -901,21 +1086,26 @@ class ChattyAccounts:
         pasa a IRC y les deja el evento `capture_degraded reason=account_removed`.
         """
         moment = self._now(now)
-        row = self.account_row(account_id)
-        if row is None:
-            return []
-        channels = self._channel_ids(account_id)
-        conn = audit.connect(self.db_path)
-        try:
-            conn.execute(
-                "UPDATE chatty_channels SET account_id = NULL, account_role = '', "
-                "account_checked_at = ? WHERE account_id = ?",
-                (moment, int(account_id)),
-            )
-            conn.execute("DELETE FROM chatty_accounts WHERE id = ?", (int(account_id),))
-            conn.commit()
-        finally:
-            conn.close()
+        with self._lock_for(int(account_id)):
+            row = self.account_row(account_id)
+            if row is None:
+                return []
+            channels = self._channel_ids(account_id)
+            conn = audit.connect(self.db_path)
+            try:
+                conn.execute(
+                    "UPDATE chatty_channels SET account_id = NULL, account_role = '', "
+                    "account_checked_at = ? WHERE account_id = ?",
+                    (moment, int(account_id)),
+                )
+                conn.execute("DELETE FROM chatty_accounts WHERE id = ?", (int(account_id),))
+                conn.commit()
+            finally:
+                conn.close()
+            # Un refresco en curso ya no puede escribir esta fila (mismo lock y
+            # `WHERE id`): la cuenta no reaparece.
+            self._bump()
+        # La revocación es red: se hace fuera del lock de la cuenta.
         client = self._client
         box = self._box
         if client is not None and box is not None:
@@ -936,13 +1126,17 @@ class ChattyAccounts:
 
     # -- moderador -------------------------------------------------------
     def channel_role(
-        self, channel: dict[str, Any], *, now: float | None = None
+        self, channel: dict[str, Any], *, now: float | None = None, strict: bool = False
     ) -> tuple[str, str]:
         """`('broadcaster'|'moderator'|'', broadcaster_id)` de la cuenta del canal.
 
         Es la comprobación de PLAN-FINAL §4.A: Get Users para el `broadcaster_id`
-        y, si la cuenta no es el streamer, Get Moderated Channels paginado. Un
-        fallo de Twitch devuelve `('', id)` (nunca se inventa un rol).
+        y, si la cuenta no es el streamer, Get Moderated Channels paginado.
+
+        Sin `strict` un fallo de Twitch devuelve `('', id)` (nunca se inventa un
+        rol). Con `strict` el `TwitchError` se propaga: la comprobación periódica
+        distingue así «ya no es moderadora» (rol vacío de verdad) de un fallo
+        transitorio (red, 5xx), que no puede bajar el canal a IRC.
         """
         account = channel.get("account")
         if not isinstance(account, dict):
@@ -972,6 +1166,8 @@ class ChattyAccounts:
                 return "broadcaster", broadcaster_id
             moderated = client.get_moderated_channels(token, str(row["user_id"]))
         except TwitchError:
+            if strict:
+                raise
             return "", broadcaster_id
         return ("moderator" if broadcaster_id in moderated else ""), broadcaster_id
 

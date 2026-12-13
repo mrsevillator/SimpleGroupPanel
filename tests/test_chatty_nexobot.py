@@ -116,6 +116,33 @@ def test_con_permiso_devuelve_datos_y_el_autor_del_bot_no_vale(tmp_path: Path):
         assert "error" in bot.run_tool("chatty_channels", {})
 
 
+def test_un_autor_deshabilitado_no_abre_la_puerta(tmp_path: Path):
+    """La baja cierra sesiones pero conserva permisos: el gate mira la ficha."""
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    with central_client(cfg, principal(owner=True)) as client:
+        central = client.app.state.central
+        _grant(cfg, OTHER, "chatty.view")
+        bot = central.nexobot
+        bot._author = OTHER
+        # Con el permiso concedido y la cuenta viva, la herramienta responde.
+        assert "channels" in bot.run_tool("chatty_channels", {})
+        # Mención encolada + baja de la cuenta antes de ejecutar la herramienta.
+        conn = audit.connect(cfg.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO users (steam64, name, first_seen, last_login, disabled) "
+                "VALUES (?, 'Otro', 1.0, 1.0, 1)",
+                (OTHER,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = bot.run_tool("chatty_channels", {})
+        assert "error" in result
+        assert "deshabilitada" in result["error"]
+        assert "channels" not in result
+
+
 def test_chatty_view_solo_no_basta_para_cross_deaths(tmp_path: Path):
     cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
     with central_client(cfg, principal(owner=True)) as client:
@@ -211,3 +238,74 @@ def test_la_herramienta_nunca_devuelve_tokens(tmp_path: Path):
         text = json.dumps(bot.run_tool("chatty_channels", {}), ensure_ascii=False)
         assert "access-token-secreto" not in text
         assert "refresh-token-secreto" not in text
+
+
+# -- muertes cruzadas (ronda de arreglos 1) ---------------------------------
+
+
+def _death(store, server_id: str, at: float, steam64: str, name: str, text: str) -> None:
+    """Inserta una muerte como la deja el agente (`server_events`)."""
+    conn = audit.connect(store.db_path)
+    try:
+        payload = {"t": at, "category": "death", "steam64": steam64, "name": name, "text": text}
+        conn.execute(
+            "INSERT OR IGNORE INTO server_events "
+            "(server_id, cursor, at, category, payload, received_at) "
+            "VALUES (?, ?, ?, 'death', ?, ?)",
+            (
+                server_id,
+                f"{steam64}:{at}",
+                float(at),
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                float(at),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_cross_deaths_filtra_la_victima_en_sqlite_antes_del_limite(tmp_path: Path):
+    """1 000 muertes de otro jugador no pueden tapar la del jugador consultado."""
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    with central_client(cfg, principal(owner=True)) as client:
+        central = client.app.state.central
+        store = central.store
+        innocent = "76561190000000009"
+        _death(store, "nexo-1", T0, PLAYER, "Pepe", 'Pepe murió. Asesinado por "Ana" .')
+        for index in range(1000):
+            _death(store, "nexo-1", T0 + 1 + index * 0.001, innocent, "Otro", "Otro murió.")
+        bot = central.nexobot
+        bot._author = OWNER
+        result = bot.run_tool(
+            "chatty_cross_deaths",
+            {
+                "since": str(int(T0 - 10)),
+                "until": str(int(T0 + 60)),
+                "steam64": PLAYER,
+            },
+        )
+        assert [item["victim"]["steam64"] for item in result["deaths"]] == [PLAYER]
+        assert result["truncated"] is False
+
+
+def test_cross_deaths_marca_truncado_si_quedan_muertes(tmp_path: Path):
+    """Con más muertes que el límite, la herramienta lo dice."""
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    with central_client(cfg, principal(owner=True)) as client:
+        central = client.app.state.central
+        store = central.store
+        for index in range(1001):
+            _death(store, "nexo-1", T0 + index * 0.001, PLAYER, "Pepe", "Pepe murió.")
+        bot = central.nexobot
+        bot._author = OWNER
+        body = bot._chatty_cross_deaths(
+            {
+                "since": str(int(T0 - 10)),
+                "until": str(int(T0 + 60)),
+                "steam64": PLAYER,
+            }
+        )
+        assert body["truncated"] is True
+        assert len(body["deaths"]) == 1000
+

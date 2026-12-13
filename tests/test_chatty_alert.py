@@ -12,6 +12,8 @@ import contextlib
 from pathlib import Path
 
 from sgpanel import audit
+from sgpanel.central.chatty import name_score, normalize_loose
+from sgpanel.central.chatty_match import build_matcher, find_matches
 
 from .central_helpers import (
     PLAYER,
@@ -292,3 +294,49 @@ def test_la_coincidencia_sobrevive_al_aviso(tmp_path: Path):
         assert matches[0]["incident_id"] == int(_incidents(cfg)[0]["id"])
         listed = client.get("/api/chatty/matches", params={"steam64": PLAYER}).json()
         assert len(listed["matches"]) == 1
+
+
+# -- prefiltro de coincidencias (ronda de arreglos 1) -----------------------
+
+
+def _players(name: str) -> dict[str, list[tuple[str, str, str]]]:
+    return {PLAYER: [(normalize_loose(name), name, "steam_current")]}
+
+
+def test_un_nick_repetitivo_identico_casa_igual():
+    """`lalalalala` comparte 2 bigramas distintos pero es idéntico: 1.0."""
+    viewers = [{"user_login": "lalalalala", "user_name": "lalalalala", "first_seen": T0}]
+    found = find_matches(
+        _players("lalalalala"), viewers, threshold=0.70, min_name_length=3
+    )
+    assert len(found) == 1
+    assert found[0]["score"] == 1.0
+    assert found[0]["steam64"] == PLAYER
+
+
+def test_el_prefiltro_no_descarta_ningun_par_que_alcance_el_umbral():
+    """La cota de bigramas con multiplicidad conserva todos los pares válidos."""
+    pairs = [
+        ("lalalalala", "lalalalala"),
+        ("ababababa", "babababab"),
+        ("sniperjoe", "sn1perj0e"),
+        ("alexis", "alex5"),
+        ("sn1per_joe99", "sniperjoe"),
+        ("ramiro", "alexis"),
+        ("DayZSurvivor", "dayzsurvivor"),
+        ("aaaaab", "baaaaa"),
+    ]
+    for left, right in pairs:
+        needle = normalize_loose(left)
+        other = normalize_loose(right)
+        expected = name_score(needle, other)
+        matcher = build_matcher(
+            _players(right), threshold=0.70, min_name_length=3
+        )
+        hits = matcher.best(needle) if len(needle) >= 2 else []
+        found = [entry for _score, entry in hits if entry[1] == other]
+        if expected >= 0.70:
+            assert found, f"se perdió el par {left!r}/{right!r} (score {expected:.2f})"
+        else:
+            assert not found, f"se coló el par {left!r}/{right!r} (score {expected:.2f})"
+

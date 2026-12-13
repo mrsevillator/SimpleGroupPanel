@@ -26,6 +26,7 @@ from typing import Any, Iterable, Iterator
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from .. import audit
 from ..config import STEAM64_RE
@@ -47,8 +48,22 @@ DISABLED_ERROR = "Chatty no está activado en panel.toml"
 #: Columnas del CSV de descarga (`[EXACT]` del plan).
 CSV_COLUMNS = ("at_utc", "channel", "kind", "user_login", "user_name", "text")
 
-#: Caracteres con los que Excel interpretaría una celda como fórmula.
-FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+#: Caracteres con los que una hoja de cálculo interpretaría una celda como
+#: fórmula: los operadores ASCII, sus variantes de ancho completo (U+FF1D «＝»,
+#: U+FF0B «＋», U+FF0D «－», U+FF20 «＠») y los de control que también se comen.
+FORMULA_PREFIXES = (
+    "=",
+    "+",
+    "-",
+    "@",
+    "\t",
+    "\r",
+    "\n",
+    "\uff1d",
+    "\uff0b",
+    "\uff0d",
+    "\uff20",
+)
 
 
 def _error(message: str, status: int = 400) -> JSONResponse:
@@ -162,7 +177,9 @@ async def api_chatty_add_channel(
             "broadcaster_id": "",
             "account": {"id": int(row["id"]), "login": str(row["login"]), "role": ""},
         }
-        role, broadcaster_id = _accounts(request).channel_role(probe)
+        role, broadcaster_id = await run_in_threadpool(
+            _accounts(request).channel_role, probe
+        )
         if not role:
             return _error(
                 f"La cuenta {row['login']} no es moderadora de {login}; "
@@ -241,7 +258,9 @@ async def api_chatty_patch_channel(
                 "broadcaster_id": "",
                 "account": {"id": int(row["id"]), "login": str(row["login"]), "role": ""},
             }
-            role, broadcaster_id = _accounts(request).channel_role(probe)
+            role, broadcaster_id = await run_in_threadpool(
+                _accounts(request).channel_role, probe
+            )
             if not role:
                 return _error(
                     f"La cuenta {row['login']} no es moderadora de {channel['login']}; "
@@ -567,6 +586,9 @@ async def api_chatty_download(
         since=filters["since"],
         until=filters["until"],
         suspects=filters["suspects"],
+        # Tope total del iterador: si entra un evento entre el recuento (413) y
+        # la lectura, la respuesta no puede exceder `download_max_rows`.
+        max_rows=top,
     )
     if shape == "csv":
         body = _async_chunks(_csv_stream(rows, logins))
@@ -719,7 +741,9 @@ async def api_chatty_device(
         return _error(f"las cuentas de Twitch están desactivadas: falta {missing}", 503)
     author = principal.steam64 or principal.kind or "password"
     try:
-        flow = accounts.start_flow(author=author, now=now(request))
+        flow = await run_in_threadpool(
+            accounts.start_flow, author=author, now=now(request)
+        )
     except TwitchError as exc:
         status = 503 if exc.status == 503 else (429 if exc.status == 429 else 502)
         return _error("no se pudo iniciar el flujo de Twitch", status)
@@ -738,19 +762,28 @@ async def api_chatty_device(
     return JSONResponse(flow, status_code=201)
 
 
-@router.get("/api/chatty/accounts/device/{flow_id}")
+@router.post("/api/chatty/accounts/device/{flow_id}")
 async def api_chatty_device_status(
     flow_id: str,
     request: Request,
     principal: Principal = Depends(require_perm(MANAGE_PERM)),
 ) -> JSONResponse:
-    """Estado del flujo (sondea Twitch como mucho una vez por `interval`)."""
+    """Estado del flujo y canje del código (POST con CSRF: persiste la cuenta).
+
+    Sondea Twitch como mucho una vez por `interval`. Es POST porque el sondeo
+    que termina bien **escribe** (guarda la cuenta con sus tokens): una petición
+    que cambia estado no puede ir por GET sin CSRF. La UI lo llama con el mismo
+    `call()` que el resto de escrituras.
+    """
     if not _enabled(request):
         return _disabled()
+    require_csrf(request)
     accounts = _accounts(request)
     author = principal.steam64 or principal.kind or "password"
     try:
-        result = accounts.poll_flow(flow_id, author=author, now=now(request))
+        result = await run_in_threadpool(
+            accounts.poll_flow, flow_id, author=author, now=now(request)
+        )
     except TwitchError:
         return _error("las cuentas de Twitch están desactivadas", 503)
     if result is None:
@@ -772,7 +805,9 @@ async def api_chatty_delete_account(
     row = accounts.account_row(account_id)
     if row is None:
         return _error("cuenta de Twitch desconocida", 404)
-    channels = accounts.delete_account(account_id, now=now(request))
+    channels = await run_in_threadpool(
+        accounts.delete_account, account_id, now=now(request)
+    )
     service = _service(request)
     moment = now(request)
     for channel_id in channels:

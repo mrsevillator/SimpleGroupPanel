@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import deque
 from typing import Any, Callable, Iterable
 
@@ -93,6 +94,53 @@ class FakeHttp:
 
     def forms(self) -> list[dict[str, str]]:
         return [call["form"] for call in self.calls]
+
+
+class PausingHttp(FakeHttp):
+    """`FakeHttp` con una ruta que se queda esperando a que el test la suelte.
+
+    Sirve para reproducir carreras de verdad: se arranca la llamada en un hilo,
+    se espera a `wait_started()` y se hace lo que toque (borrar la cuenta, dejar
+    de seguir el canal) antes de `release()`. Solo la **primera** petición que
+    case con el fragmento se para.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pause_fragment = ""
+        self._paused = threading.Event()
+        self._started = threading.Event()
+        self._gate = threading.Event()
+
+    def pause(self, fragment: str) -> None:
+        """Deja en pausa la próxima petición que contenga `fragment`."""
+        self._pause_fragment = str(fragment)
+        self._paused.clear()
+        self._started.clear()
+        self._gate.clear()
+
+    def wait_started(self, timeout: float = 5.0) -> bool:
+        """¿Llegó ya la petición pausada? (bloquea hasta `timeout`)."""
+        return self._started.wait(timeout)
+
+    def release(self) -> None:
+        self._gate.set()
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        form: dict[str, str] | None = None,
+        timeout: float = 20.0,
+    ) -> HttpResult:
+        fragment = self._pause_fragment
+        if fragment and fragment in url and not self._paused.is_set():
+            self._paused.set()
+            self._started.set()
+            self._gate.wait(10.0)
+        return super().request(method, url, headers=headers, form=form, timeout=timeout)
 
 
 class FakeIrc:

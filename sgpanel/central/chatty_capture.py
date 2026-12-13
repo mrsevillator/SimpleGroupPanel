@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import random
 import socket
+import sqlite3
 import ssl
 import threading
 import time
@@ -244,6 +245,9 @@ class ChattyService:
         self._channels: dict[int, dict[str, Any]] = {}
         self._by_login: dict[str, int] = {}
         self._irc: IrcConnection | None = None
+        # Generación de credenciales con la que se registró la conexión: si
+        # cambia (alta, borrado o rotación de token), toca reconectar.
+        self._irc_generation = -1
         self._connected_at = 0.0
         self._last_rx = 0.0
         self._last_ping = 0.0
@@ -348,7 +352,11 @@ class ChattyService:
                 self._irc_step(float(self._clock()))
             except Exception:  # noqa: BLE001 - el hilo no puede morir
                 logger.exception("Chatty: fallo en el bucle de IRC")
-                self._schedule_reconnect(float(self._clock()))
+                try:
+                    self._schedule_reconnect(float(self._clock()))
+                except Exception:  # noqa: BLE001 - ni al reconectar
+                    logger.exception("Chatty: no se pudo programar la reconexión")
+                    self._next_connect = float(self._clock())
 
     def _poll_loop(self) -> None:
         while not self._stop.wait(1.0):
@@ -393,6 +401,7 @@ class ChattyService:
                 "last_role_check": 0.0,
                 "retry_after": 0.0,
                 "degraded": "",
+                "chatters_complete": True,
             },
         )
 
@@ -479,8 +488,36 @@ class ChattyService:
                 self._drop_count += 1
             self._pending.append(row)
 
+    def _requeue(self, rows: list[dict[str, Any]]) -> int:
+        """Devuelve un lote a la **cabeza** de la cola sin pasar de `MAX_PENDING`.
+
+        Si no cabe, se descartan antes los JOIN/PART (el 353 de la próxima
+        entrada los reconstruye) y, si aun así sobra, lo más viejo. Devuelve
+        cuántas filas se descartaron.
+        """
+        if not rows:
+            return 0
+        dropped = 0
+        with self._lock:
+            self._pending[:0] = rows
+            while len(self._pending) > MAX_PENDING:
+                for index, item in enumerate(self._pending):
+                    if item.get("kind") in ("join", "part"):
+                        self._pending.pop(index)
+                        break
+                else:
+                    self._pending.pop(0)
+                dropped += 1
+            self._drop_count += dropped
+        return dropped
+
     def flush(self, now: float | None = None) -> int:
-        """Vuelca la cola en **una** transacción (cada 2 s en el bucle)."""
+        """Vuelca la cola en **una** transacción (cada 2 s en el bucle).
+
+        La cola se vacía antes de escribir, así que si la transacción falla el
+        lote vuelve a la cola (con el tope de 50 000) y se reintenta en el
+        siguiente ciclo: un fallo transitorio de SQLite no pierde mensajes.
+        """
         moment = float(self._clock() if now is None else now)
         with self._lock:
             rows = self._pending
@@ -501,7 +538,18 @@ class ChattyService:
                 )
         if not rows:
             return 0
-        return self.store.add_events(rows, now=moment)
+        try:
+            return self.store.add_events(rows, now=moment)
+        except sqlite3.Error as exc:
+            # Sin commit no se escribió nada: el lote retirado se recupera.
+            dropped = self._requeue(rows)
+            logger.warning(
+                "Chatty: falló el volcado de %d eventos (%s); vuelven a la cola%s",
+                len(rows),
+                type(exc).__name__,
+                f" (descartadas {dropped})" if dropped else "",
+            )
+            return 0
 
     # -- conexión de IRC -------------------------------------------------
     def _close_irc(self) -> None:
@@ -521,19 +569,32 @@ class ChattyService:
         return base * self._rng.uniform(0.8, 1.2)
 
     def _schedule_reconnect(self, now: float) -> None:
+        """Cierra el socket y programa el reintento **antes** de tocar SQLite.
+
+        Un fallo de SQLite al marcar las presencias pendientes no puede saltar
+        fuera de `_irc_loop` y dejar el panel sin captura IRC: la reconexión ya
+        está programada cuando se lee la lista de presencias, y ese error se
+        queda aquí.
+        """
         self._close_irc()
         with self._lock:
             for channel_id in list(self._runtime):
                 rt = self._rt(channel_id)
                 rt["connected"] = False
                 rt["joined"] = False
+        self._next_connect = float(now) + self.backoff_delay()
+        try:
+            rows = self.store.open_presence_rows()
+        except sqlite3.Error:
+            logger.exception("Chatty: no se pudieron marcar las presencias pendientes")
+            return
+        with self._lock:
             # Las presencias de IRC quedan «pendientes de confirmar»: si el 353
             # nuevo no las trae, se cierran a los 10 min.
-            for row in self.store.open_presence_rows():
+            for row in rows:
                 if "helix" in str(row.get("sources") or ""):
                     continue
                 self._unconfirmed[(int(row["channel_id"]), str(row["user_login"]))] = now
-        self._next_connect = float(now) + self.backoff_delay()
 
     def _irc_step(self, now: float) -> None:
         if self._stop.is_set():
@@ -542,6 +603,14 @@ class ChattyService:
             if now < self._next_connect:
                 return
             self._connect(now)
+            return
+        # Las credenciales cambiaron (se autorizó, se borró o se rotó una
+        # cuenta): la conexión actual usa otra identidad, así que se reconecta
+        # ya, para mandar `PASS` o para dejar de usarla.
+        if self._accounts_generation() != self._irc_generation:
+            logger.info("Chatty: cambiaron las credenciales de IRC, se reconecta")
+            self._schedule_reconnect(now)
+            self._next_connect = now
             return
         # 60 s de conexión estable devuelven el backoff a cero (PLAN-BASE §6).
         if self._backoff_index and now - self._connected_at >= STABLE_RESET_SECONDS:
@@ -616,6 +685,16 @@ class ChattyService:
         else:
             suffix = "".join(str(self._rng.randint(0, 9)) for _ in range(5))
             self._send(f"NICK justinfan{suffix}")
+        # Con qué generación de credenciales se ha abierto esta conexión: si
+        # otra cambia (alta, borrado o token rotado), `_irc_step` reconecta.
+        self._irc_generation = self._accounts_generation()
+
+    def _accounts_generation(self) -> int:
+        """Generación de credenciales actual (si falla, la que ya había)."""
+        try:
+            return int(self.accounts.generation)
+        except Exception:  # noqa: BLE001 - sin cuentas no hay generación que leer
+            return self._irc_generation
 
     def _pump_joins(self, now: float) -> None:
         """JOIN con el ritmo de Twitch: ≤ 1 cada 0,6 s y ≤ 20 cada 10 s."""
@@ -689,6 +768,9 @@ class ChattyService:
             source="irc",
             dedup=f"irc-join:{login}:{int(now)}",
         )
+        # Un JOIN posterior a una reconexión confirma la presencia: deja de
+        # estar pendiente y no se cierra a los 10 min.
+        self._unconfirmed.pop((channel_id, login), None)
         mode = self.mode_of(channel_id)
         if mode == "helix":
             self.store.touch_presence(channel_id, login, at=now, source="irc")
@@ -717,11 +799,11 @@ class ChattyService:
         rt = self._rt(channel_id)
         for login in names:
             rt["absent"].pop(login, None)
+            self._unconfirmed.pop((channel_id, login), None)
             if mode == "helix":
                 self.store.touch_presence(channel_id, login, at=now, source="irc")
                 continue
             self.store.open_presence(channel_id, login, at=now, source="irc")
-            self._unconfirmed.pop((channel_id, login), None)
 
     def _on_names_end(self, channel_id: int, now: float) -> None:
         """366: fin de la lista. Lo que no salió en el 353 sigue pendiente.
@@ -753,6 +835,10 @@ class ChattyService:
             source="irc",
             dedup=f"irc:{msg_id}" if msg_id else f"irc-msg:{login}:{int(now * 1000)}:{normalize_exact(text)[:60]}",
         )
+        # Escribir después de la reconexión es una señal de presencia: el
+        # usuario sale de los pendientes de confirmar (si no, se cerraría su
+        # presencia a los 10 min con un `left_at` anterior a este mensaje).
+        self._unconfirmed.pop((channel_id, login), None)
         mode = self.mode_of(channel_id)
         if mode == "helix":
             self.store.touch_presence(
@@ -777,10 +863,7 @@ class ChattyService:
         rt = self._rt(channel_id)
         if rt["chat_only"] or self.mode_of(channel_id) == "helix":
             return
-        open_logins = {
-            str(row["user_login"]) for row in self.store.open_presence_rows(channel_id)
-        }
-        if login not in open_logins:
+        if not self.store.has_open_presence(channel_id, login):
             rt["writers"].add(login)
         quiet = now - float(rt["last_join_seen"] or now) >= ROOM_QUIET_SECONDS
         if quiet and len(rt["writers"]) >= ROOM_WRITERS:
@@ -997,7 +1080,7 @@ class ChattyService:
             self._degrade(channel_id, "broadcaster_unknown", TOKEN_RETRY_SECONDS, moment)
             return False
         try:
-            chatters = client.get_chatters(
+            result = client.get_chatters(
                 token, broadcaster_id=broadcaster_id, moderator_id=moderator_id
             )
         except TwitchError as exc:
@@ -1008,7 +1091,7 @@ class ChattyService:
                     token = self.accounts.access_token(fresh, moment)
                     if token:
                         try:
-                            chatters = client.get_chatters(
+                            result = client.get_chatters(
                                 token, broadcaster_id=broadcaster_id, moderator_id=moderator_id
                             )
                         except TwitchError as second:
@@ -1037,43 +1120,39 @@ class ChattyService:
             else:
                 self._degrade(channel_id, "helix_error", TOKEN_RETRY_SECONDS, moment)
                 return False
+        # La respuesta se aplica en una transacción que comprueba que el canal
+        # sigue activo y con la misma cuenta que se usó para el sondeo: un Get
+        # Chatters que termina después del borrado no reabre presencias.
+        seen = {
+            str(item.get("user_login") or "").lower(): item
+            for item in result.rows
+            if str(item.get("user_login") or "")
+        }
+        applied = self.store.apply_helix_chatters(
+            channel_id,
+            account_id=int((channel.get("account") or {}).get("id") or 0),
+            seen=seen,
+            at=moment,
+            live_at_start=rt["live"],
+        )
+        if applied is None:
+            logger.info("Chatty: se descarta Get Chatters de un canal que ya no se sigue")
+            return False
         # La pasada completa fue bien: el canal deja de estar degradado.
         rt["degraded"] = ""
         rt["error"] = ""
-        seen = {
-            str(item.get("user_login") or "").lower(): item
-            for item in chatters
-            if str(item.get("user_login") or "")
-        }
-        open_rows = {
-            str(row["user_login"]): row for row in self.store.open_presence_rows(channel_id)
-        }
+        rt["chatters_complete"] = bool(result.complete)
         absent: dict[str, int] = rt["absent"]
-        for login, item in seen.items():
+        for login in seen:
             absent.pop(login, None)
-            if login in open_rows:
-                self.store.touch_presence(
-                    channel_id,
-                    login,
-                    at=moment,
-                    source="helix",
-                    user_name=str(item.get("user_name") or ""),
-                    user_id=str(item.get("user_id") or ""),
-                )
-                continue
-            self.store.open_presence(
-                channel_id,
-                login,
-                at=moment,
-                source="helix",
-                user_id=str(item.get("user_id") or ""),
-                user_name=str(item.get("user_name") or ""),
-                live_at_start=rt["live"],
-            )
-        for login in list(open_rows):
-            if login in seen:
-                continue
-            if "helix" not in str(open_rows[login].get("sources") or ""):
+        if not result.complete:
+            # Lista parcial (más de MAX_MODERATED_PAGES páginas): la ausencia de
+            # una cuenta no dice nada, así que no se cierra ninguna presencia.
+            logger.info("Chatty: Get Chatters incompleto en #%s; sin ausencias", channel["login"])
+            return True
+        for item in applied["missing"]:
+            login = str(item["user_login"])
+            if "helix" not in str(item["sources"] or ""):
                 continue
             count = int(absent.get(login, 0)) + 1
             absent[login] = count
@@ -1129,21 +1208,45 @@ class ChattyService:
             channel_id = int(channel["id"])
             rt = self._rt(channel_id)
             role = str((channel.get("account") or {}).get("role") or "")
-            if (
+            has_account = bool((channel.get("account") or {}).get("id"))
+            # Se revalida también un canal degradado con el rol guardado vacío:
+            # un 403 de Get Chatters borra el rol, y si le devuelven el mod el
+            # canal tiene que volver a Helix sin que nadie edite nada.
+            due = (
                 self.accounts.enabled
-                and role in ("broadcaster", "moderator")
+                and has_account
+                and (role in ("broadcaster", "moderator") or bool(rt["degraded"]))
                 and moment - float(rt["last_role_check"]) >= ROLE_CHECK_SECONDS
-            ):
+            )
+            if due:
                 rt["last_role_check"] = moment
                 try:
-                    new_role, _bid = self.accounts.channel_role(channel, now=moment)
+                    new_role, _bid = self.accounts.channel_role(
+                        channel, now=moment, strict=True
+                    )
+                except TwitchError as exc:
+                    # Fallo transitorio de Twitch (red, 5xx, 401): no es una
+                    # pérdida de rol y no puede bajar el canal a IRC.
+                    logger.info(
+                        "Chatty: no se pudo comprobar el rol de #%s (%s)",
+                        channel["login"],
+                        exc.status,
+                    )
+                    new_role = role
                 except Exception:  # noqa: BLE001
                     new_role = role
                 if new_role != role:
                     self.store.set_account_role(channel_id, new_role, now=moment)
                     self.refresh()
+                    role = new_role
                     if not new_role:
                         self._degrade(channel_id, "not_moderator", MOD_RETRY_SECONDS, moment)
+                    else:
+                        # Recuperó el rol: deja de estar degradado y pide la
+                        # lista en este mismo ciclo.
+                        rt["degraded"] = ""
+                        rt["error"] = ""
+                        rt["retry_after"] = 0.0
             if self.accounts.enabled and role in ("broadcaster", "moderator"):
                 self.poll_chatters(channel_id, moment)
             if rt["chat_only"]:

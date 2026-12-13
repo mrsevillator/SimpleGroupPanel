@@ -96,6 +96,29 @@ def test_chatty_js_escapes_what_the_server_sends():
     assert 'options.headers["X-CSRF-Token"] = csrfToken();' in source
 
 
+def test_chatty_js_conecta_por_capabilities_y_sondea_con_post():
+    """El botón de conectar depende de `capabilities.accounts`, no del HTTP 200."""
+    source = (STATIC / "chatty.js").read_text(encoding="utf-8")
+    assert "function accountsAvailable()" in source
+    assert "state.capabilities.accounts === true" in source
+    assert "missingEnvText()" in source
+    assert "Array.isArray(data?.missing_env) ? data.missing_env : []" in source
+    # El sondeo del device flow es POST (canjea y persiste: va con CSRF).
+    assert 'encodeURIComponent(flow.id), "POST"' in source
+
+
+def test_chatty_js_invalida_la_carga_anterior_al_cambiar_el_filtro():
+    """Filas, cursor y descarga salen de la misma búsqueda (contador propio)."""
+    source = (STATIC / "chatty.js").read_text(encoding="utf-8")
+    assert "feedSeq: 0" in source
+    assert "const seq = ++state.feedSeq;" in source
+    assert "if (seq !== state.feedSeq) return;" in source
+    assert "syncDownloads(page.query);" in source
+    # Ya no queda ninguna llamada al feed con el contador global.
+    assert "loadFeed(-1" not in source
+    assert "loadFeed(seq" not in source
+
+
 def test_chatty_js_parses_with_node():
     node = shutil.which("node")
     if not node:

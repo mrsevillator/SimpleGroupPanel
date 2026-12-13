@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Mapping
 
+from .. import users as users_mod
 from .chat import BOT_ID, BOT_NAME, mention_ids
 
 logger = logging.getLogger("sgpanel.nexobot")
@@ -843,6 +844,16 @@ class NexoBot:
         perms = central.perms_of(author)
         if not central.is_owner(author) and "chatty.view" not in perms:
             return {"error": "quien te ha preguntado no tiene chatty.view"}
+        # La baja del panel cierra sesiones pero no retira los permisos
+        # concedidos (`users.set_disabled`), así que una mención encolada antes
+        # de la baja seguiría autorizada: se comprueba la ficha en cada
+        # herramienta, no solo el permiso.
+        try:
+            record = users_mod.get(central.cfg.db_path, author)
+        except Exception:  # noqa: BLE001 - sin BD de usuarios se cae al permiso
+            record = None
+        if record is not None and bool(record.get("disabled")):
+            return {"error": "quien te ha preguntado tiene la cuenta deshabilitada"}
         if name == "chatty_cross_deaths" and not central.is_owner(author) and "map.view" not in perms:
             return {"error": "quien te ha preguntado no tiene map.view (lo exige chatty_cross_deaths)"}
         return None
@@ -1095,71 +1106,82 @@ class NexoBot:
                 if str(row.get("streamer_steam64") or "") in targets
             ]
         deaths: list[dict[str, Any]] = []
+        truncated = False
         for server in self.central.spec.servers:
-            body = self.central.store.events(
-                server.id,
-                since=since,
-                until=until,
-                categories=["death"],
-                limit=1000,
-            )
-            for event in body["events"]:
-                victim = str(event.get("steam64") or "")
-                if victim not in targets:
-                    continue
-                at = event.get("t")
-                if not isinstance(at, (int, float)) or isinstance(at, bool):
-                    continue
-                killer = _killer_of(str(event.get("text") or ""))
-                entry: dict[str, Any] = {
-                    "server_id": server.id,
-                    "at": float(at),
-                    "victim": {"steam64": victim, "name": str(event.get("name") or "")},
-                    "text": str(event.get("text") or "")[:CHATTY_EVENT_TEXT_CHARS],
-                    "killer_name": killer,
-                    "channels": [],
-                }
-                for row in candidates:
-                    streamer = str(row.get("streamer_steam64") or "")
-                    if channel is None and streamer != victim:
+            # La víctima se filtra **en SQLite** (json_extract sobre el payload)
+            # antes del límite: pedir las 1 000 muertes más recientes y filtrar
+            # después dejaba fuera las del jugador consultado en cuanto otro
+            # jugador moría más veces dentro de la ventana.
+            for target in sorted(targets):
+                body = self.central.store.events(
+                    server.id,
+                    since=since,
+                    until=until,
+                    categories=["death"],
+                    steam64=target,
+                    limit=1000,
+                )
+                if int(body.get("matched") or 0) > len(body["events"]):
+                    truncated = True
+                for event in body["events"]:
+                    victim = str(event.get("steam64") or "")
+                    if victim not in targets:
                         continue
-                    viewers = store.viewers_at(int(row["id"]), float(at))
-                    matches: list[dict[str, Any]] = []
-                    if killer:
-                        players = {"killer": [(_norm_loose(killer), killer, "evento")]}
-                        matches = find_matches(
-                            players,
-                            [
-                                {
-                                    "user_login": str(item["user_login"]),
-                                    "user_name": str(item["user_name"] or ""),
-                                    "first_seen": float(item["first_seen"]),
-                                }
-                                for item in viewers
-                            ],
-                            threshold=float(config.match_threshold),
-                            min_name_length=int(config.min_name_length),
-                            ignore_names=config.ignore_names,
+                    at = event.get("t")
+                    if not isinstance(at, (int, float)) or isinstance(at, bool):
+                        continue
+                    killer = _killer_of(str(event.get("text") or ""))
+                    entry: dict[str, Any] = {
+                        "server_id": server.id,
+                        "at": float(at),
+                        "victim": {"steam64": victim, "name": str(event.get("name") or "")},
+                        "text": str(event.get("text") or "")[:CHATTY_EVENT_TEXT_CHARS],
+                        "killer_name": killer,
+                        "channels": [],
+                    }
+                    for row in candidates:
+                        streamer = str(row.get("streamer_steam64") or "")
+                        if channel is None and streamer != victim:
+                            continue
+                        viewers = store.viewers_at(int(row["id"]), float(at))
+                        matches: list[dict[str, Any]] = []
+                        if killer:
+                            players = {"killer": [(_norm_loose(killer), killer, "evento")]}
+                            matches = find_matches(
+                                players,
+                                [
+                                    {
+                                        "user_login": str(item["user_login"]),
+                                        "user_name": str(item["user_name"] or ""),
+                                        "first_seen": float(item["first_seen"]),
+                                    }
+                                    for item in viewers
+                                ],
+                                threshold=float(config.match_threshold),
+                                min_name_length=int(config.min_name_length),
+                                ignore_names=config.ignore_names,
+                            )
+                        entry["channels"].append(
+                            {
+                                "channel": str(row["login"]),
+                                "present": [
+                                    {
+                                        "login": str(item["user_login"]),
+                                        "name": str(item["user_name"] or ""),
+                                    }
+                                    for item in viewers
+                                ],
+                                "nick_matches": matches,
+                            }
                         )
-                    entry["channels"].append(
-                        {
-                            "channel": str(row["login"]),
-                            "present": [
-                                {
-                                    "login": str(item["user_login"]),
-                                    "name": str(item["user_name"] or ""),
-                                }
-                                for item in viewers
-                            ],
-                            "nick_matches": matches,
-                        }
-                    )
-                deaths.append(entry)
+                    deaths.append(entry)
+        deaths.sort(key=lambda item: (item["at"], item["server_id"], item["victim"]["steam64"]))
         return {
             "since": since,
             "until": until,
             "targets": sorted(targets),
             "deaths": deaths,
+            "truncated": truncated,
             "note": (
                 "el asesino solo viene como nombre en el texto del evento: "
                 "`killer_name` es lo que se pudo extraer y puede faltar"

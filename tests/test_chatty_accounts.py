@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -11,7 +12,7 @@ from sgpanel.central.chatty import ChattyStore
 from sgpanel.central.chatty_twitch import ChattyAccounts
 
 from .central_helpers import central_client, make_central_config, principal, post
-from .chatty_helpers import Clock, FakeHttp
+from .chatty_helpers import Clock, FakeHttp, PausingHttp
 
 DEVICE = {
     "device_code": "device-code-secreto",
@@ -288,6 +289,120 @@ def test_borrar_cuenta_revoca_y_desasocia_sus_canales(tmp_path: Path):
     assert any("oauth2/revoke" in url for url in http.urls())
 
 
+def test_un_refresco_que_acaba_tras_el_borrado_no_recrea_la_cuenta(tmp_path: Path):
+    """Un refresco en vuelo termina después del borrado y la cuenta no reaparece."""
+    http = PausingHttp()
+    http.pause("id.twitch.tv/oauth2/token")
+    http.add(
+        "POST",
+        "id.twitch.tv/oauth2/token",
+        200,
+        {
+            "access_token": "access-tras-borrado",
+            "refresh_token": "refresh-tras-borrado",
+            "expires_in": 14400,
+            "scope": "chat:read",
+        },
+    )
+    http.add("POST", "id.twitch.tv/oauth2/revoke", 200, {})
+    _cfg, _spec, _store, accounts, clock = _accounts(tmp_path, http)
+    account_id = _stored_account(accounts, clock, expires_in=10)
+    result: dict[str, object] = {}
+
+    def refresh() -> None:
+        result["row"] = accounts.refresh_account(account_id, clock())
+
+    def remove() -> None:
+        result["channels"] = accounts.delete_account(account_id, now=clock())
+
+    thread = threading.Thread(target=refresh)
+    thread.start()
+    assert http.wait_started(), "el refresco no llegó a pedir el token"
+    # El borrado corre mientras el refresco espera a Twitch: con el lock por
+    # cuenta termina después; sin él, borra la fila y deja que el refresco la
+    # recree con el upsert por `user_id`.
+    deleter = threading.Thread(target=remove)
+    deleter.start()
+    deleter.join(0.5)
+    http.release()
+    thread.join(5)
+    deleter.join(5)
+    assert not thread.is_alive() and not deleter.is_alive()
+    # La escritura del refresco va con `WHERE id`: no hay upsert que resucite
+    # una fila borrada.
+    assert accounts.account_rows() == []
+    assert accounts.accounts() == []
+    assert result.get("channels") == []
+
+
+def test_un_400_tardio_no_invalida_una_fila_ya_renovada(tmp_path: Path):
+    """La credencial con la que empezó el refresco manda: si cambió, no se escribe."""
+    http = FakeHttp()
+    http.add(
+        "POST",
+        "id.twitch.tv/oauth2/token",
+        200,
+        {
+            "access_token": "access-nuevo",
+            "refresh_token": "refresh-nuevo",
+            "expires_in": 14400,
+            "scope": "chat:read",
+        },
+    )
+    _cfg, _spec, _store, accounts, clock = _accounts(tmp_path, http)
+    _stored_account(accounts, clock, expires_in=10)
+    stale = accounts.account_rows()[0]
+    fresh = accounts.refresh_account(int(stale["id"]), clock())
+    assert fresh is not None
+    # Un refresco que llega con la fila vieja no pide otro token: el de la fila
+    # renovada sigue vigente.
+    again = accounts._refresh_row(stale, clock() + 1)
+    assert again is not None and again["status"] == "ok"
+    assert len(http.urls()) == 1
+    # Y el 400 tardío de ese refresco viejo no invalida la fila ya renovada.
+    accounts._mark_invalid(
+        int(stale["id"]), "el refresh token ya no vale", refresh_enc=stale["refresh_enc"]
+    )
+    row = accounts.account_rows()[0]
+    assert row["status"] == "ok"
+    assert accounts.box is not None
+    assert accounts.box.decrypt(row["refresh_enc"]) == "refresh-nuevo"
+    assert accounts.capabilities()["live"] is True
+    # Control: con la credencial actual sí marca inválida.
+    accounts._mark_invalid(int(row["id"]), "el refresh token ya no vale", refresh_enc=row["refresh_enc"])
+    assert accounts.account_rows()[0]["status"] == "invalid"
+
+
+def test_el_refresco_guarda_los_scopes_aunque_lleguen_en_array(tmp_path: Path):
+    """`scope` como array se normaliza al mismo formato que la validación."""
+    http = FakeHttp()
+    http.add(
+        "POST",
+        "id.twitch.tv/oauth2/token",
+        200,
+        {
+            "access_token": "access-nuevo",
+            "refresh_token": "refresh-nuevo",
+            "expires_in": 14400,
+            "scope": [
+                "moderator:read:chatters",
+                "user:read:moderated_channels",
+                "chat:read",
+            ],
+        },
+    )
+    _cfg, _spec, _store, accounts, clock = _accounts(tmp_path, http)
+    _stored_account(accounts, clock, expires_in=10)
+    assert accounts.access_token(accounts.account_rows()[0], clock()) == "access-nuevo"
+    row = accounts.account_rows()[0]
+    assert row["scopes"] == (
+        "moderator:read:chatters user:read:moderated_channels chat:read"
+    )
+    capabilities = accounts.capabilities()
+    assert capabilities["irc_auth"] is True
+    assert capabilities["helix_chatters"] is True
+
+
 # -- las rutas de cuentas ----------------------------------------------------
 
 
@@ -321,8 +436,13 @@ def test_ruta_device_completa_con_fake_http(tmp_path: Path):
         body = created.json()
         assert set(body) == {"flow_id", "user_code", "verification_uri", "expires_in", "interval"}
         assert "device_code" not in body
-        status = client.get(f"/api/chatty/accounts/device/{body['flow_id']}")
+        # El canje va por POST con CSRF: el sondeo que termina bien escribe.
+        status = post(client, f"/api/chatty/accounts/device/{body['flow_id']}", {})
         assert status.status_code == 200 and status.json()["status"] == "ok"
+        # Sin CSRF no canjea ni persiste la cuenta.
+        assert client.post(f"/api/chatty/accounts/device/{body['flow_id']}").status_code in (403, 405)
+        # Y el GET ya no existe para esa ruta.
+        assert client.get(f"/api/chatty/accounts/device/{body['flow_id']}").status_code == 405
         accounts = client.get("/api/chatty/accounts").json()
         assert [item["login"] for item in accounts["accounts"]] == ["cuenta_bot"]
         text = repr(accounts)

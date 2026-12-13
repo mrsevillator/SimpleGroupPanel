@@ -115,7 +115,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/chat/unread"),
     # PLAN-FINAL §4: Chatty (canales, presentes, eventos, descarga, cuentas).
     ("GET", "/api/chatty/accounts"),
-    ("GET", "/api/chatty/accounts/device/{flow_id}"),
+    ("POST", "/api/chatty/accounts/device/{flow_id}"),  # sondeo del flujo, con CSRF
     ("GET", "/api/chatty/channels"),
     ("GET", "/api/chatty/channels/{channel_id}/present"),
     ("GET", "/api/chatty/download"),

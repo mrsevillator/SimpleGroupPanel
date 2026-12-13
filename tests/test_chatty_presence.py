@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import random
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 
+from sgpanel import audit
 from sgpanel.central import config as central_config
 from sgpanel.central.chatty import ChattyStore
-from sgpanel.central.chatty_capture import ChattyService
-from sgpanel.central.chatty_twitch import ChattyAccounts
+from sgpanel.central.chatty_capture import ROLE_CHECK_SECONDS, ChattyService
+from sgpanel.central.chatty_twitch import MAX_MODERATED_PAGES, ChattyAccounts
 
 from .central_helpers import make_central_config
-from .chatty_helpers import Clock, FakeHttp, FakeIrc, irc_factory, join, names, part, privmsg
+from .chatty_helpers import (
+    Clock,
+    FakeHttp,
+    FakeIrc,
+    PausingHttp,
+    irc_factory,
+    join,
+    names,
+    part,
+    privmsg,
+)
 
 CID = "abcdef0123456789"
 
@@ -265,3 +277,157 @@ def test_arranque_cierra_las_presencias_de_un_cierre_sucio(tmp_path: Path):
     assert fresh.store.close_dirty_on_startup() == 2
     rows = store.open_presence_rows(channel["id"])
     assert rows == []
+
+
+# -- Helix degradado, sondeo en vuelo y reconexión (ronda de arreglos 1) ----
+
+
+def test_la_deteccion_de_chat_only_no_lee_todas_las_presencias(tmp_path: Path):
+    """Por mensaje se comprueba una existencia por (canal, login), no la lista."""
+    service, store, _accounts, clock, instances = _service(tmp_path)
+    channel = store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    _connect(service, clock)
+
+    def sin_lista(*_args, **_kwargs):
+        raise AssertionError("no se puede materializar la lista de presencias por mensaje")
+
+    store.open_presence_rows = sin_lista
+    # 20 cuentas que escriben: la detección de sala grande corre sin la lista.
+    for index in range(20):
+        service.handle_line(privmsg("canal_demo", f"user{index:02d}", "hola"), clock())
+    assert len(service._rt(channel["id"])["writers"]) == 20
+    # Escribir abre la presencia de ese login (una fila, no la lista entera).
+    assert store.has_open_presence(channel["id"], "user00") is True
+
+
+def test_tras_un_403_el_canal_vuelve_a_helix_si_recupera_el_rol(tmp_path: Path):
+    """La comprobación periódica revalida también un rol vacío tras un 403."""
+    http = FakeHttp()
+    http.add("GET", "/helix/chat/chatters", 403, {"message": "Forbidden"})
+    service, store, accounts, clock, channel = _helix_service(tmp_path, http)
+    assert service.poll_chatters(channel["id"], clock()) is False
+    assert service.mode_of(channel["id"]) == "irc"
+    assert (store.channel(channel["id"]) or {})["account"]["role"] == ""
+    # Le devuelven el mod: Get Moderated Channels lo vuelve a decir.
+    http.routes = []
+    http.add("GET", "/helix/moderation/channels", 200, {"data": [{"broadcaster_id": "999"}], "pagination": {}})
+    http.add("GET", "/helix/chat/chatters", 200, _chatters("ana"))
+    moment = clock() + ROLE_CHECK_SECONDS + 1
+    service.poll_once(moment)
+    # Rol recuperado y canal otra vez en Helix, con la lista aplicada.
+    assert (store.channel(channel["id"]) or {})["account"]["role"] == "moderator"
+    assert service.mode_of(channel["id"]) == "helix"
+    assert [row["user_login"] for row in store.open_presence_rows(channel["id"])] == ["ana"]
+    assert service._rt(channel["id"])["degraded"] == ""
+
+
+def test_un_fallo_transitorio_al_comprobar_el_rol_no_lo_pierde(tmp_path: Path):
+    """Un 5xx de Twitch no es una pérdida de rol: el canal sigue en Helix."""
+    http = FakeHttp()
+    http.add("GET", "/helix/chat/chatters", 200, _chatters("ana"))
+    service, store, accounts, clock, channel = _helix_service(tmp_path, http)
+    assert service.poll_chatters(channel["id"], clock()) is True
+    http.routes = []
+    http.add("GET", "/helix/moderation/channels", 503, {"message": "Service Unavailable"})
+    http.add("GET", "/helix/chat/chatters", 200, _chatters("ana"))
+    service.poll_once(clock() + ROLE_CHECK_SECONDS + 1)
+    assert (store.channel(channel["id"]) or {})["account"]["role"] == "moderator"
+    assert service.mode_of(channel["id"]) == "helix"
+    body = store.events(channel_ids=[channel["id"]], kinds=["capture_degraded"])
+    assert not any(event["extra"].get("reason") == "not_moderator" for event in body["events"])
+
+
+def test_un_get_chatters_en_vuelo_no_reabre_un_canal_borrado(tmp_path: Path):
+    """La respuesta se aplica solo si el canal sigue activo con la misma cuenta."""
+    http = PausingHttp()
+    http.pause("/helix/chat/chatters")
+    http.add("GET", "/helix/chat/chatters", 200, _chatters("ana"))
+    service, store, accounts, clock, channel = _helix_service(tmp_path, http)
+    result: dict[str, bool] = {}
+
+    def poll() -> None:
+        result["ok"] = service.poll_chatters(channel["id"], clock())
+
+    thread = threading.Thread(target=poll)
+    thread.start()
+    assert http.wait_started(), "el sondeo no llegó a pedir la lista"
+    # El canal se quita mientras Helix contesta.
+    store.remove_channel(channel["id"], now=clock() + 1)
+    http.release()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert result["ok"] is False
+    assert store.open_presence_rows(channel["id"]) == []
+    assert (service.store.channel(channel["id"]) or {})["enabled"] is False
+
+
+def test_una_lista_incompleta_de_helix_no_cierra_presencias(tmp_path: Path):
+    """Con más páginas de las que se leen, la ausencia no cuenta."""
+    http = FakeHttp()
+
+    def serve_partial() -> None:
+        http.routes = []
+        for index in range(MAX_MODERATED_PAGES):
+            http.add(
+                "GET",
+                "/helix/chat/chatters",
+                200,
+                _chatters(f"lleno{index}", cursor=f"p{index + 1}"),
+            )
+
+    serve_partial()
+    service, store, accounts, clock, channel = _helix_service(tmp_path, http)
+    assert service.poll_chatters(channel["id"], clock()) is True
+    assert service._rt(channel["id"])["chatters_complete"] is False
+    # bea está conectada, pero cae en la página 21, que no se llega a leer.
+    store.open_presence(channel["id"], "bea", at=clock() - 10, source="helix")
+    for step in (61, 122):
+        serve_partial()
+        service._rt(channel["id"])["last_chatters_poll"] = 0
+        assert service.poll_chatters(channel["id"], clock() + step) is True
+    assert "bea" in [row["user_login"] for row in store.open_presence_rows(channel["id"])]
+
+
+def test_un_mensaje_tras_reconectar_retira_el_pendiente(tmp_path: Path):
+    """Escribir después de la reconexión confirma la presencia: no se cierra."""
+    service, store, _accounts, clock, instances = _service(tmp_path)
+    channel = store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    _connect(service, clock)
+    service.handle_line(join("canal_demo", "ana"), clock())
+    service._schedule_reconnect(clock() + 1)
+    service._next_connect = clock() + 1
+    service._connect(clock() + 1)
+    # Ana no sale en el 353 nuevo pero escribe: sigue presente.
+    service.handle_line(privmsg("canal_demo", "ana", "sigo aquí"), clock() + 5)
+    service._expire_unconfirmed(clock() + 700)
+    rows = store.open_presence_rows(channel["id"])
+    assert [row["user_login"] for row in rows] == ["ana"]
+    assert rows[0]["left_at"] is None
+
+
+def test_el_cierre_de_un_pendiente_nunca_deja_left_at_antes_de_last_seen(tmp_path: Path):
+    """Aunque el cierre llegue con un instante viejo, `left_at >= last_seen`."""
+    service, store, _accounts, clock, instances = _service(tmp_path)
+    channel = store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    _connect(service, clock)
+    service.handle_line(join("canal_demo", "ana"), clock())
+    service._schedule_reconnect(clock() + 1)
+    # Una señal posterior (p. ej. otro JOIN) sin pasar por el 353.
+    store.touch_presence(channel["id"], "ana", at=clock() + 50, source="irc")
+    service._expire_unconfirmed(clock() + 700)
+    conn = audit.connect(store.db_path)
+    try:
+        row = conn.execute(
+            "SELECT last_seen, left_at FROM chatty_presence "
+            "WHERE channel_id = ? AND user_login = 'ana'",
+            (channel["id"],),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None and row["left_at"] is not None
+    assert row["last_seen"] == clock() + 50
+    assert row["left_at"] >= row["last_seen"]
+

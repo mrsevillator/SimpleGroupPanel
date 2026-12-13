@@ -61,12 +61,14 @@
     channels: [],
     accounts: [],
     accountsEnabled: null,
+    missingEnv: [],
     accountError: "",
     selected: null,
     present: null,
     presentBusy: false,
     feed: null,
     feedBusy: false,
+    feedSeq: 0,
     period: "60",
     matches: [],
     flow: null,
@@ -148,6 +150,19 @@
 
   function canManage() {
     return typeof has === "function" && has("chatty.manage");
+  }
+
+  // ¿Se puede conectar una cuenta? Lo dice `capabilities.accounts` del
+  // contrato (hay Client ID **y** clave Fernet válida), no el HTTP 200 de
+  // /accounts: con las credenciales a medias el 200 llega igual y el intento
+  // de conectar acaba en 503.
+  function accountsAvailable() {
+    return state.enabled !== false && Boolean(state.capabilities && state.capabilities.accounts === true);
+  }
+
+  function missingEnvText() {
+    const missing = Array.isArray(state.missingEnv) ? state.missingEnv.filter(Boolean) : [];
+    return missing.length ? missing.join(" y ") : "";
   }
 
   function allowed() {
@@ -364,11 +379,16 @@
     if (!canManage()) return;
     const note = node("chatty-accounts-note");
     const connect = node("chatty-connect");
-    const disabled = state.accountsEnabled === false || state.enabled === false;
+    const disabled = !accountsAvailable();
     if (note) {
-      // Sin valores: solo se dice qué falta configurar en el entorno.
+      // Solo nombres de variables, nunca valores: lo que falta se dice con
+      // `missing_env` del contrato.
+      const missing = missingEnvText();
       note.textContent = disabled
-        ? "Las cuentas están desactivadas: faltan SGPANEL_TWITCH_CLIENT_ID y/o SGPANEL_CHATTY_KEY en el entorno del central (o Chatty no está activado). Sin ellas, la captura funciona en modo IRC anónimo y la lista de presentes es parcial."
+        ? (missing
+            ? `Faltan ${missing} en el entorno del central, así que las cuentas están desactivadas.`
+            : "Las cuentas están desactivadas: falta el Client ID de la app de Twitch o la clave Fernet, o Chatty no está activado.")
+          + " Sin ellas, la captura funciona en modo IRC anónimo y la lista de presentes es parcial."
         : "Autoriza una cuenta de Twitch (device flow) para que el panel pueda pedir la lista completa con Helix en los canales donde esa cuenta sea moderadora. Los tokens se guardan cifrados y nunca se muestran.";
       note.hidden = false;
     }
@@ -415,7 +435,7 @@
       status.className = "meta" + (bad ? " error-text" : "");
     }
     const connect = node("chatty-connect");
-    if (connect) connect.disabled = state.accountsEnabled === false;
+    if (connect) connect.disabled = !accountsAvailable();
   }
 
   function startFlow(data) {
@@ -444,7 +464,8 @@
     if (!flow) return;
     let data;
     try {
-      data = await call("/api/chatty/accounts/device/" + encodeURIComponent(flow.id));
+      // POST: el sondeo que termina bien canjea el código y guarda la cuenta.
+      data = await call("/api/chatty/accounts/device/" + encodeURIComponent(flow.id), "POST");
     } catch (error) {
       if (state.flow === flow) finishFlow(error.message, true);
       return;
@@ -478,7 +499,7 @@
       startFlow(data || {});
     } catch (error) {
       finishFlow(error.message, true);
-      if (button) button.disabled = false;
+      if (button) button.disabled = !accountsAvailable();
     }
   }
 
@@ -622,9 +643,12 @@
     return params;
   }
 
-  function syncDownloads() {
+  function syncDownloads(query) {
     if (!checkedKinds().length) return;
-    const base = "/api/chatty/download?" + feedParams().toString();
+    // El enlace sale de la **misma** consulta que las filas (la guardada en la
+    // página), no del formulario: cambiar el filtro a mitad de carga no puede
+    // dejar el feed con una búsqueda y la descarga con otra.
+    const base = "/api/chatty/download?" + (query || feedParams().toString());
     const csv = node("chatty-download-csv");
     const jsonl = node("chatty-download-jsonl");
     if (csv) csv.href = base + "&format=csv";
@@ -693,38 +717,65 @@
     }
   }
 
-  async function loadFeed(seq, reset = false) {
+  async function loadFeed(reset = false) {
     if (!checkedKinds().length) {
-      state.feed = { rows: [], next: null, loaded: 0, matched: 0, error: "Selecciona al menos un tipo de evento." };
-      state.feed.rows = [];
+      state.feed = {
+        rows: [],
+        next: null,
+        loaded: 0,
+        matched: 0,
+        query: "",
+        error: "Selecciona al menos un tipo de evento.",
+      };
       renderFeed();
       return;
     }
-    if (state.feedBusy) return;
-    state.feedBusy = true;
-    const page = reset || !state.feed ? { rows: [], next: null, loaded: 0, matched: 0, error: "" } : state.feed;
+    // Cada búsqueda lleva su número: si el filtro cambia mientras una carga
+    // está en vuelo, esa carga queda invalidada y no pinta nada.
+    const seq = ++state.feedSeq;
+    const page = reset || !state.feed
+      ? { rows: [], next: null, loaded: 0, matched: 0, query: "", error: "" }
+      : state.feed;
+    const params = new URLSearchParams(reset || !page.query ? feedParams().toString() : page.query);
+    params.set("limit", "200");
+    if (!reset && page.next) {
+      params.set("before", page.next);
+    } else {
+      params.delete("before");
+    }
+    page.query = feedParamsForDownload(params);
     state.feed = page;
+    state.feedBusy = true;
     page.error = "";
     renderFeed();
     try {
-      const params = feedParams();
-      params.set("limit", "200");
-      if (!reset && page.next) params.set("before", page.next);
-      const data = await call("/api/chatty/events?" + params);
-      if (seq !== state.seq && seq !== -1) return;
+      const data = await call("/api/chatty/events?" + params.toString());
+      if (seq !== state.feedSeq) return;
       const events = Array.isArray(data?.events) ? data.events : [];
       page.rows = page.rows.concat(events.map(feedRow));
       page.loaded = page.rows.length;
       page.matched = Number.isFinite(Number(data?.matched)) ? Number(data.matched) : page.loaded;
       page.next = typeof data?.next_before === "string" ? data.next_before : null;
       feedCounts(data?.kinds);
-      syncDownloads();
+      // Filas, cursor y enlace de descarga salen de la misma consulta.
+      syncDownloads(page.query);
     } catch (error) {
+      if (seq !== state.feedSeq) return;
       page.error = error.message;
     } finally {
-      state.feedBusy = false;
-      if (seq === state.seq || seq === -1) renderFeed();
+      if (seq === state.feedSeq) {
+        state.feedBusy = false;
+        renderFeed();
+      }
     }
+  }
+
+  // La consulta de la página sin el cursor de paginación: es la que identifica
+  // «esta búsqueda» para la descarga y para «cargar más».
+  function feedParamsForDownload(params) {
+    const copy = new URLSearchParams(params.toString());
+    copy.delete("before");
+    return copy.toString();
   }
 
   // -- coincidencias recientes (PLAN-BASE §5) ------------------------------
@@ -801,7 +852,7 @@
       await Promise.all([loadPresent(seq), loadMatches(seq)]);
       if (!state.feed) {
         injectKinds();
-        await loadFeed(seq, true);
+        await loadFeed(true);
       }
       syncPresentTimer();
     } catch (error) {
@@ -819,12 +870,19 @@
       const data = await call("/api/chatty/accounts");
       if (seq !== state.seq) return;
       state.accounts = Array.isArray(data?.accounts) ? data.accounts : [];
-      state.accountsEnabled = true;
+      // `capabilities` y `missing_env` son los del contrato: el botón de
+      // conectar se habilita por `capabilities.accounts`, no por el 200.
+      if (data?.capabilities && typeof data.capabilities === "object") {
+        state.capabilities = { ...state.capabilities, ...data.capabilities };
+      }
+      state.missingEnv = Array.isArray(data?.missing_env) ? data.missing_env : [];
+      state.accountsEnabled = state.capabilities.accounts === true;
     } catch (error) {
       if (seq !== state.seq) return;
       state.accounts = [];
+      state.missingEnv = [];
       // 503 = cuentas desactivadas por configuración; 403 = sin chatty.manage.
-      state.accountsEnabled = !(error.status === 503 || error.status === 403);
+      state.accountsEnabled = false;
       state.accountError = error.message;
     }
   }
@@ -886,18 +944,18 @@
     if (feedForm) {
       feedForm.addEventListener("submit", (event) => {
         event.preventDefault();
-        loadFeed(-1, true);
+        loadFeed(true);
       });
       feedForm.addEventListener("input", (event) => {
         if (event.target.id === "chatty-feed-search") {
           clearTimeout(state.searchTimer);
-          state.searchTimer = setTimeout(() => loadFeed(-1, true), 300);
+          state.searchTimer = setTimeout(() => loadFeed(true), 300);
         }
       });
       feedForm.addEventListener("change", (event) => {
         const target = event.target;
         if (target.id === "chatty-feed-channel" || target.id === "chatty-feed-suspects" || target.dataset.kind) {
-          loadFeed(-1, true);
+          loadFeed(true);
         }
       });
     }
@@ -908,14 +966,14 @@
         if (!button) return;
         state.period = button.dataset.minutes;
         for (const item of period.querySelectorAll("button")) item.setAttribute("aria-pressed", String(item === button));
-        loadFeed(-1, true);
+        loadFeed(true);
       });
       for (const item of period.querySelectorAll("button")) {
         item.setAttribute("aria-pressed", String(item.dataset.minutes === state.period));
       }
     }
     const more = node("chatty-feed-more");
-    if (more) more.addEventListener("click", () => loadFeed(-1, false));
+    if (more) more.addEventListener("click", () => loadFeed(false));
   }
 
   function stop() {
@@ -925,6 +983,8 @@
     clearTimeout(state.searchTimer);
     state.searchTimer = 0;
     state.seq++;
+    state.feedSeq++;
+    state.feedBusy = false;
     state.presentBusy = false;
     // El sondeo del device flow sigue vivo: el código de un solo uso caduca en
     // Twitch y el usuario puede volver a la vista mientras tanto.

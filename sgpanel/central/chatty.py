@@ -633,7 +633,7 @@ class ChattyStore:
             )
             changed = cursor.rowcount > 0
             conn.execute(
-                "UPDATE chatty_presence SET left_at = ? "
+                "UPDATE chatty_presence SET left_at = MAX(last_seen, ?) "
                 "WHERE channel_id = ? AND left_at IS NULL",
                 (stamp, int(channel_id)),
             )
@@ -779,38 +779,45 @@ class ChattyStore:
         until: float | None = None,
         suspects: bool = False,
     ) -> tuple[list[str], list[Any]]:
+        """Cláusulas sobre `chatty_events` **alias `e`** y sus parámetros.
+
+        Todas las consultas (`events`, el `matched` y la descarga) usan
+        `FROM chatty_events e` y este mismo predicado: así el listado, el
+        contador y la descarga no pueden divergir.
+        """
         clauses: list[str] = []
         params: list[Any] = []
         ids = [int(item) for item in (channel_ids or []) if item is not None]
         if ids:
-            clauses.append(f"channel_id IN ({', '.join('?' * len(ids))})")
+            clauses.append(f"e.channel_id IN ({', '.join('?' * len(ids))})")
             params.extend(ids)
         selected = [str(item) for item in (kinds or []) if str(item)]
         if selected:
-            clauses.append(f"kind IN ({', '.join('?' * len(selected))})")
+            clauses.append(f"e.kind IN ({', '.join('?' * len(selected))})")
             params.extend(selected)
         if since is not None:
-            clauses.append("at >= ?")
+            clauses.append("e.at >= ?")
             params.append(float(since))
         if until is not None:
-            clauses.append("at <= ?")
+            clauses.append("e.at <= ?")
             params.append(float(until))
         if user:
-            clauses.append("user_login = ?")
+            clauses.append("e.user_login = ?")
             params.append(str(user))
         if q:
             search = " OR ".join(
-                f"instr(lower(coalesce({column}, '')), lower(?)) > 0"
+                f"instr(lower(coalesce(e.{column}, '')), lower(?)) > 0"
                 for column in SEARCH_COLUMNS
             )
             clauses.append(f"({search})")
             params.extend([str(q)] * len(SEARCH_COLUMNS))
         if suspects:
-            # Sin prefijo: `_qualify` lo pasa a `e.*` en la lectura con JOIN y
-            # en las demás consultas resuelve a la única tabla del FROM.
+            # El evento externo se aliasa (`e`): sin alias, SQLite resolvía
+            # `channel_id` como columna de `chatty_matches` y la comparación era
+            # siempre cierta (coincidencias del mismo login en otros canales).
             clauses.append(
                 "EXISTS (SELECT 1 FROM chatty_matches m "
-                "WHERE m.channel_id = channel_id AND m.viewer_login = user_login)"
+                "WHERE m.channel_id = e.channel_id AND m.viewer_login = e.user_login)"
             )
         if not clauses:
             clauses = ["1 = 1"]
@@ -853,21 +860,21 @@ class ChattyStore:
         paged_params = list(params)
         if before:
             at, event_id = decode_before(before)
-            paged.append("(at < ? OR (at = ? AND id < ?))")
+            paged.append("(e.at < ? OR (e.at = ? AND e.id < ?))")
             paged_params.extend([at, at, event_id])
         conn = self._conn()
         try:
             totals = {
                 str(row["kind"]): int(row["total"])
                 for row in conn.execute(
-                    f"SELECT kind, COUNT(*) AS total FROM chatty_events "
-                    f"WHERE {' AND '.join(count_clauses)} GROUP BY kind",
+                    f"SELECT e.kind, COUNT(*) AS total FROM chatty_events e "
+                    f"WHERE {' AND '.join(count_clauses)} GROUP BY e.kind",
                     count_params,
                 ).fetchall()
             }
             matched = int(
                 conn.execute(
-                    f"SELECT COUNT(*) AS total FROM chatty_events "
+                    f"SELECT COUNT(*) AS total FROM chatty_events e "
                     f"WHERE {' AND '.join(clauses)}",
                     params,
                 ).fetchone()["total"]
@@ -876,7 +883,7 @@ class ChattyStore:
             rows = conn.execute(
                 "SELECT e.*, c.login AS channel_login FROM chatty_events e "
                 "LEFT JOIN chatty_channels c ON c.id = e.channel_id "
-                f"WHERE {' AND '.join(self._qualify(paged))} "
+                f"WHERE {' AND '.join(paged)} "
                 "ORDER BY e.at DESC, e.id DESC LIMIT ?",
                 (*paged_params, size + 1),
             ).fetchall()
@@ -898,24 +905,6 @@ class ChattyStore:
             "next_before": next_before,
         }
 
-    @staticmethod
-    def _qualify(clauses: Iterable[str]) -> list[str]:
-        """Cualifica con `e.` las columnas propias para el JOIN de la lectura."""
-        out: list[str] = []
-        for clause in clauses:
-            for column in (
-                "channel_id",
-                "kind",
-                "at",
-                "id",
-                "user_login",
-                "user_name",
-                "text",
-            ):
-                clause = re.sub(rf"(?<![\w.]){column}\b", f"e.{column}", clause)
-            out.append(clause)
-        return out
-
     def iter_events(
         self,
         *,
@@ -927,15 +916,21 @@ class ChattyStore:
         until: float | None = None,
         suspects: bool = False,
         chunk: int = 5000,
+        max_rows: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Recorre todos los eventos que cumplen los filtros por keyset, en bloques.
 
         Orden cronológico ascendente (un CSV se lee de arriba abajo); no carga
         la lista entera en memoria (descarga en streaming del contrato).
+        `max_rows` es el tope total del iterador: aunque entren eventos entre el
+        recuento previo (413) y la lectura, la descarga no pasa de ahí.
         """
         from .store import decode_before, encode_before
 
         size = max(1, int(chunk))
+        remaining = None if max_rows is None else max(0, int(max_rows))
+        if remaining == 0:
+            return
         clauses, params = self._event_where(
             channel_ids=channel_ids,
             kinds=kinds,
@@ -951,15 +946,17 @@ class ChattyStore:
             paged_params = list(params)
             if cursor:
                 at, event_id = decode_before(cursor)
-                extra.append("(at > ? OR (at = ? AND id > ?))")
+                extra.append("(e.at > ? OR (e.at = ? AND e.id > ?))")
                 paged_params.extend([at, at, event_id])
             where = " AND ".join([*clauses, *extra])
+            limit = size if remaining is None else min(size, remaining)
             conn = self._conn()
             try:
                 rows = conn.execute(
-                    "SELECT * FROM chatty_events "
-                    f"WHERE {where} ORDER BY at ASC, id ASC LIMIT ?",
-                    (*paged_params, size),
+                    "SELECT e.*, c.login AS channel_login FROM chatty_events e "
+                    "LEFT JOIN chatty_channels c ON c.id = e.channel_id "
+                    f"WHERE {where} ORDER BY e.at ASC, e.id ASC LIMIT ?",
+                    (*paged_params, limit),
                 ).fetchall()
             finally:
                 conn.close()
@@ -967,9 +964,13 @@ class ChattyStore:
                 return
             for row in rows:
                 yield _event_json(row)
+            if remaining is not None:
+                remaining -= len(rows)
+                if remaining <= 0:
+                    return
             last = rows[-1]
             cursor = encode_before(float(last["at"]), int(last["id"]))
-            if len(rows) < size:
+            if len(rows) < limit:
                 return
 
     def matched_count(
@@ -995,7 +996,7 @@ class ChattyStore:
         conn = self._conn()
         try:
             row = conn.execute(
-                f"SELECT COUNT(*) AS total FROM chatty_events WHERE {' AND '.join(clauses)}",
+                f"SELECT COUNT(*) AS total FROM chatty_events e WHERE {' AND '.join(clauses)}",
                 params,
             ).fetchone()
         finally:
@@ -1113,10 +1114,11 @@ class ChattyStore:
     def close_presence(
         self, channel_id: int, login: str, *, at: float
     ) -> bool:
+        """Cierra la presencia abierta; `left_at` nunca queda antes de `last_seen`."""
         conn = self._conn()
         try:
             cursor = conn.execute(
-                "UPDATE chatty_presence SET left_at = ? "
+                "UPDATE chatty_presence SET left_at = MAX(last_seen, ?) "
                 "WHERE channel_id = ? AND user_login = ? AND left_at IS NULL",
                 (float(at), int(channel_id), str(login or "").strip().lower()),
             )
@@ -1130,7 +1132,7 @@ class ChattyStore:
         conn = self._conn()
         try:
             cursor = conn.execute(
-                "UPDATE chatty_presence SET left_at = ? "
+                "UPDATE chatty_presence SET left_at = MAX(last_seen, ?) "
                 "WHERE channel_id = ? AND left_at IS NULL",
                 (float(at), int(channel_id)),
             )
@@ -1179,7 +1181,7 @@ class ChattyStore:
         conn = self._conn()
         try:
             cursor = conn.execute(
-                "UPDATE chatty_presence SET left_at = ? WHERE left_at IS NULL",
+                "UPDATE chatty_presence SET left_at = MAX(last_seen, ?) WHERE left_at IS NULL",
                 (float(at),),
             )
             changed = max(0, cursor.rowcount)
@@ -1200,6 +1202,115 @@ class ChattyStore:
         finally:
             conn.close()
         return changed
+
+    def has_open_presence(self, channel_id: int, login: str) -> bool:
+        """¿Esa cuenta tiene una presencia abierta ya en ese canal?
+
+        Una comprobación de existencia por `(channel_id, user_login)` sobre el
+        índice único parcial `idx_chatty_presence_open`: no materializa la lista
+        de presentes del canal en cada mensaje (PLAN-FINAL §4, `chat_only`).
+        """
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM chatty_presence WHERE channel_id = ? AND user_login = ? "
+                "AND left_at IS NULL LIMIT 1",
+                (int(channel_id), str(login or "").strip().lower()),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row is not None
+
+    def apply_helix_chatters(
+        self,
+        channel_id: int,
+        *,
+        account_id: int | None,
+        seen: dict[str, dict[str, Any]],
+        at: float,
+        live_at_start: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Aplica la lista de Get Chatters en **una** transacción verificada.
+
+        La respuesta de Helix llega después de la llamada de red: mientras
+        tanto el canal puede haberse quitado o haber cambiado de cuenta. Aquí,
+        dentro de `BEGIN IMMEDIATE`, se comprueba que el canal sigue `enabled` y
+        con la misma cuenta que se usó para el sondeo; si no, no se escribe nada
+        y se devuelve None (`seen` y las presencias del canal eliminado se
+        quedan como están).
+
+        Devuelve `{"opened": n, "touched": n, "missing": [{user_login, sources}]}`
+        con las presencias abiertas que **no** salieron en la lista, para que el
+        servicio decida las ausencias (dos seguidas) fuera de la transacción.
+        """
+        expected = None if account_id is None else int(account_id)
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            guard = conn.execute(
+                "SELECT enabled, account_id FROM chatty_channels WHERE id = ?",
+                (int(channel_id),),
+            ).fetchone()
+            if guard is None or not bool(guard["enabled"]):
+                conn.rollback()
+                return None
+            current = None if guard["account_id"] is None else int(guard["account_id"])
+            if current != expected:
+                conn.rollback()
+                return None
+            rows = conn.execute(
+                "SELECT id, user_login, sources FROM chatty_presence "
+                "WHERE channel_id = ? AND left_at IS NULL",
+                (int(channel_id),),
+            ).fetchall()
+            open_rows = {str(row["user_login"]): row for row in rows}
+            opened = 0
+            touched = 0
+            for login, item in seen.items():
+                row = open_rows.get(login)
+                if row is not None:
+                    self._touch_conn(
+                        conn,
+                        int(row["id"]),
+                        at,
+                        "helix",
+                        str(item.get("user_name") or ""),
+                        str(item.get("user_id") or ""),
+                    )
+                    touched += 1
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO chatty_presence "
+                    "(channel_id, user_login, user_id, user_name, name_norm, first_seen, "
+                    " last_seen, left_at, sources, live_at_start) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'helix', ?)",
+                    (
+                        int(channel_id),
+                        login,
+                        str(item.get("user_id") or ""),
+                        str(item.get("user_name") or ""),
+                        normalize_exact(login),
+                        float(at),
+                        float(at),
+                        None if live_at_start is None else (1 if live_at_start else 0),
+                    ),
+                )
+                opened += 1
+            missing = [
+                {
+                    "user_login": login,
+                    "sources": str(row["sources"] or ""),
+                }
+                for login, row in open_rows.items()
+                if login not in seen
+            ]
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {"opened": opened, "touched": touched, "missing": missing}
 
     def open_presence_rows(self, channel_id: int | None = None) -> list[dict[str, Any]]:
         """Presencias abiertas (de un canal o de todos), con el canal resuelto."""

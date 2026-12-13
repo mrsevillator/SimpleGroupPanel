@@ -255,6 +255,14 @@ class NetGate:
             await _reject(send, scope, receive, 413, "cuerpo demasiado grande")
             return
 
+        # Sin cuerpo no hay nada que medir: el `receive` original se deja en pie.
+        # Con un `replay` de una sola lectura, Starlette tomaba la segunda
+        # llamada como `http.disconnect` y cortaba cualquier
+        # `StreamingResponse` (la descarga de Chatty) tras el primer trozo.
+        if not self._carries_body(scope.get("method", ""), headers):
+            await self.app(scope, receive, send)
+            return
+
         # Revisión de Sol R2 (P0): cupo POR IP de lecturas de cuerpo pendientes. Una IP sin
         # cuenta no puede retener más de `MAX_PENDING_BODIES_PER_IP` subidas lentas ni agotar
         # un cupo común: la que sobra recibe 429 al momento y el resto del panel sigue vivo.

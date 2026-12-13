@@ -6,6 +6,8 @@ Todo con el `FakeIrc` de `tests/chatty_helpers.py`: sin red y sin dormir.
 from __future__ import annotations
 
 import random
+import sqlite3
+import threading
 from collections import deque
 from pathlib import Path
 
@@ -277,3 +279,132 @@ def test_eventos_de_presencia_y_subs(tmp_path: Path):
     assert sub["extra"]["plan"] == "1000"
     raid = [event for event in body["events"] if event["kind"] == "raid"][0]
     assert raid["extra"]["viewers"] == 42
+
+
+# -- cola, credenciales e hilo (ronda de arreglos 1) ------------------------
+
+
+def test_un_fallo_de_sqlite_en_el_volcado_no_pierde_el_lote(tmp_path: Path):
+    """`flush()` devuelve el lote a la cola si `add_events` falla una vez."""
+    service, store, clock = _service(tmp_path)
+    channel = store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    service.handle_line(privmsg("canal_demo", "ana", "hola", msg_id="m-1"), clock())
+    original = store.add_events
+    calls = {"n": 0}
+
+    def flaky(rows, now=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return original(rows, now=now)
+
+    store.add_events = flaky
+    try:
+        assert service.flush(clock()) == 0
+        # El lote sigue en la cola, no se ha perdido.
+        assert len(service._pending) == 1
+        assert service.flush(clock()) == 1
+    finally:
+        store.add_events = original
+    body = store.events(channel_ids=[channel["id"]])
+    assert body["matched"] == 1
+    assert body["events"][0]["user"]["login"] == "ana"
+
+
+def test_el_lote_reencolado_respeta_el_tope_de_la_cola(tmp_path: Path, monkeypatch):
+    """Si el lote recuperado no cabe, se descartan antes los JOIN/PART."""
+    service, store, clock = _service(tmp_path)
+    store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    monkeypatch.setattr("sgpanel.central.chatty_capture.MAX_PENDING", 3)
+    rows = [
+        {"channel_id": 1, "at": clock(), "kind": kind, "dedup": f"d{index}"}
+        for index, kind in enumerate(["join", "message", "message", "message", "part"])
+    ]
+    dropped = service._requeue(rows)
+    assert dropped == 2
+    assert len(service._pending) == 3
+    kinds = [item["kind"] for item in service._pending]
+    assert kinds.count("message") == 3
+
+
+def test_autorizar_una_cuenta_hace_reconectar_y_manda_pass(tmp_path: Path):
+    """Conectar una cuenta con `chat:read` reconecta el IRC (generación)."""
+    from cryptography.fernet import Fernet
+
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    spec = central_config.load(cfg)
+    clock = Clock()
+    store = ChattyStore(cfg.db_path, spec.chatty, clock=clock)
+    key = Fernet.generate_key().decode()
+    accounts = ChattyAccounts(
+        cfg.db_path,
+        spec.chatty,
+        store,
+        env={"SGPANEL_TWITCH_CLIENT_ID": "cid", "SGPANEL_CHATTY_KEY": key},
+        clock=clock,
+    )
+    instances: list[FakeIrc] = []
+    service = ChattyService(
+        cfg,
+        spec,
+        store,
+        accounts,
+        clock=clock,
+        irc_factory=irc_factory(instances),
+        rng=random.Random(7),
+    )
+    store.add_channel(login="canal_demo")
+    service._refresh_channels()
+    service._connect(clock())
+    first = instances[0]
+    assert any(line.startswith("NICK justinfan") for line in first.sent)
+    assert not [line for line in first.sent if line.startswith("PASS ")]
+    # Se autoriza la cuenta después de conectar (device flow).
+    accounts._write_tokens(
+        user_id="77",
+        login="cuenta_bot",
+        display_name="CuentaBot",
+        scopes="chat:read",
+        access="access-token",
+        refresh="refresh-token",
+        expires_at=clock() + 3600,
+        validated_at=clock(),
+        now=clock(),
+    )
+    # El bucle de IRC detecta la generación nueva y programa la reconexión.
+    service._irc_step(clock() + 1)
+    assert first.closed and service._irc is None
+    service._irc_step(clock() + 2)
+    assert len(instances) == 2
+    second = instances[1]
+    assert "PASS oauth:access-token" in second.sent
+    assert "NICK cuenta_bot" in second.sent
+
+
+def test_un_fallo_de_sqlite_al_reconectar_no_mata_el_hilo(tmp_path: Path):
+    """`_schedule_reconnect` puede fallar sin sacar la excepción de `_irc_loop`."""
+    service, store, clock = _service(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    store.open_presence_rows = boom
+    calls: list[float] = []
+
+    def step(now: float) -> None:
+        calls.append(now)
+        if len(calls) >= 3:
+            service._stop.set()
+        raise sqlite3.OperationalError("disk I/O error")
+
+    service._irc_step = step
+    service._stop.clear()
+    thread = threading.Thread(target=service._irc_loop, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "el hilo de IRC no terminó"
+    # La primera vuelta falla al reconectar; el bucle sigue iterando.
+    assert len(calls) >= 3
+

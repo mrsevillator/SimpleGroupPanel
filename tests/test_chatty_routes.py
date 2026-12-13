@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from pathlib import Path
 
@@ -306,3 +308,215 @@ def test_apagado_da_503_y_canales_vacio(tmp_path: Path):
         assert client.get("/api/chatty/events").status_code == 503
         assert client.get("/api/chatty/accounts").status_code == 503
         assert post(client, "/api/chatty/channels", {"login": "canal_demo"}).status_code == 503
+
+
+# -- ronda de arreglos 1: CSV, sospechosos, JSONL, tope y bucle ------------
+
+
+def test_el_csv_neutraliza_prefijos_de_formula_unicode_y_de_control(tmp_path: Path):
+    """También `＝ ＋ － ＠` y los de control, no solo `= + - @`."""
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        dangerous = [
+            '＝HYPERLINK("http://mal")',
+            "＋1+1",
+            "－2",
+            "＠SUM(A1)",
+            "\t=1",
+            "\r=1",
+            "=1+1",
+            "@SUM(A1)",
+            "-1+1",
+            "+1+1",
+        ]
+        store = client.app.state.central.chatty_store
+        store.add_events(
+            [
+                {
+                    "channel_id": channel["id"],
+                    "at": 1_800_000_000.0 + index,
+                    "kind": "message",
+                    "user_login": "ana",
+                    "user_name": "Ana",
+                    "text": text,
+                    "source": "irc",
+                    "dedup": f"irc:u{index}",
+                }
+                for index, text in enumerate(dangerous)
+            ]
+        )
+        response = client.get("/api/chatty/download")
+        assert response.status_code == 200
+        text = response.content.decode("utf-8")
+        parsed = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+        cells = [row[5] for row in parsed[1:]]
+        for value in dangerous:
+            assert "'" + value in cells, f"celda sin neutralizar: {value!r}"
+
+
+def test_suspects_no_cuenta_ni_descarga_eventos_de_otro_canal(tmp_path: Path):
+    """El `EXISTS` va con alias: la coincidencia es de un canal, no del login."""
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        store = client.app.state.central.chatty_store
+        canal_a = store.add_channel(login="canal_a")
+        canal_b = store.add_channel(login="canal_b")
+        store.add_events(
+            [
+                {
+                    "channel_id": canal_a["id"],
+                    "at": 1_800_000_000.0,
+                    "kind": "message",
+                    "user_login": "sniperjoe",
+                    "user_name": "SniperJoe",
+                    "text": "hola",
+                    "source": "irc",
+                    "dedup": "irc:a1",
+                },
+                {
+                    "channel_id": canal_b["id"],
+                    "at": 1_800_000_001.0,
+                    "kind": "message",
+                    "user_login": "sniperjoe",
+                    "user_name": "SniperJoe",
+                    "text": "hola",
+                    "source": "irc",
+                    "dedup": "irc:b1",
+                },
+            ]
+        )
+        store.upsert_match(
+            channel_id=canal_a["id"],
+            steam64="76561190000000002",
+            viewer_login="sniperjoe",
+            player_name="Sniper Joe",
+            name_source="steam_current",
+            score=1.0,
+            at=1_800_000_000.0,
+        )
+        body = client.get("/api/chatty/events", params={"suspects": "1"}).json()
+        assert [event["channel"]["id"] for event in body["events"]] == [canal_a["id"]]
+        assert body["matched"] == 1
+        download = client.get("/api/chatty/download", params={"suspects": "1"}).text
+        rows = [line for line in download.splitlines() if line.strip()]
+        assert len(rows) == 2
+        assert "canal_a" in rows[1]
+        assert "canal_b" not in download
+
+
+def test_la_descarga_jsonl_lleva_el_login_del_canal(tmp_path: Path):
+    cfg = _central(tmp_path)
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"], 1)
+        response = client.get(
+            "/api/chatty/download",
+            params={"format": "jsonl", "channel": str(channel["id"])},
+        )
+        assert response.status_code == 200
+        doc = json.loads(response.text.splitlines()[0])
+        assert doc["channel"] == {"id": channel["id"], "login": "canal_demo"}
+
+
+def test_la_descarga_no_pasa_del_tope_si_entran_eventos_al_contar(tmp_path: Path):
+    """El iterador lleva su propio tope: el recuento previo pudo quedarse corto."""
+    cfg = _central(tmp_path, chatty={"enabled": True, "download_max_rows": 1})
+    with central_client(cfg, principal("chatty.view", owner=True)) as client:
+        channel = _channel(client)
+        _events(client, channel["id"], 3)
+        store = client.app.state.central.chatty_store
+        original = store.matched_count
+        store.matched_count = lambda **_kwargs: 0
+        try:
+            response = client.get("/api/chatty/download", params={"format": "jsonl"})
+        finally:
+            store.matched_count = original
+        assert response.status_code == 200
+        lines = [line for line in response.text.splitlines() if line]
+        assert len(lines) == 1
+
+
+def test_una_espera_de_twitch_no_bloquea_el_bucle(tmp_path: Path):
+    """La ruta `async` saca la llamada bloqueante del bucle (otra tarea avanza)."""
+    import asyncio
+
+    import httpx
+    from cryptography.fernet import Fernet
+
+    from sgpanel import deps
+    from sgpanel.app import create_app
+
+    from .central_helpers import NoSteamGet, OfflineIrc, PrincipalMiddleware
+    from .chatty_helpers import PausingHttp
+
+    http = PausingHttp()
+    http.pause("id.twitch.tv/oauth2/token")
+    http.add(
+        "POST",
+        "id.twitch.tv/oauth2/device",
+        200,
+        {
+            "device_code": "device-code",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://www.twitch.tv/activate",
+            "interval": 5,
+            "expires_in": 600,
+        },
+    )
+    http.add("POST", "id.twitch.tv/oauth2/token", 400, {"message": "authorization_pending"})
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    app = create_app(cfg, queued_poll_interval=None, incidents_interval=0)
+    app.state.steam_get = NoSteamGet()
+    app.state.name_spawn = lambda job: job()
+    app.state.chatty_irc_factory = OfflineIrc
+    app.state.cftools_name_spawn = lambda job: None
+    app.add_middleware(PrincipalMiddleware, who=principal(owner=True))
+    app.state.central.chatty_accounts.reconfigure(
+        env={
+            "SGPANEL_TWITCH_CLIENT_ID": "cid",
+            "SGPANEL_CHATTY_KEY": Fernet.generate_key().decode(),
+        },
+        http=http,
+    )
+
+    async def scenario() -> tuple[int, int]:
+        transport = httpx.ASGITransport(app=app)
+        cookies = {deps.CSRF_COOKIE: CSRF}
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://testserver", cookies=cookies
+        ) as client:
+            created = await client.post(
+                "/api/chatty/accounts/device", headers={"X-CSRF-Token": CSRF}
+            )
+            assert created.status_code == 201, created.text
+            flow_id = created.json()["flow_id"]
+            ticks = 0
+            running = True
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while running:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            async def releaser() -> None:
+                await asyncio.sleep(0.2)
+                http.release()
+
+            task = asyncio.create_task(ticker())
+            asyncio.create_task(releaser())
+            before = ticks
+            response = await client.post(
+                f"/api/chatty/accounts/device/{flow_id}",
+                headers={"X-CSRF-Token": CSRF},
+            )
+            during = ticks - before
+            running = False
+            task.cancel()
+            return response.status_code, during
+
+    status, during = asyncio.run(scenario())
+    assert status == 200
+    assert during >= 3, f"el bucle solo avanzó {during} veces durante la espera de Twitch"
+

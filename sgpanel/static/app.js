@@ -60,6 +60,10 @@ async function loadServers(me = state.me) {
   servers = data.servers;
   receivedAt = performance.now();
   let id = server?.id;
+  if (!id && me.perms.includes("map.view")) {
+    const linked = eventLink()?.get("server");
+    if (servers.some((s) => s.id === linked)) id = linked;
+  }
   if (!id) {
     try { id = localStorage.getItem("sgp-server"); } catch { /* Almacenamiento deshabilitado. */ }
   }
@@ -159,6 +163,7 @@ function selectServer(id) {
   camera.size = 0;
   $("#map-coords").textContent = "X — · Z —";
   clearServerEvents();
+  if (allowedView("events")) resetEventHistory();
   indexPlayers();
   eventsError = "";
   renderEventStatus();
@@ -174,6 +179,7 @@ const views = [
   ["players", "Jugadores", "users", "players.view", "Servidor"],
   ["groups", "Grupos", "layers", "players.view", "Servidor"],
   ["map", "Mapa", "map", "map.view", "Servidor"],
+  ["events", "Eventos", "log", "map.view", "Servidor"],
   ["ranking", "Ranking", "ranking", "", "Servidor"],
   ["incidents", "Incidencias", "alert", "incidents.view", "Administración"],
   ["bans", "Bans", "ban", "players.ban", "Administración"],
@@ -183,7 +189,7 @@ const views = [
   ["sessions", "Sesiones", "clock", "audit.view", "Administración"],
   ["audit", "Auditoría", "log", "audit.view", "Administración"],
 ];
-const viewKeys = { self: "p", players: "j", groups: "g", map: "m", ranking: "r", incidents: "i", bans: "b", lists: "w", chat: "c", access: "a", sessions: "s", audit: "u" };
+const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", incidents: "i", bans: "b", lists: "w", chat: "c", access: "a", sessions: "s", audit: "u" };
 const has = (perm) => state.me?.perms.includes(perm) === true;
 const isPassword = () => !state.me.steam64 && state.me.session.idle_minutes === 0;
 function allowedView(name) {
@@ -191,7 +197,7 @@ function allowedView(name) {
   if (!state.me || !view) return false;
   if (name === "ranking") return !!server;
   if (name === "lists") return !!server && entryLists.some((list) => has(list.perm));
-  if (name === "chat" && !server) return false;
+  if ((name === "chat" || name === "events") && !server) return false;
   if (name === "self") return !!state.me.steam64;
   if (name === "groups" && state.health?.groups?.status === "absent") return false;
   if (["access", "sessions"].includes(name) && isPassword()) return false;
@@ -246,6 +252,7 @@ function configureAccount(me) {
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
   if (allowedView("chat")) setupChat();
+  if (allowedView("events")) setupEventHistory();
   $("#quick-search").hidden = !allowedView("players");
   put($("#shortcut-list"), views.filter(([id]) => allowedView(id)).map(([id, label]) =>
     `<div data-shortcut="${id}"><dt>${id === "lists" ? listTitle() : label}</dt><dd><kbd>g</kbd> <kbd>${viewKeys[id]}</kbd></dd></div>`).join("") +
@@ -259,7 +266,8 @@ function configureAccount(me) {
   $("#my-sessions").hidden = false;
   $(".header-health").hidden = !!server && !has("players.view");
   $("#open-incidents").hidden = !has("incidents.view");
-  const initial = allowedView("players") ? "players" : $(".tab")?.dataset.tab;
+  const initial = allowedView("events") && restoreEventLink() ? "events" :
+    allowedView("players") ? "players" : $(".tab")?.dataset.tab;
   $("#startup-status").hidden = !!initial;
   if (initial) switchTab(initial, false);
   else $("#startup-status").textContent = "Tu cuenta no tiene acceso a las vistas de este panel.";
@@ -297,6 +305,8 @@ const icons = {
   server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h2m-2 11h2"/>',
   refresh: '<path d="M20 5v5h-5M4 19v-5h5"/><path d="M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  filter: '<path d="M3 4h18l-7 9v6l-4 2v-8z"/>',
+  copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/>',
   sliders: '<path d="M4 7h8m4 0h4M4 17h3m4 0h9"/><circle cx="14" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   minus: '<path d="M5 12h14"/>', plus: '<path d="M5 12h14m-7-7v14"/>',
   fit: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>',
@@ -436,6 +446,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
       toast(error.message, true);
     }
     error.status = response.status;
+    if ([429, 503].includes(error.status)) error.retryAfter = response.headers.get("Retry-After");
     error.result = payload?.result;
     error.receipt = payload;
     throw error;
@@ -1055,8 +1066,8 @@ const validSteam = (steam) => typeof steam === "string" && /^7656119\d{10}$/.tes
 function canOpenCard(steam) {
   return validSteam(steam) && (has("players.view") || (!server && steam === state.me?.steam64));
 }
-function playerLink(steam, label, focus, entry) {
-  const name = esc(label || "Sin nombre");
+function playerLink(steam, label, focus, entry, query) {
+  const name = query ? eventHighlight(label, query) : esc(label || "Sin nombre");
   const allowed = canOpenCard(steam);
   if (entry && !allowed) return `<span class="event-player" title="${validSteam(steam) ? permissionMessage() : unidentifiedHint}">${name}</span>`;
   const card = allowed ? `<button type="button" class="row-link" data-card="${esc(steam)}" data-focus="${esc(focus)}" aria-haspopup="dialog">${name}</button>` : name;
@@ -1575,10 +1586,13 @@ function snapshotEvent(event) {
   return { label: Object.hasOwn(eventNames, kind) ? eventNames[kind] : kind || "Sin registro",
     detail: kind === "connected" || kind === "connecting" ? "" : text };
 }
-function snapshotTime(value) {
+function snapshotTime(value, local = false) {
   if (!value) return "";
   // Las fechas sin zona son horas del servidor. No convertirlas al huso del navegador.
   const iso = String(value);
+  if (local && /(?:Z|[+-]\d\d:\d\d)$/.test(iso) && Number.isFinite(Date.parse(iso))) {
+    return `<time datetime="${esc(iso)}" title="${esc(incidentDate(iso))}">${eventDate(Date.parse(iso) / 1000)} · hora local</time>`;
+  }
   const date = new Date(iso.slice(0, 10) + "T00:00:00Z");
   const text = incidentDate(iso).replace(/^\d{2}\/\d{2}\/\d{4} /, () =>
     date.toLocaleDateString("es-ES", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) + " · ");
@@ -1630,7 +1644,7 @@ function snapshotProfile(player, account) {
     <div class="profile-facts">
       <section><span class="profile-label">${icon("pulse")}Conexión actual</span>${connectionText}</section>
       <section><span class="profile-label">${icon("clock")}Último evento</span><h3>${esc(activity.label)}</h3>
-        ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at ? `<p>${snapshotTime(event.at)}</p>` : ""}</section>
+        ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at ? `<p>${snapshotTime(event.at, !account)}</p>` : ""}</section>
       <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
     </div>
     <div class="cf-status" role="status"></div>
@@ -1712,7 +1726,7 @@ function renderDetail() {
       put($("#detail-overview"), characterHero(id, name, "", null, identity?.avatar_url, identity?.steam_name) +
         '<p class="notice">No hay una ficha actual para este Steam64 en este servidor.</p><div class="cf-status" role="status"></div>' +
         (entry ? facts([["UID de DayZ", entry.uid || unavailable, true], ["Evento", entry.text],
-          ["Fecha", cardDate(entry.t)], ["Posición", position(entry.pos), true]]) : "") +
+          ["Fecha local", eventDate(entry.t) + " (" + cardDate(entry.t) + ")"], ["Posición", position(entry.pos), true]]) : "") +
         (shortcuts ? `<div class="actions character-actions">${shortcuts}</div>` : ""));
     }
     $("#player-tabs").hidden = true;
@@ -1776,7 +1790,7 @@ function selectOwnCard() {
   renderDetail();
 }
 function openDetail(kind, id, opener) {
-  const entry = opener?.closest("#event-list li")?.eventEntry;
+  const entry = opener?.closest("#event-list li, #events-body tr")?.eventEntry;
   if (kind === "player" && !canOpenCard(id)) {
     toast(!validSteam(id) ? unidentifiedHint : permissionMessage());
     return;
@@ -3004,7 +3018,10 @@ function validateReason(form, values) {
   return !!cleanReason(values) || invalid(form.elements.reason, "Escribe un motivo.");
 }
 function entryShortcuts(steam) {
-  return entryLists.filter((list) => has(list.perm)).map(({ key, add, glyph }) =>
+  const filtered = state.tab === "events" && eventHistory?.filters.get("steam64") === steam;
+  const events = allowedView("events") && validSteam(steam) && !filtered ?
+    '<button type="button" class="button small" id="events-only">' + icon("log") + 'Ver eventos</button>' : "";
+  return events + entryLists.filter((list) => has(list.perm)).map(({ key, add, glyph }) =>
     `<button type="button" class="button small" aria-haspopup="dialog" data-list="${key}" data-steam="${esc(steam)}"
       data-focus="${key}:action:${esc(steam)}" disabled>${icon(glyph)}${add}</button>`).join("");
 }
@@ -3257,10 +3274,10 @@ const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
 let mapFrame = 0, mapError = "", activeTip = null, drag = null;
-let eventPin = null, eventPinTimer = 0;
+let eventPin = null, pendingEventPin = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], death: ["Muertes", "Muerte", "bad"],
-  hit: ["Golpes", "Golpe", "warn"], build: ["Construcción", "Construcción"], item: ["Objetos", "Objeto"],
+  hit: ["Golpes", "Golpe", "warn"], build: ["Construcción", "Construcción", "build"], item: ["Objetos", "Objeto"],
   interaction: ["Interacciones", "Interacción"], other: ["Otros", "Otro"],
 };
 const serverEventLimit = 5000; // Capacidad del anillo de ServerLog.
@@ -3279,18 +3296,25 @@ function renderEventStatus() {
   }
   notice($("#events-status"), message);
 }
+function eventPosition(entry) {
+  return Array.isArray(entry.pos) && entry.pos.length === 2 && entry.pos.every(Number.isFinite) ? entry.pos : null;
+}
+function eventCategory(key) {
+  return Object.hasOwn(eventCategories, key) ? key : "other";
+}
 function renderEventRow(row, entry) {
-  const [, label, tone] = eventCategories[entry.category];
+  const category = eventCategory(entry.category);
+  const [, label, tone] = eventCategories[category];
   const date = new Date(entry.t * 1000);
   const time = `<time datetime="${date.toISOString()}" title="${esc(date.toLocaleDateString("es-ES"))}">${eventClock.format(date)}</time>`;
-  const pos = Array.isArray(entry.pos) && entry.pos.length === 2 && entry.pos.every(Number.isFinite) ? entry.pos : null;
+  const pos = eventPosition(entry);
   row.eventEntry = { ...entry, pos };
   row.eventSteam = entry.steam64 || steamByUid.get(entry.uid);
   const name = entry.name || row.eventSteam;
   const who = name ? playerLink(row.eventSteam, name, row.id + "-player", entry) + " " : "";
   const locate = pos ? `<button type="button" class="event-locate" aria-controls="map-stage" aria-label="Centrar el mapa en X ${pos[0]}, Z ${pos[1]}" aria-describedby="${row.id}-summary" data-focus="${row.id}-locate"${state.map ? "" : " disabled"}>${icon("map")}</button>` : "";
-  row.dataset.category = entry.category;
-  row.hidden = hiddenEventCategories.has(entry.category);
+  row.dataset.category = category;
+  row.hidden = hiddenEventCategories.has(category);
   put(row, `<div class="event-meta">${time}${badge(label, tone)}${locate}</div><div class="event-summary" id="${row.id}-summary">${who}${esc(entry.text)}</div>`);
 }
 function mergeServerEvents({ events, categories }) {
@@ -3308,7 +3332,6 @@ function mergeServerEvents({ events, categories }) {
       row = document.createElement("li");
       row.id = "server-event-" + ++eventRowId;
       row.eventKey = key;
-      row.title = entry.raw;
       eventRows.set(key, row);
       fresh.append(row);
     }
@@ -3323,13 +3346,12 @@ function mergeServerEvents({ events, categories }) {
   }
   if (!eventRows.size) eventSince = 0;
   if (anchor?.isConnected) list.scrollTop = anchor.offsetTop - offset;
-  for (const key of Object.keys(eventCategories)) setCount("#event-count-" + key, categories[key]);
+  for (const key of Object.keys(eventCategories)) setCount("#event-count-" + key, categories?.[key]);
 }
 function clearServerEvents() {
   eventRows.clear();
   $("#event-list").replaceChildren();
   eventSince = null;
-  eventPin = null;
   scheduleMap();
   for (const key of Object.keys(eventCategories)) setCount("#event-count-" + key, null);
 }
@@ -3339,9 +3361,10 @@ async function loadServerEvents(sequence) {
   try {
     let data = await request(serverPath("server-events?") + params);
     if (sequence !== viewRequests.map) return;
-    const total = Object.values(data.categories).reduce((sum, count) => sum + count, 0);
+    const total = data.categories && typeof data.categories === "object" ?
+      Object.values(data.categories).reduce((sum, count) => sum + count, 0) : null;
     // Un anillo continuo no encoge y devuelve la línea del cursor o alguna posterior.
-    if (total < eventRows.size || (eventRows.size && total && !data.events.length)) {
+    if (total != null && (total < eventRows.size || (eventRows.size && total && !data.events.length))) {
       clearServerEvents();
       if (data.events.length < total) {
         params.set("since", "0");
@@ -3354,15 +3377,18 @@ async function loadServerEvents(sequence) {
   } catch (error) {
     if (sequence !== viewRequests.map) return;
     eventsError = "No se pudieron actualizar los eventos. " + error.message;
-    if (error.status === 401 || error.status === 403) clearServerEvents();
+    if (error.status === 401 || error.status === 403) { clearServerEvents(); clearEventPin(); }
   }
   renderEventStatus();
 }
+function addEventCategories(filters, controls, prefix) {
+  filters.insertAdjacentHTML("beforeend", Object.entries(eventCategories).map(([key, [label]]) =>
+    `<label class="preset" data-category="${key}"><input type="checkbox" class="sr-only" value="${key}" aria-controls="${controls}" checked><span>${label} <b id="${prefix}${key}">—</b></span></label>`
+  ).join(""));
+}
 function setupServerEvents() {
   const filters = $("#event-filters"), list = $("#event-list");
-  filters.insertAdjacentHTML("beforeend", Object.entries(eventCategories).map(([key, [label]]) =>
-    `<label class="preset"><input type="checkbox" class="sr-only" value="${key}" aria-controls="event-list" checked><span>${label} <b id="event-count-${key}">—</b></span></label>`
-  ).join(""));
+  addEventCategories(filters, "event-list", "event-count-");
   filters.addEventListener("change", ({ target }) => {
     if (target.checked) hiddenEventCategories.delete(target.value); else hiddenEventCategories.add(target.value);
     for (const row of eventRows.values()) row.hidden = hiddenEventCategories.has(row.dataset.category);
@@ -3372,16 +3398,442 @@ function setupServerEvents() {
   list.addEventListener("click", (event) => {
     const locate = event.target.closest("button.event-locate:enabled");
     if (!state.map || !locate) return;
-    const pos = locate.closest("li").eventEntry.pos;
-    if (!pos) return;
-    [camera.x, camera.z] = pos;
-    eventPin = pos;
-    clearTimeout(eventPinTimer);
-    eventPinTimer = setTimeout(() => { eventPin = null; scheduleMap(); }, 4000);
-    scheduleMap();
-    const stage = $("#map-stage"), bounds = stage.getBoundingClientRect();
-    if (bounds.top < 0 || bounds.bottom > window.innerHeight) stage.scrollIntoView({ block: "center" });
+    locateEvent({ entry: locate.closest("li").eventEntry });
   });
+}
+function clearEventPin() {
+  eventPin = pendingEventPin = null;
+  $("#event-context").hidden = true;
+  $("#event-context span").textContent = "";
+  scheduleMap();
+}
+function locateEvent(pin) {
+  const { entry, row } = pin;
+  [camera.x, camera.z] = entry.pos;
+  camera.zoom = Math.max(camera.zoom, 3);
+  eventPin = pin;
+  $("#event-context span").textContent = [eventDate(entry.t), entry.name || entry.steam64, entry.text,
+    `X ${Math.round(camera.x)}, Z ${Math.round(camera.z)}`].filter(Boolean).join(" · ");
+  $("#event-return").hidden = !row;
+  $("#event-context").hidden = false;
+  scheduleMap();
+  const stage = $("#map-stage"), bounds = stage.getBoundingClientRect();
+  if (bounds.top < 0 || bounds.bottom > window.innerHeight) stage.scrollIntoView({ block: "center" });
+}
+// El historial conserva sus filtros y su cursor al cambiar de pestaña, nunca de servidor.
+let eventHistory, eventSearchTimer, eventRetryTimer, eventRetryAt = 0;
+const eventDay = new Intl.DateTimeFormat("es-ES", { day: "2-digit", month: "2-digit", year: "numeric" });
+function eventDate(t) {
+  const date = new Date(t * 1000);
+  return eventDay.format(date) + " " + eventClock.format(date);
+}
+function eventInputTime(ms) {
+  const date = new Date(ms);
+  return new Date(ms - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+function eventLink() {
+  const link = new URLSearchParams(location.hash.slice(1));
+  return link.get("tab") === "events" ? link : null;
+}
+function syncEventLink() {
+  // El formulario se inicializa antes de restaurar la pestaña del enlace.
+  if (!state.tab) return;
+  const url = new URL(location.href);
+  if (state.tab === "events" && eventHistory) {
+    const params = new URLSearchParams({ tab: "events", server: server.id });
+    for (const [key, value] of eventHistory.filters) params.set(key, value);
+    url.hash = params;
+  } else if (eventLink()) url.hash = "";
+  if (url.href !== location.href) history.replaceState(history.state, "", url);
+}
+function restoreEventLink() {
+  const link = eventLink();
+  if (!link || link.get("server") !== server.id) return false;
+  $("#events-search").value = (link.get("q") || "").slice(0, 100);
+  if (validSteam(link.get("steam64"))) setEventPlayer(link.get("steam64"));
+  if (link.has("categories")) {
+    const keys = link.get("categories").split(",");
+    for (const input of $$("#events-categories input")) input.checked = keys.includes(input.value);
+  }
+  for (const key of ["since", "until"]) {
+    if (/^\d{1,11}$/.test(link.get(key))) $("#events-" + key).value = eventInputTime(Number(link.get(key)) * 1000);
+  }
+  clearEventPages();
+  return true;
+}
+function setEventPlayer(steam, name) {
+  const player = $("#events-player");
+  player.dataset.steam = steam;
+  player.hidden = false;
+  player.title = "Quitar filtro de jugador · " + steam;
+  player.setAttribute("aria-label", "Quitar filtro de jugador · " + (name || steam));
+  put(player, icon("user") + "Solo " + esc(name || steam) + icon("close"));
+}
+function resetEventHistory() {
+  clearEventPin();
+  eventRetryAt = 0;
+  $("#events-query").reset();
+  $("#events-player").hidden = true;
+  delete $("#events-player").dataset.steam;
+  $("#events-player").removeAttribute("title");
+  $("#events-player").removeAttribute("aria-label");
+  put($("#events-player"), "");
+  clearEventPages();
+}
+function clearEventPages() {
+  clearTimeout(eventSearchTimer);
+  eventSearchTimer = null;
+  eventHistory?.polling?.abort();
+  const filters = new URLSearchParams();
+  eventHistory = { filters, next: null, pending: [], loaded: 0, matched: 0, busy: false };
+  const q = $("#events-search").value.trim(), player = $("#events-player");
+  if (q) filters.set("q", q);
+  if (!player.hidden) filters.set("steam64", player.dataset.steam);
+  const categories = $$("#events-categories input:checked").map((input) => input.value);
+  if (categories.length < Object.keys(eventCategories).length) filters.set("categories", categories.join(","));
+  const since = $("#events-since"), until = $("#events-until");
+  // datetime-local expresa hora local y el último minuto se incluye entero.
+  const start = Date.parse(since.value) / 1000, end = Date.parse(until.value) / 1000 + 59;
+  if (since.value) filters.set("since", String(start));
+  if (until.value) filters.set("until", String(end));
+  let problem = "";
+  if (!categories.length) problem = "Selecciona al menos una categoría.";
+  else if (!since.validity.valid || !until.validity.valid) problem = "Completa la fecha y la hora.";
+  else if (start > end) problem = "La fecha de inicio debe ser anterior a la de fin.";
+  eventHistory.invalid = !!problem;
+  const count = filters.size - Number(filters.has("since") && filters.has("until"));
+  $("#events-filters summary").textContent = "Filtros" + (count ? " · " + count + (count === 1 ? " activo" : " activos") : "");
+  $("#events-categories").classList.toggle("filtered", !!count);
+  $("#events-clear").disabled = !count && !problem;
+  $("#events-share").hidden = !count || !!problem;
+  $("#tab-events").removeAttribute("aria-busy");
+  $("#events-new").hidden = $("#events-pager").hidden = true;
+  $("#events-total").textContent = problem ? "Revisa los filtros" : "Buscando eventos…";
+  $("#events-body").innerHTML = empty(6, problem || "Cargando eventos…", !!problem);
+  $("#tab-events .table-wrap").scrollTop = 0;
+  setEventCounts();
+  syncEventLink();
+}
+function setEventCounts(categories) {
+  const valid = categories && typeof categories === "object" && !Array.isArray(categories);
+  for (const key of Object.keys(eventCategories)) setCount("#events-count-" + key, valid ? categories[key] ?? 0 : null);
+}
+function eventHighlight(text, query) {
+  if (!query) return esc(text);
+  const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return String(text ?? "").split(new RegExp("(" + literal + ")", "gi"))
+    .map((part, i) => i % 2 ? "<mark>" + esc(part) + "</mark>" : esc(part)).join("");
+}
+function historyEventRow(entry, query) {
+  const row = document.createElement("tr"), date = new Date(entry.t * 1000);
+  const [, label, tone] = eventCategories[eventCategory(entry.category)];
+  const steam = entry.steam64 || steamByUid.get(entry.uid), name = entry.name || steam;
+  const pos = eventPosition(entry), key = "event-history-" + ++eventRowId;
+  const who = name ? playerLink(steam, name, key, entry, query) : "—";
+  const only = validSteam(steam) && $("#events-player").hidden ?
+    `<button type="button" class="event-only" data-steam="${steam}" title="Solo este jugador" aria-label="Solo este jugador · ${esc(name)}">${icon("filter")}</button>` : "";
+  const locate = pos ? `<button type="button" class="event-point mono" aria-controls="map-stage" aria-label="Centrar el mapa en X ${pos[0]}, Z ${pos[1]}">${icon("map")}<span>${position(pos)}</span></button>` : "";
+  row.eventEntry = entry;
+  row.tabIndex = -1;
+  row.innerHTML = `<td data-label="Hora" class="mono"><time datetime="${date.toISOString()}" title="${esc(eventDate(entry.t))}">${eventClock.format(date)}</time></td>
+    <td data-label="Categoría">${badge(label, tone)}</td><td data-label="Jugador"><div class="event-actor">${who}${only}</div></td>
+    <td data-label="Descripción">${eventHighlight(entry.text, query)}</td><td data-label="Posición">${locate}</td>
+    <td data-label="Copiar"><button type="button" class="event-copy" aria-label="Copiar texto visible del evento" title="Copiar texto visible">${icon("copy")}</button></td>`;
+  return row;
+}
+function insertEventPage(events, prepend = false) {
+  if (!events.length) return;
+  const body = $("#events-body"), page = eventHistory, fragment = document.createDocumentFragment();
+  const today = new Date(), yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  let day = prepend ? "" : body.lastElementChild?.dataset.day, first;
+  if (!page.loaded) body.replaceChildren();
+  for (const entry of events) {
+    const row = historyEventRow(entry, page.filters.get("q"));
+    row.dataset.day = eventDay.format(entry.t * 1000);
+    if (day !== row.dataset.day) {
+      day = row.dataset.day;
+      const title = day === eventDay.format(today) ? "Hoy" : (day === eventDay.format(yesterday) ? "Ayer · " : "") + day;
+      const separator = document.createElement("tr");
+      separator.className = "event-day";
+      separator.dataset.day = day;
+      separator.innerHTML = `<td colspan="6">${esc(title)}</td>`;
+      fragment.append(separator);
+    }
+    if (prepend) row.classList.add("event-flash");
+    fragment.append(row);
+    first ||= row;
+  }
+  if (prepend) {
+    if (body.firstElementChild?.dataset.day === day) body.firstElementChild.remove();
+    body.prepend(fragment);
+  } else body.append(fragment);
+  page.loaded += events.length;
+  return first;
+}
+function renderEventPager() {
+  const page = eventHistory, more = $("#events-more"), retry = $("#events-retry"), button = $("#events-new");
+  const count = page.pending.length;
+  const wait = Math.ceil(Math.max(eventRetryAt - Date.now(),
+    page.failed === "poll" ? page.nextPoll - performance.now() : 0) / 1000);
+  button.hidden = !count && !page.overflow;
+  button.textContent = page.overflow || ((count === 1 ? "1 evento nuevo" : number.format(count) + " eventos nuevos") + " · Mostrar");
+  const total = number.format(page.matched);
+  $("#events-total").textContent = page.error && !page.loaded ? "Error al cargar eventos" :
+    page.matched === 1 ? "1 evento" : total + " eventos";
+  $("#events-loaded").textContent = page.loaded ? `Mostrando ${number.format(page.loaded)} de ${total}` +
+    (page.next == null && !count && !page.overflow ? " · Fin del historial" : "") : "";
+  $("#events-pager").hidden = !page.loaded && !page.error;
+  $("#events-error").textContent = page.error || "";
+  $("#events-error").hidden = !page.error;
+  retry.hidden = !page.error;
+  retry.disabled = wait > 0 || page.busy || !!page.polling;
+  retry.textContent = wait > 0 ? `Reintentar en ${wait} s` : "Reintentar";
+  more.hidden = page.next == null || page.failed === "more";
+  more.disabled = page.busy || eventRetryAt > Date.now();
+  more.textContent = page.busy ? "Cargando…" : "Cargar más";
+  clearTimeout(eventRetryTimer);
+  if (wait > 0) eventRetryTimer = setTimeout(() => {
+    if (page === eventHistory) renderEventPager();
+  }, 1000);
+}
+function eventFailure(page, error, operation) {
+  if (error.status === 401 || error.status === 403) {
+    resetEventHistory();
+    page = eventHistory;
+    operation = "initial";
+  }
+  if ([429, 503].includes(error.status)) {
+    const after = error.retryAfter;
+    const delay = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+    eventRetryAt = Math.max(eventRetryAt, Date.now() + Math.max(30000, Number.isFinite(delay) ? delay : 0));
+  }
+  setEventCounts();
+  page.failed = operation;
+  page.error = error.message;
+  if (!page.loaded) $("#events-body").innerHTML = empty(6, "No se pudieron cargar los eventos.", true);
+  renderEventPager();
+}
+async function requestEvents(params, signal) {
+  const data = await request(serverPath("server-events?") + params, undefined, "GET", signal);
+  const { events, matched, next_before: next } = data;
+  if (!Number.isInteger(matched) || !Array.isArray(events) || !(next === null || typeof next === "string")) {
+    throw new Error("Respuesta de eventos incompleta.");
+  }
+  return data;
+}
+// Una sola lectura incremental. El cursor de páginas antiguas sigue disponible durante el sondeo.
+async function pollEventHistory(page) {
+  if (page.polling || page.overflow || page.failed === "more" || performance.now() < page.nextPoll) return;
+  const controller = page.polling = new AbortController();
+  page.nextPoll = performance.now() + 5000;
+  const params = new URLSearchParams(page.filters);
+  const head = page.pending[0] || page.head;
+  params.set("since", String(Math.max(Number(params.get("since")), Math.floor(head.t))));
+  params.set("limit", "500");
+  try {
+    const { events, categories, matched } = await requestEvents(params, controller.signal);
+    if (page !== eventHistory || controller.signal.aborted) return;
+    const overlap = events.findIndex((entry) => entry.t === head.t && entry.raw === head.raw);
+    if (overlap < 0 || overlap + page.pending.length > 500) {
+      page.overflow = matched > 500 || overlap >= 0 ? "Más de 500 eventos nuevos · Actualizar" :
+        "El historial ha cambiado · Actualizar";
+    } else {
+      page.pending = events.slice(0, overlap).concat(page.pending);
+      // matched aquí solo cuenta desde el segundo del sondeo.
+      page.matched += overlap;
+    }
+    if (page.failed !== "more") {
+      page.error = page.failed = null;
+      setEventCounts(categories);
+    }
+    renderEventPager();
+  } catch (error) {
+    if (!controller.signal.aborted && page === eventHistory) eventFailure(page, error, page.failed || "poll");
+  } finally {
+    page.polling = null;
+    if (page === eventHistory && page.error) renderEventPager();
+  }
+}
+async function loadEventHistory(more = false, retry = false) {
+  const page = eventHistory, panel = $("#tab-events");
+  if (!allowedView("events") || state.tab !== "events" || document.hidden || eventSearchTimer ||
+      page.invalid || page.busy || (more && page.next == null)) return;
+  if (Date.now() < eventRetryAt) {
+    if (!page.error && !page.loaded) eventFailure(page, new Error("Espera para volver a consultar el servidor."), "initial");
+    return;
+  }
+  if (!more && page.head) return pollEventHistory(page);
+  if (!retry && page.failed) return;
+  if (!more && performance.now() < page.nextPoll) return;
+  page.busy = true;
+  panel.setAttribute("aria-busy", "true");
+  if (more) renderEventPager();
+  else $("#events-total").textContent = "Buscando eventos…";
+  try {
+    const params = new URLSearchParams(page.filters);
+    params.set("limit", "100");
+    if (more) params.set("before", page.next);
+    const { events, categories, matched, next_before: next } = await requestEvents(params);
+    if (page !== eventHistory) return;
+    if (more && page.next === next) throw new Error("El cursor de eventos no avanzó.");
+    const first = insertEventPage(events);
+    if (!more) {
+      page.head = events[0];
+      page.matched = matched;
+      if (!first) {
+        page.nextPoll = performance.now() + 5000;
+        $("#events-body").innerHTML = empty(6, "No hay eventos con estos filtros.");
+      }
+    }
+    page.next = next;
+    if (eventRetryAt <= Date.now()) {
+      page.error = page.failed = null;
+      setEventCounts(categories);
+    }
+    if (more && first && state.tab === "events") {
+      first.focus({ preventScroll: true });
+      first.scrollIntoView({ block: "start" });
+    }
+  } catch (error) {
+    if (page === eventHistory) eventFailure(page, error, more ? "more" : "initial");
+  } finally {
+    if (page === eventHistory) {
+      page.busy = false;
+      panel.removeAttribute("aria-busy");
+      renderEventPager();
+    }
+  }
+}
+async function copyEventText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copiado al portapapeles.");
+  } catch { toast("No se pudo copiar. Selecciona y copia el texto manualmente.", true); }
+}
+function setupEventHistory() {
+  const categories = $("#events-categories"), player = $("#events-player"), search = $("#events-search");
+  addEventCategories(categories, "events-body", "events-count-");
+  const compact = matchMedia("(max-width: 700px)");
+  const layout = () => { $("#events-filters").open = !compact.matches; };
+  layout();
+  compact.addEventListener("change", layout);
+  const offset = -new Date().getTimezoneOffset();
+  $("#events-zone").textContent = "Hora local · UTC" + (offset >= 0 ? "+" : "−") + Math.floor(Math.abs(offset) / 60) +
+    (offset % 60 ? ":" + String(Math.abs(offset) % 60).padStart(2, "0") : "");
+  resetEventHistory();
+  const apply = () => { clearEventPages(); loadEventHistory(); };
+  const filterPlayer = (steam, name) => {
+    if (state.tab !== "events") $("#events-query").reset();
+    setEventPlayer(steam, name);
+    clearEventPages();
+    switchTab("events");
+    player.focus();
+  };
+  $("#events-query").onsubmit = (event) => {
+    event.preventDefault();
+    if (eventSearchTimer) apply();
+  };
+  $("#events-query").onchange = ({ target }) => {
+    if (target !== search) apply();
+  };
+  search.oninput = () => {
+    clearTimeout(eventSearchTimer);
+    eventSearchTimer = null;
+    if (search.value.trim() !== (eventHistory.filters.get("q") || "")) eventSearchTimer = setTimeout(apply, 300);
+  };
+  $("#events-period").onclick = ({ target }) => {
+    if (!target.matches("button")) return;
+    const minutes = Number(target.dataset.minutes), now = Date.now();
+    $("#events-since").value = minutes ? eventInputTime(now - minutes * 60000) : "";
+    $("#events-until").value = minutes ? eventInputTime(now) : "";
+    apply();
+  };
+  $("#events-sets").onclick = ({ target }) => {
+    if (!target.matches("button")) return;
+    const group = target.dataset.set;
+    for (const input of $$("input", categories)) {
+      input.checked = group === "all" || (group === "quiet" ? input.value !== "item" : ["death", "hit"].includes(input.value));
+    }
+    apply();
+  };
+  categories.onclick = (event) => {
+    const label = event.target.closest("label");
+    if (!label || !event.altKey) return;
+    event.preventDefault();
+    for (const input of $$("input", categories)) input.checked = input === label.control;
+    apply();
+  };
+  $("#events-clear").onclick = () => { $("#events-query").reset(); player.hidden = true; apply(); search.focus(); };
+  $("#events-share").onclick = () => { syncEventLink(); copyEventText(location.href); };
+  player.onclick = () => { player.hidden = true; apply(); search.focus(); };
+  $("#detail-overview").addEventListener("click", ({ target }) => {
+    if (!target.closest("#events-only") || !allowedView("events")) return;
+    const { id, name } = state.selected;
+    $("#detail").close();
+    filterPlayer(id, name);
+  });
+  $("#events-body").onanimationend = ({ target }) => target.classList.remove("event-flash");
+  $("#events-body").onclick = ({ target }) => {
+    const button = target.closest("button"), row = button?.closest("tr"), entry = row?.eventEntry;
+    if (!entry) return;
+    if (button.dataset.steam) filterPlayer(button.dataset.steam, entry.name);
+    if (button.matches(".event-copy")) {
+      const fields = [eventDate(entry.t), ...Array.from(row.cells).slice(1, 5).map((cell) => cell.textContent.trim())];
+      copyEventText(fields.filter(Boolean).join(" · "));
+    }
+    if (button.matches(".event-point")) {
+      pendingEventPin = { entry, row };
+      switchTab("map");
+      $("#map-stage").focus();
+    }
+  };
+  $("#event-dismiss").onclick = () => { clearEventPin(); $("#map-stage").focus(); };
+  $("#event-return").onclick = () => {
+    const row = eventPin.row;
+    switchTab("events");
+    if (!row?.isConnected) { search.focus(); return; }
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
+    row.classList.add("event-flash");
+  };
+  $("#events-more").onclick = () => loadEventHistory(true);
+  $("#events-retry").onclick = () => loadEventHistory(eventHistory.failed === "more", true);
+  $("#events-new").onclick = () => {
+    if (eventHistory.overflow) apply();
+    else {
+      insertEventPage(eventHistory.pending, true);
+      eventHistory.head = eventHistory.pending[0];
+      eventHistory.pending = [];
+      renderEventPager();
+    }
+    const wrap = $("#tab-events .table-wrap");
+    wrap.scrollTop = 0;
+    wrap.focus({ preventScroll: true });
+    if (compact.matches) wrap.scrollIntoView({ block: "start" });
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) eventHistory.polling?.abort();
+    else if (state.tab === "events") loadEventHistory();
+  });
+  const title = $("#events-title-label");
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "row-link";
+  open.setAttribute("aria-controls", "tab-events");
+  put(open, title.textContent + icon("arrow"));
+  title.replaceWith(open);
+  open.onclick = () => {
+    if (hiddenEventCategories.size) {
+      const inputs = $$("input", categories);
+      if (inputs.some((input) => input.checked === hiddenEventCategories.has(input.value))) {
+        for (const input of inputs) input.checked = !hiddenEventCategories.has(input.value);
+        clearEventPages();
+      }
+    }
+    switchTab("events");
+    search.focus({ preventScroll: true });
+  };
 }
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 function tierColor(tier) {
@@ -3594,6 +4046,10 @@ function updateMap(data, error, retryImage) {
   $("#world-size").textContent = data ? "Mundo de " + number.format(data.world_size / 1000) + " km por lado" : "";
   if (data) {
     if (camera.size !== data.world_size) { camera.size = data.world_size; fitMap(); }
+    if (pendingEventPin && state.tab === "map") {
+      locateEvent(pendingEventPin);
+      pendingEventPin = null;
+    }
     syncMarkers(data);
     if (state.tab === "map") prepareImage(data.has_image, retryImage);
   } else {
@@ -3631,7 +4087,7 @@ function drawMap() {
     const view = mapView();
     drawGrid(ctx, view);
     if (eventPin) {
-      const pt = project(view, eventPin[0], eventPin[1]);
+      const pt = project(view, ...eventPin.entry.pos);
       pin.style.left = pt.x + "px";
       pin.style.top = pt.y + "px";
     }
@@ -3644,8 +4100,7 @@ function drawMap() {
       if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
     }
   }
-  const pinLabel = !pin.hidden ? `Posición del evento · X ${Math.round(eventPin[0])} · Z ${Math.round(eventPin[1])}` : "";
-  const status = mapError || pinLabel || (!state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  const status = mapError || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !state.map || camera.zoom <= 1;
@@ -4666,6 +5121,7 @@ async function loadEntries(list, sequence, signal) {
 
 const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, lists: 0 };
 async function loadView(name, force = false) {
+  if (name === "events") return loadEventHistory();
   if (!allowedView(name) || !Object.hasOwn(viewRequests, name)) return;
   if (name === "self" && !server) return;
   const panel = $("#tab-" + name);
@@ -4822,7 +5278,7 @@ async function refresh(retryImage = false) {
       renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
       const loading = loadView(state.tab, retryMissingImage);
-      if (!server || !["bans", "ranking", "lists"].includes(state.tab)) await loading;
+      if (!server || !["bans", "ranking", "lists", "events"].includes(state.tab)) await loading;
       if (!server) await loadCard(state.selected);
       if ($("#my-sessions-dialog").open) await loadMySessions();
       if (altView && !$("#alt-controls").disabled) await loadAltList(altView);
@@ -4834,6 +5290,8 @@ async function refresh(retryImage = false) {
 }
 function switchTab(name, load = true) {
   if (!allowedView(name)) return;
+  if (name !== "map") pendingEventPin = null;
+  if (name !== "events") eventHistory?.polling?.abort();
   if (server && state.tab === "self" && name !== "self") {
     viewRequests.self++;
     $("#tab-self").removeAttribute("aria-busy");
@@ -4847,6 +5305,7 @@ function switchTab(name, load = true) {
     $("#detail").append($("#detail-body"));
   }
   state.tab = name;
+  syncEventLink();
   const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : POLL_MS;
   $("#poll-label").textContent = "Cada " + age(interval / 1000);
   renderServerNote();

@@ -404,9 +404,13 @@ class AgentRunner:
             return
         self._stop.clear()
         # B3: catálogo en su propio hilo (no bloquea `/healthz`) y vigía de
-        # guardados. Los dos son demonio y nunca lanzan.
+        # guardados. Los dos son demonio y nunca lanzan; aun así, un fallo al
+        # crearlos no puede impedir que arranquen los dos bucles (Neon P1 #2).
         if self.inventory is not None:
-            self.inventory.start()
+            try:
+                self.inventory.start()
+            except Exception as exc:  # noqa: BLE001 - los bucles mandan
+                logger.warning("inventario de players.db no arrancado: %s", type(exc).__name__)
         for target, name in (
             (self.publish_forever, "sgpanel-agent-publish"),
             (self.poll_forever, "sgpanel-agent-poll"),
@@ -416,10 +420,19 @@ class AgentRunner:
             self._threads.append(thread)
 
     def stop(self) -> None:
-        """Señala la parada y espera un poco a los hilos (son demonio)."""
+        """Señala la parada y espera un poco a los hilos (son demonio).
+
+        Primero se para el bucle de órdenes y se espera a los dos bucles; solo
+        después se para el inventario. Al revés, una orden `inventory_photo` en
+        curso podía lanzar una reconstrucción del catálogo después de pararlo
+        (Neon P1 #3).
+        """
         self._stop.set()
-        if self.inventory is not None:
-            self.inventory.stop()
         for thread in self._threads:
             thread.join(timeout=2.0)
         self._threads.clear()
+        if self.inventory is not None:
+            try:
+                self.inventory.stop()
+            except Exception as exc:  # noqa: BLE001 - la parada no puede lanzar
+                logger.warning("inventario de players.db no parado: %s", type(exc).__name__)

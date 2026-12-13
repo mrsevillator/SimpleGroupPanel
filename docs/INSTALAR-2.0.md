@@ -331,6 +331,8 @@ data_dir = "./data"
 [dayz]               # las mismas rutas que el panel local de esta máquina
 profile_dir = "C:/DayZServer/profiles"
 players_db = "C:/DayZServer/mpmissions/dayzOffline.chernarusplus/storage_1/players.db"
+server_dir = "C:/DayZServer"   # con players_db, activa el inventario leído de players.db
+# mods = ["@CF", "@MiMod"]     # solo si el agente no puede leer la línea de comandos del servidor
 adm_glob = "*.ADM"
 
 [map]                # tamaño del mundo para las posiciones del central

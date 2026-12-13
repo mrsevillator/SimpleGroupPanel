@@ -208,7 +208,9 @@
   }
   function itemButton(item, cls, parent) {
     const canOpen = container(item);
-    const tile = button(cls, (canOpen ? "Abrir " : "") + describe(item, parent));
+    const inStrip = cls === "equipped" && !parent;
+    const action = inStrip ? "Mostrar sección de " : "Abrir ";
+    const tile = button(cls, (canOpen ? action : "") + describe(item, parent));
     tile.dataset.id = item.id;
     tile.dataset.level = level(item);
     if (!item.known || (cls === "tile" && !item.span)) {
@@ -217,17 +219,20 @@
     } else tile.append(picture(item));
     if (level(item) !== "unknown") tile.append(el("span", "dot"));
     if (item.at.flip) tile.append(el("span", "turn", "↻"));
+    // El esquema 2 no indica el tipo de contador. Solo normalizar usos reconocibles.
     const q = item.quantity;
-    if (q) tile.append(el("span", "units", (q.approx ? "≈" : "") + numbers.format(q.value)));
-    if (canOpen) {
-      tile.setAttribute("aria-haspopup", "dialog");
-      tile.append(el("span", "chevron", "▼"));
-    }
-    const ratio = q?.max > 0 ? q.value / q.max : item.health?.explicit && item.health.value;
-    if (Number.isFinite(ratio)) {
+    if (q?.max > 0 && (item.liquid?.code || /bottle|canteen|flask|bandage|tape|matches|can$|canned/i.test(item.class))) {
       const meter = el("span", "meter");
-      meter.style.setProperty("--invdb-fill", Math.min(1, Math.max(0, ratio)) * 100 + "%");
+      meter.style.setProperty("--invdb-fill", Math.min(1, Math.max(0, q.value / q.max)) * 100 + "%");
       tile.append(meter);
+    } else if (q) {
+      tile.append(el("span", "units", (q.approx ? "≈" : "") + numbers.format(q.value)));
+    }
+    if (canOpen) {
+      if (!inStrip) tile.setAttribute("aria-haspopup", "dialog");
+      const mark = svg("svg", { class: "invdb-chevron", "aria-hidden": true, viewBox: "0 0 16 10" });
+      mark.append(svg("path", { d: "M3 3l5 4 5-4", stroke: "currentColor", "stroke-width": 1.5, fill: "none" }));
+      tile.append(mark);
     }
     return tile;
   }
@@ -279,6 +284,14 @@
     const [w, h] = item.span || [1, 1];
     tile.style.gridColumn = (col + 1) + " / span " + w;
     tile.style.gridRow = (row + 1) + " / span " + h;
+    if (w === 1 && h === 1) {
+      tile.classList.add("invdb-single");
+      // En los bordes, extender el área táctil hacia dentro de la rejilla.
+      if (!col) tile.classList.add("invdb-first-col");
+      else if (col + 1 === pack.grid.w) tile.classList.add("invdb-last-col");
+      if (!row) tile.classList.add("invdb-first-row");
+      else if (row + 1 === pack.grid.h) tile.classList.add("invdb-last-row");
+    }
     return tile;
   }
 
@@ -345,9 +358,9 @@
     }
     return body;
   }
-  function packHeading(item, trail = "") {
+  function packHeading(item, nested = false) {
     const title = el("h4", "pack-title");
-    if (trail) title.append(el("span", "crumb", trail));
+    if (nested) title.append(el("span", "crumb", "…"));
     title.append(el("span", "pack-name", nameOf(item)), el("span", "capacity"));
     return title;
   }
@@ -376,7 +389,6 @@
   function fold(section, control, closed) {
     section.hidden = closed;
     control.setAttribute("aria-expanded", String(!closed));
-    control.querySelector(".invdb-chevron").textContent = closed ? "▲" : "▼";
   }
   function layout(doc, collapsed) {
     const roots = doc.roots.map(i => doc.nodes[i]);
@@ -401,7 +413,7 @@
       head.append(picture(item), title, dismiss);
       section.append(head, contents(doc, item, title.querySelector(".invdb-capacity")));
       const control = controls.get(item.id);
-      control.setAttribute("aria-description", "Clic o espacio para plegar o desplegar. Doble clic o Enter para abrir.");
+      control.setAttribute("aria-description", "Mostrar esta sección en Equipo. Enter o espacio para ir a su contenido.");
       fold(section, control, collapsed.has(item.id));
       packs.append(section);
     }
@@ -469,6 +481,14 @@
     const right = Math.min(innerWidth, rect?.right ?? innerWidth);
     const left = Math.max(0, rect?.left ?? 0);
     const width = win.element.offsetWidth, height = win.element.offsetHeight;
+    if (x == null) {
+      // Dejar libre la columna de origen y espacio debajo para la ficha del objeto.
+      const strip = win.element.closest(".invdb-root").querySelector(".invdb-board").getBoundingClientRect();
+      if (strip.left - width - 16 >= left + 8) {
+        x = strip.left - width - 16;
+        y = Math.max(strip.top, strip.bottom - height / 2);
+      }
+    }
     win.x = Math.max(left + 8, Math.min(x ?? (left + right - width) / 2, right - width - 8));
     win.y = Math.max(8, Math.min(y ?? (innerHeight - height) / 2, innerHeight - height - 8));
     win.element.style.left = win.x + "px";
@@ -520,16 +540,49 @@
       const bounds = anchor.closest(".invdb-packs, .invdb-panel, .invdb-board")?.getBoundingClientRect();
       if (!anchor.isConnected || !r.width || r.bottom <= Math.max(0, bounds?.top ?? 0) ||
           r.top >= Math.min(innerHeight, bounds?.bottom ?? innerHeight)) return hide();
-      // En ventanas pequeñas dejar visible la rejilla completa junto al tooltip.
-      const grid = anchor.closest(".invdb-window .invdb-grid")?.getBoundingClientRect();
-      const limit = innerWidth - tip.offsetWidth - 8;
-      const x = grid && grid.right + 8 <= limit ? grid.right + 8 : Math.min(limit, r.right + 8);
-      let y = r.top + r.height / 2;
-      if (grid && grid.right + 8 > limit && grid.bottom + tip.offsetHeight + 6 < innerHeight) y = grid.bottom + 6;
-      else if (x < r.right && x + tip.offsetWidth > r.left) y = r.bottom + 6;
-      if (y + tip.offsetHeight > innerHeight - 8) y = r.top - tip.offsetHeight - 6;
-      tip.style.left = Math.max(8, x) + "px";
-      tip.style.top = Math.max(8, y) + "px";
+      const win = anchor.closest(".invdb-window");
+      const full = win && mobile.matches;
+      const canvas = (full ? win : wrapper.querySelector(".invdb-layout")).getBoundingClientRect();
+      const left = Math.max(0, canvas.left) + 8, right = Math.min(innerWidth, canvas.right) - 8;
+      const top = Math.max(0, win ? 0 : canvas.top) + 8;
+      const bottom = Math.min(innerHeight, win ? innerHeight : canvas.bottom) - 8;
+      const grid = anchor.closest(".invdb-grid")?.getBoundingClientRect();
+      const side = full && grid && right - grid.right - 8 >= 210;
+      tip.style.setProperty("--invdb-tip-limit", (side ? right - grid.right - 8 : right - left) + "px");
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      const box = win?.getBoundingClientRect();
+      const cargo = anchor.closest(".invdb-cargo")?.getBoundingClientRect();
+      const mid = (r.top + r.bottom - h) / 2;
+      const choices = [];
+      if (side) choices.push([grid.right + 8, grid.top]);
+      if (full) choices.push([left, anchor.closest(".invdb-contents").getBoundingClientRect().bottom + 8]);
+      else if (box) choices.push([box.right - w, box.bottom + 8], [box.right - w, box.top - h - 8],
+        [box.right + 8, mid], [box.left - w - 8, mid]);
+      if (cargo) choices.push([cargo.left - w - 8, mid]);
+      choices.push([r.right + 8, mid], [r.left - w - 8, mid], [r.left, r.bottom + 8], [r.left, r.top - h - 8]);
+      if (cargo) choices.push([r.left, cargo.top - h - 8]);
+
+      // Comprobar la posición ya acotada. Una corrección contra el borde puede tapar la ×.
+      const headers = (full ? win : wrapper).querySelectorAll(
+        ".invdb-heading, .invdb-pack-head, .invdb-bar, .invdb-contents > .invdb-estimate"
+      );
+      const avoid = Array.from(headers, el => el.getBoundingClientRect())
+        .filter(rect => rect.width && rect.bottom > top && rect.top < bottom);
+      // En una sola columna también caben fichas entre dos cabeceras consecutivas.
+      if (cargo) {
+        for (const rect of avoid) {
+          const y = rect.bottom + 4;
+          choices.push([r.left, y], [r.right + 8, y], [r.left - w - 8, y]);
+        }
+      }
+      const positions = choices.map(([x, y]) => [
+        Math.max(left, Math.min(x, right - w)), Math.max(top, Math.min(y, bottom - h))
+      ]);
+      const clear = ([x, y], rect) => x + w <= rect.left || x >= rect.right || y + h <= rect.top || y >= rect.bottom;
+      const safe = p => avoid.every(rect => clear(p, rect));
+      const [x, y] = positions.find(p => clear(p, r) && safe(p)) || positions.find(safe) || positions[0];
+      tip.style.left = x + "px";
+      tip.style.top = y + "px";
     }
     function show(control) {
       if (!control) return hide();
@@ -591,7 +644,7 @@
     const windows = new Map(), byId = new Map(), parent = new Map();
     const tips = tooltips(wrapper, byId, signal);
     const collapsed = new Set();
-    let doc, loading = false, poll, foldTimer;
+    let doc, loading = false, poll, inlineOrigin;
 
     function announce(text) {
       notice.textContent = text;
@@ -608,7 +661,7 @@
       const item = byId.get(win.id);
       const names = pathTo(win.id).map(id => nameOf(byId.get(id)));
       const path = names.join(" › ");
-      const head = packHeading(item, names.slice(0, -1).join(" › "));
+      const head = packHeading(item, names.length > 1);
       win.summary.replaceChildren(picture(item), head);
       win.element.setAttribute("aria-label", path);
       win.summary.title = path;
@@ -629,7 +682,7 @@
       const candidates = scope?.querySelectorAll("." + CSS.escape(ref.cls)) || [];
       let control = [...candidates].find(el => el.dataset.id === ref.id &&
         el.closest(".invdb-pack")?.dataset.pack === ref.pack && el.closest(".invdb-socket")?.dataset.slot === ref.slot);
-      if (control?.closest(".invdb-pack[hidden]")) {
+      if (ref.pack && (!control || control.closest(".invdb-pack[hidden]"))) {
         control = body.querySelector('.invdb-board [data-id="' + CSS.escape(ref.pack) + '"]');
       }
       const top = stack.at(-1);
@@ -674,22 +727,33 @@
       (first || win.element).focus({ preventScroll: true });
     }
 
-    function toggle(control) {
+    function showPack(control, keyboard) {
       const id = control.dataset.id;
       const section = body.querySelector('[data-pack="' + CSS.escape(id) + '"]');
-      const closed = !section.hidden;
-      if (closed) collapsed.add(id);
-      else collapsed.delete(id);
-      fold(section, control, closed);
+      collapsed.delete(id);
+      fold(section, control, false);
+      const packs = section.parentElement;
+      packs.scrollTop += section.getBoundingClientRect().top - packs.getBoundingClientRect().top;
+      section.scrollIntoView({ block: "nearest" });
+      inlineOrigin = keyboard ? id : null;
+      if (keyboard) {
+        const first = section.querySelector("button[data-id], .invdb-vacant") || section.querySelector(".invdb-fold");
+        first.focus({ preventScroll: true });
+        first.scrollIntoView({ block: "nearest" });
+      }
     }
     function activate(event) {
       if (event.repeat) return;
       const dismiss = event.target.closest(".invdb-fold");
       if (dismiss && event.type === "click") {
-        const id = dismiss.closest(".invdb-pack").dataset.pack;
+        const section = dismiss.closest(".invdb-pack");
+        const id = section.dataset.pack;
         const button = body.querySelector('.invdb-board [data-id="' + CSS.escape(id) + '"]');
-        toggle(button);
+        collapsed.add(id);
+        fold(section, button, true);
+        inlineOrigin = null;
         button.focus({ preventScroll: true });
+        if (event.detail) tips.hide();
         return;
       }
       const control = event.target.closest("button[data-id]");
@@ -701,19 +765,12 @@
         tips.show(control);
         return;
       }
-      if (inStrip && (event.key === " " || (event.pointerType === "touch" && collapsed.has(control.dataset.id)))) {
-        toggle(control);
+      if (inStrip) {
+        tips.hide();
+        showPack(control, event.type === "keydown" || !event.detail);
         return;
       }
-      if (event.type === "click" && event.detail && event.pointerType !== "touch") {
-        // La tira distingue el clic de plegado del doble clic para abrir una ventana.
-        if (inStrip) {
-          clearTimeout(foldTimer);
-          if (event.detail === 1) foldTimer = setTimeout(() => toggle(control), 260);
-        }
-        return;
-      }
-      clearTimeout(foldTimer);
+      if (event.type === "click" && event.detail && event.pointerType !== "touch") return;
       tips.hide();
       open(control);
     }
@@ -721,6 +778,13 @@
     document.addEventListener("keydown", event => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       const win = stack.at(-1);
+      if (!win && inlineOrigin && wrapper.contains(event.target) &&
+          event.target.closest(".invdb-pack")?.dataset.pack === inlineOrigin) {
+        event.preventDefault();
+        body.querySelector('.invdb-board [data-id="' + CSS.escape(inlineOrigin) + '"]').focus({ preventScroll: true });
+        inlineOrigin = null;
+        return;
+      }
       if (!win && !tips.tip.hidden && wrapper.contains(event.target)) {
         event.preventDefault();
         tips.hide();
@@ -751,7 +815,6 @@
       stamp(time, doc);
       source.hidden = !doc.roots.length;
       const available = doc.status === "ok" || doc.status === "partial";
-      clearTimeout(foldTimer);
       tips.hide();
       for (const id of collapsed) if (!byId.has(id) || !container(byId.get(id))) collapsed.delete(id);
       const scroll = body.querySelector(".invdb-packs")?.scrollTop || 0;
@@ -761,7 +824,9 @@
       if (slotScroll) body.querySelector(".invdb-board")?.scrollTo(0, slotScroll);
       const removed = [];
       for (const win of [...windows.values()].reverse()) {
-        if (available && byId.has(win.id) && container(byId.get(win.id))) draw(win);
+        const item = byId.get(win.id);
+        const inStrip = item && !parent.has(win.id) && slotOf(item) !== "hnd";
+        if (available && item && !inStrip && container(item)) draw(win);
         else {
           removed.push(win.element.querySelector(".invdb-pack-name").textContent);
           if (focus?.owner === win.id) focus = win.opener;
@@ -809,7 +874,6 @@
       controller.abort();
       clearInterval(timer);
       clearTimeout(poll);
-      clearTimeout(foldTimer);
       for (const win of windows.values()) remove(win);
       wrapper.remove();
     });

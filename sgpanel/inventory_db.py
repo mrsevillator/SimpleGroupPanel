@@ -136,18 +136,28 @@ def _node_id(id_candidate: Any) -> str | None:
     return text if _HEX_ID.fullmatch(text) else None
 
 
+def _positive_pair(value: Any) -> list[int] | None:
+    """`[w, h]` del catálogo, o `None`: 0, negativos y `bool` no son tamaños.
+
+    Muchos configs anulan la carga heredada con `itemsCargoSize[] = {0, 0};`:
+    un `[0, 0]` no es una rejilla y no puede llegar al documento §3 (Neon P1 #7).
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    out: list[int] = []
+    for item in value:
+        if not isinstance(item, int) or isinstance(item, bool) or item < 1:
+            return None
+        out.append(int(item))
+    return out
+
+
 def _catalog_size(entry: dict[str, Any] | None) -> list[int] | None:
-    size = entry.get("size") if entry else None
-    if isinstance(size, (list, tuple)) and len(size) == 2 and all(isinstance(v, int) for v in size):
-        return [int(size[0]), int(size[1])]
-    return None
+    return _positive_pair(entry.get("size") if entry else None)
 
 
 def _catalog_grid(entry: dict[str, Any] | None) -> list[int] | None:
-    cargo = entry.get("cargo") if entry else None
-    if isinstance(cargo, (list, tuple)) and len(cargo) == 2 and all(isinstance(v, int) for v in cargo):
-        return [int(cargo[0]), int(cargo[1])]
-    return None
+    return _positive_pair(entry.get("cargo") if entry else None)
 
 
 def _span(item: dict[str, Any], lookup) -> list[int] | None:
@@ -202,6 +212,25 @@ def _liquid(state: dict[str, Any]) -> dict[str, Any] | None:
     return {"code": code, "name": LIQUIDS.get(code)}
 
 
+def _axis(value: Any) -> int:
+    """Coordenada entera ≥ 0 (`column`, `row`, `offset` del blob)."""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+#: Marcas para un campo que el blob trae vacío y el §3 exige con contenido.
+UNKNOWN_CLASS = "unknown"
+UNKNOWN_SLOT = "unknown"
+
+
+def _slot_name(value: Any) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text or UNKNOWN_SLOT
+
+
 def _build_node(
     item: dict[str, Any],
     lookup,
@@ -210,6 +239,10 @@ def _build_node(
     ids: set[str],
 ) -> dict[str, Any]:
     classname = item.get("classname")
+    # `class: ""` no es válido en el §3 y un `None` se colaría como "None".
+    classname = classname.strip() if isinstance(classname, str) else ""
+    if not classname:
+        classname = UNKNOWN_CLASS
     entry = lookup(classname) if callable(lookup) else None
     if not isinstance(entry, dict):
         entry = None
@@ -226,24 +259,28 @@ def _build_node(
         identifier = _node_id(str(item.get("offset")))
     if identifier is None:
         identifier = "0" * 32
-    # Dos objetos con el mismo `id_candidate` no deben compartir popup: se
-    # desambigua con el desplazamiento dentro del blob.
-    if identifier in ids:
-        salt = abs(int(item.get("offset") or 0)) & 0xFFFFFFFF
-        identifier = f"{identifier[:24]}{salt:08x}"
+    # El §3 exige `id` único: dos objetos con el mismo `id_candidate` (o ninguno
+    # y el mismo `offset`) no pueden compartir popup. Se desambigua con el
+    # desplazamiento y, si sigue chocando, con un contador (Neon P1 #7).
+    base = identifier
+    salt = _axis(item.get("offset")) & 0xFFFFFFFF
+    guard = 0
+    while identifier in ids:
+        identifier = f"{base[:16]}{salt:08x}{guard:08x}"
+        guard += 1
     ids.add(identifier)
 
     size = _catalog_size(entry)
     if cargo is not None:
         at: dict[str, Any] = {
             "kind": "cargo",
-            "col": int(cargo.get("column") or 0),
-            "row": int(cargo.get("row") or 0),
+            "col": _axis(cargo.get("column")),
+            "row": _axis(cargo.get("row")),
             "flip": bool(cargo.get("flip")),
         }
         span = _span(item, lookup)
     else:
-        at = {"kind": "slot", "slot": str(item.get("slot") or "")}
+        at = {"kind": "slot", "slot": _slot_name(item.get("slot"))}
         span = None
 
     if span is not None and parent_grid is not None:
@@ -270,7 +307,11 @@ def _build_node(
         health: dict[str, Any] | None = None
     else:
         candidate = damage.get("health01_candidate")
-        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+        if (
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and math.isfinite(candidate)
+        ):
             value = min(max(float(candidate), 0.0), 1.0)
             health = {"value": value, "level": _health_level(value), "explicit": True}
         else:
@@ -473,7 +514,13 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    # `float("nan") < 0` es False: sin `isfinite` un `NaN`/`Infinity` pasaba el
+    # validador y rompía al serializar (`allow_nan=False`, `JSON.parse`).
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 def _keys(value: Any, expected: frozenset[str], where: str) -> dict[str, Any]:
@@ -790,7 +837,9 @@ def read_player(
     try:
         conn = connect_readonly(path)
     except PlayerDbError as exc:
-        return shell("error", f"players.db ilegible: {exc}")
+        # Solo el tipo: el mensaje de SQLite puede llevar rutas locales
+        # (Neon P2 #5).
+        return shell("error", f"players.db ilegible: {type(exc).__name__}")
 
     # `Data` solo debería ser BLOB. Con `text_factory=bytes` una celda TEXT no
     # tumba la consulta por UTF-8 ni arrastra su contenido a `detail`: llega como
@@ -807,7 +856,7 @@ def read_player(
                 if attempt == 0 and _busy(exc):
                     time.sleep(RETRY_DELAY_S)
                     continue
-                return shell("error", f"consulta fallida: {exc}")
+                return shell("error", f"consulta fallida: {type(exc).__name__}")
     finally:
         conn.close()
 
@@ -828,7 +877,7 @@ def read_player(
     try:
         decoded = decode_blob(data)
     except DecodeError as exc:
-        return shell("error", f"blob ilegible: {exc}", alive=alive)
+        return shell("error", f"blob ilegible: {type(exc).__name__}", alive=alive)
     except (MemoryError, OverflowError, ValueError) as exc:
         return shell("error", f"blob ilegible: {type(exc).__name__}", alive=alive)
 

@@ -28,8 +28,10 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import quote
 
 from .. import catalog, inventory_db
+from ..config import mod_entry_problem, resolve_mod_entry
 from ..identity import IdentityError, steam64_to_uid
 from ..sources import admstore
 from ..sources.playersdb import PlayerDbError, connect_readonly
@@ -43,7 +45,10 @@ WATCH_SECONDS = 5.0
 #: Proceso cuyo `-mod`/`-serverMod` manda (PLAN §2).
 PROCESS_NAME = "DayZServer_x64.exe"
 #: `Get-CimInstance` es lo que ve la línea de comandos entera en Windows.
+#: `[Console]::OutputEncoding` fija la salida a UTF-8: con la página OEM
+#: (`cp850`) una ruta con tildes tumbaba la lectura (revisión de Neon, P2 #3).
 CIM_QUERY = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     f"Get-CimInstance Win32_Process -Filter \"Name='{PROCESS_NAME}'\" "
     "| Select-Object -ExpandProperty CommandLine"
 )
@@ -82,8 +87,11 @@ def process_cmdlines(timeout: float = POWERSHELL_TIMEOUT_S) -> list[str]:
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", CIM_QUERY],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -97,9 +105,26 @@ def _normalised(text: Any) -> str:
 
 
 def runs_from(cmdline: str, server_dir: str | Path) -> bool:
-    """True si esa línea de comandos parece el servidor de `server_dir`."""
+    """True si esa línea de comandos parece el servidor de `server_dir`.
+
+    La ruta tiene que aparecer con límites de ruta: `C:/DayZ/Server` **no** vale
+    para `C:/DayZ/Server_PVP` ni para `C:/DayZ/Server2` (revisión de Neon, P1 #8).
+    Delante solo se admite el inicio, un espacio, una comilla o `=`; detrás, el
+    inicio/fin de la cadena, `/`, un espacio o una comilla.
+    """
     root = _normalised(server_dir).rstrip("/")
-    return bool(root) and root in _normalised(cmdline)
+    if not root:
+        return False
+    haystack = _normalised(cmdline)
+    start = haystack.find(root)
+    while start != -1:
+        before = haystack[start - 1] if start else ""
+        end = start + len(root)
+        after = haystack[end] if end < len(haystack) else ""
+        if before in ('', ' ', '"', "'", "=") and after in ('', '/', ' ', '"', "'", "\t"):
+            return True
+        start = haystack.find(root, start + 1)
+    return False
 
 
 def mods_from_process(
@@ -116,19 +141,18 @@ def mods_from_process(
 
 
 def _config_mods(entries: Iterable[str], server_dir: str | Path | None) -> list[Path]:
-    """`[dayz] mods` resuelto contra `server_dir` (ya validado por la config)."""
-    root = Path(server_dir) if server_dir is not None else None
+    """`[dayz] mods` resuelto contra `server_dir`.
+
+    Repite la validación de `Config.validate()` (`config.mod_entry_problem`)
+    porque una `Config` se puede construir sin llamarla (revisión de Neon, P1 #6).
+    """
     seen: set[str] = set()
     out: list[Path] = []
     for entry in entries:
-        text = str(entry).strip()
-        if not text:
+        path = resolve_mod_entry(entry, server_dir)
+        if path is None:
+            logger.warning("lista de mods: entrada ignorada por insegura: %r", entry)
             continue
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            if root is None:
-                continue
-            path = root / path
         token = _normalised(path).rstrip("/")
         if token in seen:
             continue
@@ -149,10 +173,12 @@ def resolve_mods(
     if server_dir is not None:
         try:
             lines = reader() or []
+            # El parseo de la línea también va dentro del `try`: una línea mal
+            # formada no puede saltarse el respaldo `[dayz] mods` (P2 #6).
+            mods = mods_from_process(lines, server_dir)
         except Exception as exc:  # noqa: BLE001 - sin línea de comandos se sigue
-            logger.info("lista de mods: línea de comandos no legible (%s)", type(exc).__name__)
-            lines = []
-        mods = mods_from_process(lines, server_dir)
+            logger.info("lista de mods: línea de comandos no utilizable (%s)", type(exc).__name__)
+            mods = []
         if mods:
             return mods, "process"
     configured = tuple(getattr(cfg.dayz, "mods", ()) or ())
@@ -194,27 +220,27 @@ class CatalogManager:
         self._builder = builder
         #: La lista de mods se resuelve **dentro del hilo** del catálogo: leer la
         #: línea de comandos con `Get-CimInstance` puede tardar y no debe retrasar
-        #: `/healthz` ni el arranque.
+        #: `/healthz`, el arranque ni el bucle de órdenes (Neon P1 #1).
         self._mods_provider = mods_provider
         self._resolved = mods_provider is None
         self._lock = threading.Lock()
         self._catalog: Any | None = None
         self._signature: tuple[Any, ...] | None = None
+        #: Una construcción está ejecutándose ahora mismo.
         self._building = False
+        #: Hay un hilo lanzado que todavía no ha entrado en `build()`.
+        self._scheduled = False
         self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
         self.state = "building"
         self.error: str | None = None
 
     # -- lectura ----------------------------------------------------------
-    def meta(self) -> dict[str, Any]:
-        """Bloque `catalog` del documento §3."""
-        with self._lock:
-            built = self._catalog
-            state = self.state
-            error = self.error
+    def _meta_locked(self, built: Any | None) -> dict[str, Any]:
+        """Bloque `catalog` leyendo `mods`/`mods_source` bajo el cerrojo."""
         names = list(getattr(built, "mods", None) or []) or [mod.name for mod in self.mods]
         return {
-            "state": state,
+            "state": self.state,
             "fingerprint": getattr(built, "fingerprint", None) if built is not None else None,
             "mods_source": self.mods_source if self.mods_source in inventory_db.MODS_SOURCES else "none",
             "mods": [str(name) for name in names],
@@ -222,29 +248,47 @@ class CatalogManager:
             "unknown_classes": [],
         }
 
-    def lookup(self, classname: str) -> dict[str, Any] | None:
-        """Entrada del catálogo, o `None` mientras se construye."""
+    def snapshot(self) -> tuple[dict[str, Any], Any | None]:
+        """`(meta, catálogo)` del mismo instante, bajo un único `with self._lock`.
+
+        `photo_data()` usa este par para todo `read_player()`: los metadatos y el
+        catálogo no pueden venir de dos construcciones distintas (Neon P1 #1).
+        """
         with self._lock:
             built = self._catalog
+            return self._meta_locked(built), built
+
+    def meta(self) -> dict[str, Any]:
+        """Bloque `catalog` del documento §3."""
+        return self.snapshot()[0]
+
+    @staticmethod
+    def _lookup_in(built: Any | None, classname: str) -> dict[str, Any] | None:
+        """Entrada del catálogo dado; una clase rara no tumba una orden."""
         if built is None:
             return None
         try:
             return built.lookup(classname)
-        except Exception:  # noqa: BLE001 - una clase rara no tumba una orden
+        except Exception:  # noqa: BLE001
             return None
+
+    def lookup(self, classname: str) -> dict[str, Any] | None:
+        """Entrada del catálogo, o `None` mientras se construye."""
+        return self._lookup_in(self.snapshot()[1], classname)
 
     def pbo_paths(self) -> list[Path]:
         """Los PBO que entran en el catálogo (mismo criterio que B1)."""
         if self.server_dir is None:
             return []
+        with self._lock:
+            mods = list(self.mods)
         paths = list(catalog._vanilla_pbos(self.server_dir))  # noqa: SLF001 - una sola definición
-        for mod in self.mods:
+        for mod in mods:
             paths.extend(catalog._mod_pbos(mod))  # noqa: SLF001
         return paths
 
     def signature(self) -> tuple[Any, ...]:
         """`(ruta, tamaño, mtime_ns)` de cada PBO: la revalidación barata."""
-        self._ensure_mods()
         out: list[tuple[str, int | None, int | None]] = []
         for path in self.pbo_paths():
             try:
@@ -256,32 +300,75 @@ class CatalogManager:
         return tuple(out)
 
     # -- construcción -----------------------------------------------------
-    def _ensure_mods(self) -> None:
-        """Resuelve la lista de mods una sola vez (dentro del hilo)."""
-        if self._resolved:
-            return
+    def _resolve_mods(self) -> None:
+        """Resuelve la lista de mods **una sola vez** y la publica de golpe.
+
+        `provider()` se ejecuta fuera del cerrojo (puede tardar hasta 10 s) y el
+        `(mods, mods_source, _resolved)` se fija dentro, en una sola sección
+        crítica: nadie puede leer el par a medio escribir (Neon P1 #1).
+        """
         with self._lock:
             if self._resolved:
                 return
-            self._resolved = True
             provider = self._mods_provider
-        if provider is None:
-            return
-        try:
-            mods, source = provider()
-        except Exception as exc:  # noqa: BLE001 - sin lista de mods queda vanilla
-            logger.info("lista de mods no resuelta (%s)", type(exc).__name__)
-            return
-        self.mods = [Path(mod) for mod in mods]
-        self.mods_source = source if source in inventory_db.MODS_SOURCES else "none"
+        mods: Iterable[str | Path] = []
+        source = "none"
+        if provider is not None:
+            try:
+                mods, source = provider()
+            except Exception as exc:  # noqa: BLE001 - sin lista de mods queda vanilla
+                logger.info("lista de mods no resuelta (%s)", type(exc).__name__)
+                mods, source = [], "none"
+        resolved = [Path(mod) for mod in mods]
+        with self._lock:
+            self.mods = resolved
+            self.mods_source = source if source in inventory_db.MODS_SOURCES else "none"
+            self._resolved = True
 
     def build(self) -> None:
-        """Construye el catálogo ahora mismo (tests y arranque sincrónico)."""
-        signature = self.signature()
+        """Construye el catálogo ahora mismo (hilo del catálogo o test).
+
+        Si ya hay una construcción en curso esta llamada vuelve sin tocar nada:
+        dos construcciones a la vez publicarían un catálogo con la lista de mods
+        a medias (Neon P1 #1).
+        """
+        with self._lock:
+            if self._building:
+                return
+            self._building = True
+            self._scheduled = False
+            self.state = "building"
         try:
-            built = self._builder(self.server_dir, self.mods, self.cache_dir)
+            self._build_once()
+        finally:
+            with self._lock:
+                self._building = False
+                self._scheduled = False
+                if self.state == "building":
+                    # Salida anómala del hilo (incluida `BaseException`): no se
+                    # queda en «building» para siempre (Neon P1 #2).
+                    self.state = "error"
+                    self.error = self.error or "construcción interrumpida"
+
+    def _build_once(self) -> None:
+        self._resolve_mods()
+        signature = self.signature()
+        with self._lock:
+            self._signature = signature
+            mods = list(self.mods)
+        if self._stop.is_set():
+            return
+        try:
+            built = self._builder(self.server_dir, mods, self.cache_dir)
         except Exception as exc:  # noqa: BLE001 - el catálogo nunca tumba al agente
             self._failed(f"{type(exc).__name__}: {exc}", signature)
+            return
+        if self._stop.is_set():
+            # Parada pedida mientras se construía: no se publica ni se escribe
+            # más caché (Neon P1 #3).
+            with self._lock:
+                self.state = "error"
+                self.error = "detenido"
             return
         state = str(getattr(built, "state", "error") or "error")
         with self._lock:
@@ -289,7 +376,6 @@ class CatalogManager:
             self.state = "ready" if state == "ready" else "error"
             self.error = None if state == "ready" else str(getattr(built, "error", "") or "")
             self._signature = signature
-            self._building = False
         if self.state != "ready":
             logger.warning("catálogo del servidor no construido: %s", self.error)
 
@@ -299,6 +385,7 @@ class CatalogManager:
             self.state = "error"
             self.error = detail
             self._building = False
+            self._scheduled = False
             if signature is not None:
                 self._signature = signature
         logger.warning("catálogo del servidor no construido: %s", detail)
@@ -309,47 +396,82 @@ class CatalogManager:
         except Exception as exc:  # noqa: BLE001 - el hilo no puede morir con traza
             self._failed(f"{type(exc).__name__}: {exc}")
 
-    def _spawn(self, target: Callable[[], None]) -> None:
-        thread = threading.Thread(target=target, name="sgpanel-agent-catalog", daemon=True)
-        thread.start()
-        self._thread = thread
+    def _spawn(self) -> bool:
+        """Lanza el hilo del catálogo; si no se puede, el estado es `error`."""
+        thread = threading.Thread(target=self._rebuild, name="sgpanel-agent-catalog", daemon=True)
+        with self._lock:
+            self._thread = thread
+        try:
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - RuntimeError si no hay hilos
+            # Sin esto, `_building` se quedaba en True para siempre y cada orden
+            # salía por el `return False` de `revalidate()` (Neon P1 #2).
+            self._failed(f"{type(exc).__name__}: {exc}")
+            return False
+        return True
 
     def start(self) -> None:
         """Arranca la construcción en un hilo aparte (una sola vez)."""
         with self._lock:
-            if self._building or self._catalog is not None:
+            if self._stop.is_set() or self._building or self._scheduled:
                 return
-            self._building = True
+            if self._catalog is not None:
+                return
+            self._scheduled = True
             self.state = "building"
-        self._spawn(self._rebuild)
+        self._spawn()
 
     def revalidate(self) -> bool:
         """Revalida con `stat`; si cambió algún PBO, reconstruye en otro hilo.
 
-        Devuelve True si lanzó una reconstrucción. Mientras dure, el estado es
-        `building` y `lookup` devuelve `None` (objetos sin tamaño).
+        Devuelve True si lanzó una reconstrucción. Nunca resuelve la lista de
+        mods ni espera a PowerShell en el hilo que llama (el bucle de órdenes):
+        si la lista no está resuelta, arranca la construcción y vuelve (Neon
+        P1 #1). Mientras dure, el estado es `building` y `lookup` devuelve `None`.
         """
+        with self._lock:
+            if self._stop.is_set() or self._building or self._scheduled:
+                return False
+            resolved = self._resolved
+        if not resolved:
+            self.start()
+            return False
         signature = self.signature()
         with self._lock:
-            if self._building:
+            if self._stop.is_set() or self._building or self._scheduled:
                 return False
             # Solo se reconstruye si cambió el conjunto de PBO desde el último
             # intento: con el catálogo roto (`error`) y los mismos ficheros no
             # se reintenta en cada orden.
-            if signature == self._signature and self.state != "building":
+            if signature == self._signature:
                 return False
-            self._building = True
+            self._scheduled = True
             self._catalog = None
             self.state = "building"
             self._signature = signature
         logger.info("catálogo del servidor: los PBO cambiaron, se reconstruye")
-        self._spawn(self._rebuild)
-        return True
+        return self._spawn()
 
     def join(self, timeout: float | None = None) -> None:
         """Espera a la construcción en curso (solo tests)."""
-        thread = self._thread
+        with self._lock:
+            thread = self._thread
         if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Señala la parada y espera al hilo del catálogo (Neon P1 #3)."""
+        self._stop.set()
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+            if self._building or self._scheduled:
+                self._building = False
+                self._scheduled = False
+                if self.state == "building":
+                    self.state = "error"
+                    self.error = "detenido"
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout)
 
 
@@ -361,7 +483,10 @@ class CatalogManager:
 def _latest_generation(panel_db: Path) -> str | None:
     """Generación vigente del ADM persistido (como `card._latest_generation`)."""
     try:
-        conn = sqlite3.connect(f"file:{panel_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        # La ruta se escapa: `#`, `?` o `%` en el nombre cortaban la URI y
+        # dejaban `saved_at` siempre en `null` (Neon P2 #4).
+        uri = f"file:{quote(panel_db.as_posix(), safe='/:')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return None
@@ -458,26 +583,33 @@ class SavedWatcher:
             out.append((str(path), int(info.st_mtime_ns), int(info.st_size)))
         return tuple(out)
 
-    def _online(self) -> set[str]:
+    def _online(self) -> set[str] | None:
+        """UIDs conectados, o `None` si la fuente no es fiable.
+
+        Un fallo de lectura **no** es un conjunto vacío: si se confunden, el
+        vigía sella el fichero con una lectura que no ocurrió (Neon P1 #4).
+        """
         provider = self._online_uids
         if provider is None:
-            return set()
+            return None
         try:
             value = provider()
         except Exception:  # noqa: BLE001 - el ADM no es crítica
-            return set()
-        if not value:
-            return set()
+            return None
+        if value is None:
+            return None
         return {str(uid) for uid in value}
 
-    def _row_digests(self, online: set[str]) -> dict[str, str]:
-        """Hash de `(Alive, Data)` de cada fila de un jugador conectado."""
-        if self.db_path is None or not online:
+    def _row_digests(self, online: set[str]) -> dict[str, str] | None:
+        """Hash de `(Alive, Data)` de cada fila; `None` si la lectura falló."""
+        if self.db_path is None:
+            return None
+        if not online:
             return {}
         try:
             conn = connect_readonly(self.db_path)
         except (PlayerDbError, OSError):
-            return {}
+            return None
         out: dict[str, str] = {}
         try:
             uids = sorted(online)
@@ -497,7 +629,7 @@ class SavedWatcher:
                     digest.update(data if isinstance(data, bytes) else repr(data).encode("utf-8", "replace"))
                     out[uid] = digest.hexdigest()
         except (sqlite3.Error, OSError):
-            return out
+            return None
         finally:
             conn.close()
         return out
@@ -508,24 +640,33 @@ class SavedWatcher:
         La primera vez que se ve una fila solo se guarda su hash: el vigía **no**
         ha visto el cambio (acaba de arrancar), así que no inventa una fecha y
         `saved_at` sigue en `null` hasta que la fila cambie de verdad.
+
+        El sello del fichero se actualiza **al final**, y solo si las dos
+        lecturas terminaron bien: un `busy` momentáneo no puede descartar ese
+        guardado para siempre (Neon P1 #4). Al desconectarse un jugador se borra
+        su hash, así que al reconectar vuelve a ser línea base (Neon P1 #5).
         """
         self.ticks += 1
         stamp = self._file_stamp()
         with self._lock:
             if stamp == self._stamp:
                 return False
-            self._stamp = stamp
         online = self._online()
-        if not online:
-            # Sin jugadores conectados (o sin fuente fiable) no hay nada que
-            # hashear: `saved_at` se queda en `null`.
+        if online is None:
+            # Sin fuente fiable no se sella nada: la próxima pasada reintenta.
             return False
-        rows = self._row_digests(online)
-        if not rows:
-            return False
+        rows: dict[str, str] = {}
+        if online:
+            digests = self._row_digests(online)
+            if digests is None:
+                return False
+            rows = digests
         moment = _iso(self._clock())
         changed = False
         with self._lock:
+            for uid in list(self._digests):
+                if uid not in online:
+                    del self._digests[uid]
             for uid, digest in rows.items():
                 previous = self._digests.get(uid)
                 self._digests[uid] = digest
@@ -533,31 +674,43 @@ class SavedWatcher:
                     continue
                 self._records[uid] = {"saved_at": moment, "precision_s": self.period}
                 changed = True
+            self._stamp = stamp
         return changed
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def _run(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             try:
                 self.tick()
             except Exception as exc:  # noqa: BLE001 - el vigía nunca tumba el agente
                 logger.info("vigía de guardados: %s", type(exc).__name__)
-            if self._stop.wait(self.period):
+            if stop_event.wait(self.period):
                 break
 
     def start(self) -> None:
-        if self.db_path is None or self._thread is not None:
-            return
-        self._stop.clear()
-        thread = threading.Thread(target=self._run, name="sgpanel-agent-saved", daemon=True)
-        thread.start()
-        self._thread = thread
+        """Arranca el vigía (una sola vez por hilo, con su propio `Event`).
 
-    def stop(self) -> None:
-        self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=2.0)
-        self._thread = None
+        Cada hilo lleva su `Event` de parada: un `start()` posterior no puede
+        reactivar al anterior aunque su `join` se haya rendido (Neon P1 #3).
+        """
+        with self._lock:
+            if self.db_path is None or self._thread is not None:
+                return
+            stop_event = threading.Event()
+            thread = threading.Thread(
+                target=self._run, args=(stop_event,), name="sgpanel-agent-saved", daemon=True
+            )
+            self._stop = stop_event
+            self._thread = thread
+        thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            event = self._stop
+            thread = self._thread
+            self._thread = None
+        event.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
 
 
 # --------------------------------------------------------------------------- #
@@ -600,7 +753,9 @@ class AgentInventory:
         self.watcher.start()
 
     def stop(self) -> None:
+        """Para el vigía y, después, el hilo del catálogo (Neon P1 #3)."""
         self.watcher.stop()
+        self.catalog.stop()
 
     def join(self, timeout: float | None = None) -> None:
         self.catalog.join(timeout)
@@ -612,13 +767,15 @@ class AgentInventory:
             return None
         try:
             self.catalog.revalidate()
-            meta = self.catalog.meta()
-            if meta["state"] != "ready":
+            # Metadatos y catálogo del mismo instante: sin ventana TOCTOU entre
+            # `meta()` y `lookup()` (Neon P1 #1).
+            meta, built = self.catalog.snapshot()
+            if meta["state"] != "ready" or built is None:
                 return None
             doc = inventory_db.read_player(
                 self.db_path,
                 steam64,
-                lookup=self.catalog.lookup,
+                lookup=lambda classname: CatalogManager._lookup_in(built, classname),
                 catalog_meta=meta,
                 saved=self.watcher.saved(steam64),
             )
@@ -627,8 +784,21 @@ class AgentInventory:
             return None
         if not isinstance(doc, dict) or doc.get("status") not in READ_STATUSES:
             return None
+        # El agente es la única puerta que valida el §3: `routes.py` no valida
+        # (B3-NOTES §2.9). Un documento que no cumple el contrato no sale de
+        # aquí; se cae a la foto del mod (Neon P1 #7).
         try:
-            size = len(json.dumps(doc, ensure_ascii=False))
+            inventory_db.validate_doc(doc)
+        except ValueError as exc:
+            logger.warning(
+                "inventario de players.db: documento fuera del contrato §3 (%s)",
+                type(exc).__name__,
+            )
+            return None
+        try:
+            # Bytes UTF-8, no caracteres: un nombre en cirílico o CJK ocupa 2-4
+            # bytes por carácter (Neon P2 #2).
+            size = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
         except (TypeError, ValueError):  # no debería: el documento es JSON puro
             return None
         if size > MAX_DOC_BYTES:
@@ -678,8 +848,10 @@ __all__ = [
     "SavedWatcher",
     "adm_online_uids",
     "build_agent_inventory",
+    "mod_entry_problem",
     "mods_from_process",
     "process_cmdlines",
+    "resolve_mod_entry",
     "resolve_mods",
     "runs_from",
 ]

@@ -164,7 +164,10 @@ def test_detail_never_carries_the_uid(tmp_path):
 
     doc = read(path)
     assert doc["status"] == "error"
-    assert "offset" in doc["detail"]
+    # B3b (Neon P2 #5): el `detail` ya no lleva el mensaje del decodificador, así
+    # que no hay `offset` que mirar. La propiedad que protege el test —el UID no
+    # sale del agente— se mantiene, y el detalle sigue acotado.
+    assert doc["detail"] == "blob ilegible: DecodeError"
     assert uid not in json.dumps(doc)
     assert len(doc["detail"]) <= inv.MAX_DETAIL
     assert inv.validate_doc(doc) == 0
@@ -247,7 +250,8 @@ def test_busy_after_the_retry_is_an_error(tmp_path, monkeypatch):
     doc = read(path)
     elapsed = time.monotonic() - started
     assert doc["status"] == "error"
-    assert doc["detail"] == "consulta fallida: database is locked"
+    # B3b (Neon P2 #5): `detail` lleva el tipo, no el texto crudo de SQLite.
+    assert doc["detail"] == "consulta fallida: OperationalError"
     assert elapsed >= inv.RETRY_DELAY_S * 0.75
     assert steam64_to_uid(STEAM64) not in json.dumps(doc)
     assert inv.validate_doc(doc) == 0

@@ -2312,6 +2312,7 @@ function stopGearPoll(view) {
 }
 function disposeLoadout(node) {
   if (!node.loadout) return;
+  node.loadout.inventoryDb?.dispose(node);
   stopGearPoll(node.loadout);
   node.loadout.controller.abort();
   node.loadout = null;
@@ -2321,12 +2322,12 @@ function clearProfiles(root) {
   for (const node of $$(".profile-cftools", root)) clearCftools(node);
   for (const node of $$(".profile-inventory", root)) disposeLoadout(node);
 }
-function mountLoadout(node, steam) {
+function mountLoadout(node, steam, initial) {
   if (!validSteam(steam) || !node.isConnected) return;
   const path = playerPath(steam, "inventory");
   if (node.loadout?.path === path) {
     const view = node.loadout;
-    if (!view.timer && !view.expired && !node.hidden) view.read();
+    if (!view.inventoryDb && !view.timer && !view.expired && !node.hidden) view.read();
     return;
   }
   disposeLoadout(node);
@@ -2372,13 +2373,31 @@ function mountLoadout(node, steam) {
     const controller = view.inflight = new AbortController();
     if (post) { view.expired = false; button.disabled = true; message("Pidiendo foto…"); }
     try {
-      const result = await request(post ? path + "/snapshot" : path, post ? {} : undefined, post ? "POST" : "GET",
+      const result = initial ?? await request(post ? path + "/snapshot" : path, post ? {} : undefined, post ? "POST" : "GET",
         AbortSignal.any([signal, controller.signal]));
+      initial = null;
       if (signal.aborted || controller.signal.aborted) return;
       if (post) { waitForPhoto(); return; }
       const { photo, source_mod, taken_at, can_refresh, pending } = result;
       if (result.steam64 !== steam || (photo?.player?.steam64 && photo.player.steam64 !== steam)) {
         throw new Error("La foto no corresponde al jugador.");
+      }
+      if (photo?.schema === 2 && window.SGInventoryDb) {
+        stopGearPoll(view);
+        view.controller.abort();
+        view.inventoryDb = window.SGInventoryDb;
+        // Entregar el GET ya hecho. Si el agente vuelve a la foto del mod, reutilizarla también.
+        initial = result;
+        view.inventoryDb.mount(node, steam, async (dbSignal) => {
+          const data = initial ?? await request(path, undefined, "GET", dbSignal);
+          initial = null;
+          if (!dbSignal.aborted && data.photo?.schema !== 2) {
+            disposeLoadout(node);
+            mountLoadout(node, steam, data);
+          }
+          return data;
+        });
+        return;
       }
       button.hidden = can_refresh !== true;
       put(stamp, photo ? [snapshotTime(taken_at || photo.taken_at), esc(source_mod)].filter(Boolean).join(" · ") : "");

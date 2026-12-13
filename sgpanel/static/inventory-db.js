@@ -6,63 +6,125 @@
   const stack = [];
   const svgNS = "http://www.w3.org/2000/svg";
   const numbers = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 2 });
+  // SurvivorBase.InventoryEquipment.playerSlots. HND pertenece a MANOS.
   const slots = [
-    ["Headgear", "Cabeza", 85, 24], ["Eyewear", "Ojos", 97, 40],
-    ["Shoulder", "Hombro", 52, 94], ["Mask", "Cara", 97, 57],
-    ["Armband", "Brazalete", 43, 120], ["Melee", "Cuerpo a cuerpo", 130, 88],
-    ["Body", "Cuerpo", 71, 143], ["Back", "Espalda", 115, 104],
-    ["Hips", "Cinturón", 85, 185], ["Vest", "Chaleco", 102, 133],
-    ["Legs", "Piernas", 70, 260], ["Gloves", "Guantes", 154, 201],
-    ["Feet", "Pies", 69, 402], ["HND", "En las manos"],
+    ["Shoulder", "Hombro izquierdo"], ["Melee", "Hombro derecho"], ["Vest", "Chaleco"],
+    ["Body", "Cuerpo"], ["Hips", "Cinturón"], ["Legs", "Piernas"], ["Back", "Espalda"],
+    ["Headgear", "Cabeza"], ["Mask", "Cara"], ["Eyewear", "Ojos"], ["Gloves", "Guantes"],
+    ["Feet", "Pies"], ["Armband", "Brazalete"],
   ];
-  const order = ["hnd", "shoulder", "melee", "vest", "body", "hips", "legs", "back"];
-  const labels = new Map([...slots, ["Chemlight", "Luz química"], ["WalkieTalkie", "Radio"],
+  const labels = new Map([...slots, ["HND", "Manos"], ["Chemlight", "Luz química"], ["WalkieTalkie", "Radio"],
     ["GasCooker", "Hornillo"], ["CookingEquipment", "Utensilios"]].map(([key, text]) => [key.toLowerCase(), text]));
   const names = new Map([
-    ["HuntingJacket_Autumn", "Chaqueta de caza"], ["SmallProtectorCase", "Estuche protector"],
+    ["HuntingJacket_Autumn", "Chaqueta de caza"], ["SmallProtectorCase", "Funda protectora"],
     ["WaterBottle", "Botella de agua"], ["MountainBag_Green", "Mochila de montaña"],
-    ["Pliers", "Alicates"], ["BandageDressing", "Venda"], ["Rag", "Trapo"], ["TShirt_White", "Camiseta blanca"],
+    ["Pliers", "Alicates"], ["Hammer", "Martillo"], ["Matches", "Cerillas"],
+    ["BandageDressing", "Venda"], ["Rag", "Trapos"], ["TShirt_White", "Camiseta blanca"],
   ]);
   const conditions = {
     pristine: ["●", "Prístino"], worn: ["◕", "Desgastado"], damaged: ["◐", "Dañado"],
-    badly_damaged: ["◔", "Muy dañado"], ruined: ["×", "Ruina"], unknown: ["?", "Estado desconocido"],
+    badly_damaged: ["◔", "Muy dañado"], ruined: ["×", "Arruinado"], unknown: ["?", "Estado desconocido"],
   };
 
   // Trazos propios. El módulo y la vista previa no dependen de la inicialización de app.js.
   const paths = {
     headgear: "M3 15v-3a9 9 0 0 1 18 0v3H3Zm0 0-1 2h13l2 3h3l1-5M8 5v5m8-5v5",
-    mask: "m4 6 8 3 8-3v9l-8 6-8-6Zm4 7 4 3 4-3",
-    eyewear: "M2 9h8v4a4 4 0 0 1-8 0Zm12 0h8v4a4 4 0 0 1-8 0Zm-4 2h4M2 9l2-4m18 4-2-4",
-    shoulder: "M3 19v-5q0-5 5-6l1-5m6 0 1 5q5 1 5 6v5M5 10l5 4-3 6m12-10-5 4 3 6",
-    melee: "M5 19 18 6m-2-2 4 4m-7 1-2-2 5-5 6 6-5 5-2-2M3 18l3 3-2 1-2-2Z",
+    mask: "M3 13V9Q3 1 12 1T21 9V13H19.8V9Q20 2.2 12 2.2T4.2 9V13ZM2 12 6 14 9 11H15L18 14 22 12 20 18 15 23H9L4 18Z",
+    eyewear: "M3 10V9Q3 1 12 1T21 9V10H20V9Q20 2 12 2T4 9V10ZM2 10H22L21 15 19 17H15L13 13H11L9 17H5L3 15ZM4 17 10 22H14L20 17 19 20 14 24H10L5 20Z",
+    shoulder: "M1 3 2 1 9 7 11 7 18 15 20 14 23 19 20 22 13 15 14 14ZM10 2 12 1 22 15 16 10ZM2 11 4 9 7 11 6 12 16 21 15 22 5 13 3 16 0 15Z",
     body: "m9 3-5 3-2 12 4 1 2-9-1 11h10l-1-11 2 9 4-1-2-12-5-3-3 4Zm3 4v14M8 15h2m4 0h2",
-    vest: "M5 3h4q3 8 6 0h4v6l2 3-2 9H5l-2-9 2-3Zm3 7h8M5 14h14m-9 0v6m4-6v6",
+    vest: "M4 3H8L11 7V20L9 22H5L4 19 6 9ZM20 3H16L13 7V20L15 22H19L20 19 18 9ZM8 2Q12 6 16 2L14 5H10Z",
     back: "M9 5V3h6v2M5 9q0-4 4-4h6q4 0 4 4v12H5ZM3 12v7m18-7v7M8 21v-7h8v7M9 10h6",
-    armband: "m3 8 16-4 2 12-16 4Zm1 3 15-4M5 17l15-4",
-    gloves: "M7 21 3 12q-1-4 2-3l3 4V5q0-3 3-1v6-7q1-2 3 0v7-6q1-2 3 1v6-4q2-2 3 1l-1 8-3 5ZM8 18h9",
-    hips: "M2 9h7v6H2Zm13 0h7v6h-7ZM9 8h6v8H9Zm4 4h3M5 9v6m14-6v6",
+    armband: "M4 10Q4 6 9 4L21 14Q20 21 15 22L5 14ZM9 4Q13 1 22 10 24 13 21 14L18 13 12 9ZM11 4Q15 4 21 11L20 12ZM1 9 6 7 3 13 0 12Z",
+    gloves: "M22 6 21 11 15 10 12 13 8 16 7 15 10 12 4 14 3 13 9 10 2 11 1 10 9 8 1 8 1 7 9 6 3 5 3 4 12 5 10 2 11 1 16 5ZM16 11 21 12 20 15 23 19 22 20 19 18 19 23 18 23 17 18 15 23 14 23 15 18 12 22 11 21 14 16 11 18 10 17Z",
+    hips: "M0 9H8V11H6V13H8V15H0ZM24 9H16V11H18V13H16V15H24ZM7 7H17V9H7ZM7 15H17V17H7ZM7 11H17V13H7ZM20 11H22V13H20Z",
     legs: "M6 3h12l2 18h-6l-2-11-2 11H4Zm0 4h12M6 13h3m6 0h3",
     feet: "M5 3h8v9l7 3q2 1 1 5H3v-6Zm-2 14h18M9 7h4m-4 3h4",
-    hnd: "m2 16 4-3 6 1 5-4q3-1 3 2l-7 7-5 1-4 2ZM8 8l5-3 4 2-5 3Zm0 0v3m5-6V2",
-    pliers: "M7 3v4l3 3h4l3-3V3l-3 2v2h-4V5Zm3 7-2 4-2 7m8-11 2 4 2 7M12 12v.2",
-    case: "M2 6h20v13H2zM2 10h4m4 0h4m4 0h4M6 9h4v4H6zm8 0h4v4h-4zM8 6V4h8v2M5 16v3m14-3v3",
-    flask: "M9 2h6v5l3 4v10H6V11l3-4Zm0 4h6M6 12h12M6 18h12",
     aid: "M4 5h16l2 3v10l-2 2H4l-2-2V8Zm8 4v7m-3.5-3.5h7",
-    roll: "M4 12a8 8 0 1 0 16 0 8 8 0 0 0-16 0Zm5 0a3 3 0 1 0 6 0 3 3 0 0 0-6 0Zm11 0v8h-8",
-    cloth: "m3 16 3-12 15 3-3 13-15-4 6-3 9 3m-9-3 2-8",
     box: "m3 7 9-4 9 4v10l-9 4-9-4Zm0 0 9 4 9-4m-9 4v10M8 5l9 4v4",
     chemlight: "m4 17 13-13 3 3L7 20zM3 21l2-2M7 4v3M3 8l3 1m11 5v4m1-5 3 2",
     walkietalkie: "M6 8h12l-1 13H7zM8 8V2m6 6V6h2v2M9 12h6m-6 3h6m-6 3h2",
     gascooker: "M6 21v-6l3-3v-2h6v2l3 3v6ZM6 16h12M3 6l3 4h12l3-4m-9 1q-3-1 0-5 3 4 0 5Z",
     cookingequipment: "M4 10h16v6q0 4-4 4H8q-4 0-4-4ZM2 7h20M9 7V4h6v3M2 12h2m16 0h2",
-    person: "M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-3c0-7 16-7 16 0v3Z",
-    grid: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2",
     alert: "M12 3 1 21h22ZM12 9v5m0 3v.2",
-    open: "M13 4h7v7m0-7-10 10M9 5H4v15h15v-5",
     close: "M5 5l14 14m0-14L5 19",
     arrow: "M10 5 3 12l7 7m-7-7h18",
   };
+
+  // Glifos propios del contenido. Silueta, sombra y detalles en el mismo sistema de coordenadas.
+  const artwork = {
+    body: [64, 64,
+      "M23 3 32 7 41 3 44 8 55 13 59 23 63 50 54 54 47 33 49 59 33 61 15 59 17 33 10 54 1 50 6 22 10 13 20 8Z",
+      "M23 3 32 8 41 3 32 21ZM10 15 16 21 14 29 5 51 10 54 17 33 19 29 16 19ZM49 15 45 23 48 36 49 59 42 57 42 41 39 36ZM2 46 11 49 10 54 1 50ZM53 49 62 45 63 50 54 54ZM15 55 33 57 48 55 49 59 33 61 15 59Z",
+      "M20 8 23 17 28 16 32 22 36 16 41 17 44 8M32 22V60M19 23H28V35H19ZM36 23H45V35H36ZM19 26H28M36 26H45M18 45 26 41M38 41 46 45M6 27 13 30M51 30 58 27"],
+    shirt: [60, 58,
+      "M19 3Q30 11 41 3L51 7 59 20 48 26 44 20 46 54Q31 57 14 54L16 20 12 26 1 20 9 7Z",
+      "M9 8 16 15 14 21 9 24 2 20ZM41 6 50 9 44 17 46 54 16 54 43 48 40 22Z",
+      "M18 5Q30 19 42 5M3 17 13 23M57 17 47 23M16 50Q30 53 44 50"],
+    legs: [50, 60,
+      "M8 3H42L45 18 47 48 44 57 29 58 25 24 21 58 6 57 3 48 5 19Z",
+      "M8 4H42L43 9H7ZM17 14 25 23 21 58 6 57 15 50 10 42 17 39ZM40 13 46 31 44 57 30 57 38 51 35 33Z",
+      "M7 9H43M23 3V17H28V9M6 17 13 11M44 17 37 11M5 22H16V34H5ZM34 22H45V34H34ZM5 26H16M34 26H45M5 50 20 52M30 52 45 50"],
+    headgear: [62, 38,
+      "M2 28 4 14 10 7 24 3 36 6 42 11 46 21 61 29 55 34 39 32 30 29 12 31Z",
+      "M2 28 9 13 25 4 18 14 17 30ZM31 26 46 21 61 29 56 34Z",
+      "M4 26 17 27 33 23 46 21M25 4 33 12 35 23M7 29 29 27 55 33"],
+    feet: [64, 46,
+      "M2 11 12 4 24 11 28 5 42 3 45 15 60 24 63 31 60 36 44 37 40 42 15 42 2 35Z",
+      "M2 12 12 14 11 28 22 36 41 35 43 30 61 29 60 36 44 37 40 42 15 42 2 35ZM19 13 27 8 29 21 37 26 30 28Z",
+      "M3 31 17 38 40 37 44 32 60 32M4 10 14 13 22 10 25 23 38 28 42 36M29 9 36 12 43 8M14 18 24 15M16 22 26 19M19 26 29 23M36 16 44 13M39 20 47 17"],
+    can: [44, 58,
+      "M2 6C2 0 42 0 42 6V52C42 58 2 58 2 52Z",
+      "M3 9Q22 15 41 9V48Q22 54 3 48ZM9 6Q22 1 35 6 22 10 9 6ZM16 23H30V36H16Z",
+      "M2 6Q22 15 42 6M2 51Q22 59 42 51M9 18H35M9 41H35"],
+    matches: [42, 56,
+      "M2 10 28 1 40 7V46L13 55 2 47Z",
+      "M2 10 13 16 13 55 2 47ZM17 20 37 13 37 42 17 49Z",
+      "M3 10 13 16 40 7M13 16V54M22 39 31 24M22 28 32 36"],
+    back: [48, 68,
+      "M17 7V3L30 2 32 7 39 10 44 19 43 33 47 37 45 57 38 60 35 65 13 66 8 60 3 58 1 38 5 33 4 21 7 13ZM20 7H29V5H20Z",
+      "M7 16 11 23 37 22 42 14 38 25 11 26 8 40 9 58 4 56 2 37 6 34ZM34 9 42 16 39 29 42 33 38 59 32 65 14 65 10 60 31 58 35 44ZM12 32H35L32 39H16ZM39 35 46 38 45 55 40 58Z",
+      "M5 32 10 35 11 56 8 59M42 32 38 35 37 57 41 59M13 11 15 31M33 10 32 31M7 17 13 21H34L42 16M14 32 12 52 16 57 32 56 36 52 34 31ZM14 38H34M17 43H31M4 45H9M39 44H45M12 25H18V29H12ZM29 25H35V29H29Z"],
+    case: [80, 60,
+      "M4 13 11 9 21 8 22 6 30 5 31 7 53 4 54 2 63 1 64 3 71 3 77 9 79 46 74 52 13 59 4 54 1 18Z",
+      "M2 14 10 19 13 58 4 54ZM7 11 71 3 75 7 13 16ZM72 11 76 9 79 46 74 52 13 59 16 54 72 47ZM22 21 65 16 67 43 24 48Z",
+      "M4 13 12 18 76 10M12 18 15 57M7 12 9 56M17 16 20 54 71 48 69 11M24 50 22 20 64 15 67 45ZM27 20 29 47M61 17 63 44M19 9 21 20 28 19 27 8M56 5 57 16 64 15 63 4M33 12 32 8 49 6 50 10M43 40 58 38 59 42 44 44Z"],
+    pliers: [55, 96,
+      "M32 1 31 20 34 26 42 21 50 7 53 19 50 30 40 36 38 44 40 53 33 94 26 93 29 57 26 48 21 53 8 85 1 82 13 47 20 38 21 28 19 17 24 7Z",
+      "M24 8 26 24 34 28 41 23 40 30 34 35 37 43 33 49 26 45 16 58 5 84 1 82 13 47 20 38 23 25 20 18ZM36 50 40 53 33 94 29 93Z",
+      "M31 19 27 24 40 36M20 39 25 44 37 44M13 49 21 53M28 52 39 54M27 33a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0Z"],
+    hammer: [44, 80,
+      "M1 6 4 2 25 2 35 5 43 11 30 10 25 14 22 16 24 76 21 79 15 79 13 76 15 16 11 13 3 14 1 11Z",
+      "M1 10 13 9 22 11 30 7 42 11 30 10 24 15 21 16 24 76 19 79 19 18 14 17 11 13 3 14ZM3 3H8V13H3Z",
+      "M9 3V13M14 16H22M15 27H22M14 70H23"],
+    flask: [32, 90,
+      "M9 2H23V12L21 14V19L29 31 30 37 28 47 30 59 29 84 25 89 17 87 7 89 3 85 2 59 4 47 2 37 3 31 11 19 11 14 9 12Z",
+      "M12 15 16 17 7 34 10 49 7 68 10 88 4 85 2 60 4 48 2 37 3 31 11 20ZM22 26 29 33 29 83 23 87 24 63 22 42ZM2 39H30V57H2Z",
+      "M9 11H23M10 15H22M3 36H29M3 58H29M4 65H28M4 71H28M4 77H28"],
+    roll: [32, 68,
+      "M2 8C2 0 30 0 30 8V60C30 68 2 68 2 60Z",
+      "M3 9 8 13 9 65 3 62ZM21 13 30 8 30 60 26 64 19 65ZM12 7Q16 4 21 7 17 10 12 7ZM3 23H29V47H3Z",
+      "M2 8C2 16 30 16 30 8M2 58C2 66 30 66 30 58M12 7Q16 4 21 7 17 10 12 7ZM16 29V41M10 35H22"],
+    cloth: [32, 60,
+      "M7 6 19 2 26 7 25 23 31 50 24 53 24 57 15 56 13 59 7 57 8 53 1 50 6 33Z",
+      "M7 6 19 2 26 7 13 11 7 50 1 50 6 33ZM20 8 18 55 23 57ZM25 20 31 50 26 51Z",
+      "M13 10 13 30 9 52M19 17 16 49M24 29 25 46"],
+  };
+  function picture(item) {
+    const key = glyph(item);
+    const art = artwork[key];
+    if (!art) return icon(key);
+    const [w, h, face, shade, lines] = art;
+    const turn = item.span && item.span[0] !== item.span[1] && (item.span[0] > item.span[1]) !== (w > h);
+    const image = svg("svg", { class: "invdb-art", "aria-hidden": true,
+      viewBox: turn ? "0 0 " + h + " " + w : "0 0 " + w + " " + h });
+    const ink = svg("g", turn ? { transform: "translate(" + h + " 0) rotate(90)" } : {});
+    ink.append(svg("path", { d: face, fill: "currentColor", "fill-rule": "evenodd" }),
+      svg("path", { d: shade, class: "invdb-shade" }), svg("path", { d: lines, class: "invdb-ink" }));
+    image.append(ink);
+    return image;
+  }
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -76,6 +138,7 @@
     return node;
   }
   function icon(key) {
+    if (key === "melee") key = "shoulder";
     const image = svg("svg", { class: "invdb-icon", viewBox: "0 0 24 24", "aria-hidden": true });
     image.append(svg("path", { d: Object.hasOwn(paths, key) ? paths[key] : paths.box }));
     return image;
@@ -95,20 +158,30 @@
   function container(item) { return !!(item.grid || item.slots?.length || item.children.length); }
   function glyph(item) {
     const type = item.class;
-    if (slotOf(item) !== "hnd" && labels.has(slotOf(item))) return slotOf(item);
     if (/bottle|canteen|flask/i.test(type)) return "flask";
     if (/pliers/i.test(type)) return "pliers";
+    if (/hammer/i.test(type)) return "hammer";
+    if (/case/i.test(type)) return "case";
+    if (/matches/i.test(type)) return "matches";
+    if (/can$|canned/i.test(type)) return "can";
+    if (/tshirt/i.test(type)) return "shirt";
+    if (/pants|trousers/i.test(type)) return "legs";
+    if (/boots|shoes/i.test(type)) return "feet";
     if (/bandage|tape|rope|roll/i.test(type)) return "roll";
     if (/aid|vitamin|tablet|medical/i.test(type)) return "aid";
     if (/rag|cloth/i.test(type)) return "cloth";
     if (/bag|pack/i.test(type)) return "back";
     if (/jacket|shirt|coat/i.test(type)) return "body";
+    if (slotOf(item) !== "hnd" && labels.has(slotOf(item))) return slotOf(item);
     return container(item) ? "case" : "box";
   }
+  function level(item) {
+    return item.health?.explicit && !item.flags.includes("state_unreadable") ? item.health.level : "unknown";
+  }
   function condition(item) {
-    if (item.health?.explicit === false) return "? Estado no guardado";
-    if (item.flags.includes("state_unreadable")) return "? Estado ilegible";
-    return (conditions[item.health?.level] || conditions.unknown).join(" ");
+    if (item.health?.explicit === false) return ["?", "Estado no guardado"];
+    if (item.flags.includes("state_unreadable")) return ["?", "Estado ilegible"];
+    return conditions[level(item)] || conditions.unknown;
   }
   function quantity(item) {
     const q = item.quantity;
@@ -130,121 +203,64 @@
   }
   function describe(item, parent) {
     return [nameOf(item), item.class, parent && nameOf(parent), location(item), size(item.span || item.size),
-      item.fits === false && "Fuera de rejilla", !item.known && "Clase desconocida", condition(item),
+      item.fits === false && "Fuera de rejilla", !item.known && "Clase desconocida", condition(item).join(" "),
       quantity(item) && "Cantidad " + quantity(item), liquid(item)].filter(Boolean).join(" · ");
   }
-  function stateText(item) {
-    const state = el("span", "condition", condition(item));
-    state.dataset.level = item.health?.explicit ? item.health.level : "unknown";
-    return state;
-  }
   function itemButton(item, cls, parent) {
-    const label = describe(item, parent);
-    const tile = button(cls, label);
-    tile.setAttribute("aria-haspopup", "dialog");
-    tile.title = label;
+    const canOpen = container(item);
+    const tile = button(cls, (canOpen ? "Abrir " : "") + describe(item, parent));
     tile.dataset.id = item.id;
-    tile.dataset.glyph = glyph(item);
-    if (!item.known) tile.classList.add("invdb-unknown");
+    tile.dataset.level = level(item);
+    if (!item.known || (cls === "tile" && !item.span)) {
+      tile.classList.add("invdb-unknown");
+      tile.append(el("b", "question", "?"));
+    } else tile.append(picture(item));
+    if (level(item) !== "unknown") tile.append(el("span", "dot"));
+    if (item.at.flip) tile.append(el("span", "turn", "↻"));
+    const q = item.quantity;
+    if (q) tile.append(el("span", "units", (q.approx ? "≈" : "") + numbers.format(q.value)));
+    if (canOpen) {
+      tile.setAttribute("aria-haspopup", "dialog");
+      tile.append(el("span", "chevron", "▼"));
+    }
+    const ratio = q?.max > 0 ? q.value / q.max : item.health?.explicit && item.health.value;
+    if (Number.isFinite(ratio)) {
+      const meter = el("span", "meter");
+      meter.style.setProperty("--invdb-fill", Math.min(1, Math.max(0, ratio)) * 100 + "%");
+      tile.append(meter);
+    }
     return tile;
   }
-  function openButton(item) {
-    const open = button("open", "Abrir " + nameOf(item));
-    open.dataset.id = item.id;
-    open.setAttribute("aria-haspopup", "dialog");
-    open.append("Abrir", icon("open"));
-    return open;
-  }
-  function row(item, parent) {
-    const line = el("div", "item");
-    const tile = itemButton(item, "entry", parent);
-    const info = el("span", "info");
-    info.append(el("strong", "name", nameOf(item)), stateText(item));
-    const amount = [quantity(item), liquid(item)].filter(Boolean).join(" · ");
-    if (amount) info.append(el("span", "amount", amount));
-    tile.append(icon(glyph(item)), info);
-    line.append(tile);
-    if (container(item)) line.append(openButton(item));
-    return line;
-  }
 
-  function socket(key, item, partial, parent, label = slotLabel(key)) {
+  function socket(key, item, partial, parent) {
     const cell = el("div", "socket");
     cell.dataset.slot = key.toLowerCase();
-    const tile = item ? itemButton(item, "equipped", parent) : el("div", "vacant");
-    tile.append(icon(item ? glyph(item) : key.toLowerCase()), el("span", "slot", label));
     if (item) {
-      tile.append(el("strong", "name", nameOf(item)));
-      if (key === "HND" || !container(item) || parent) tile.append(stateText(item));
-      if (quantity(item) || liquid(item)) tile.append(el("span", "amount", [quantity(item), liquid(item)].filter(Boolean).join(" · ")));
+      cell.append(itemButton(item, "equipped", parent));
     } else {
-      tile.title = key + (partial ? " · Sin confirmar" : " · Vacía");
-      tile.setAttribute("aria-label", tile.title);
+      const empty = el("span", "vacant");
+      empty.tabIndex = 0;
+      empty.setAttribute("role", "img");
+      empty.setAttribute("aria-label", slotLabel(key) + (partial ? " · Sin confirmar" : " · Vacía"));
+      empty.append(icon(key.toLowerCase()));
+      cell.append(empty);
     }
-    cell.append(tile);
-    if (item && container(item)) cell.append(openButton(item));
     return cell;
   }
 
-  function heading(key, text, count) {
-    const head = el("h3", "heading");
-    head.append(icon(key), text, el("span", "count", count));
-    return head;
-  }
-  // Anclajes en las coordenadas del SVG de la ficha, independientes del ancho de sus columnas.
-  function connectSlots(board) {
-    const figure = board.querySelector(".invdb-figure");
-    const matrix = figure.getScreenCTM()?.inverse();
-    if (!matrix || !figure.clientWidth) return;
-    const links = svg("g", { class: "invdb-links" });
-    slots.forEach(([, , x, y], i) => {
-      if (x == null) return;
-      const cell = board.children[i + 1];
-      const box = cell.getBoundingClientRect();
-      const edge = new DOMPoint(i % 2 ? box.left : box.right, box.top + box.height / 2);
-      if (cell.dataset.slot === "feet") { edge.x = box.left + box.width / 2; edge.y = box.top; }
-      const start = edge.matrixTransform(matrix);
-      const link = svg("g", { class: cell.querySelector("button") ? "invdb-attached" : "invdb-available" });
-      link.append(svg("line", { x1: start.x, y1: start.y, x2: x, y2: y }), svg("circle", { cx: x, cy: y, r: 2.8 }));
-      links.append(link);
-    });
-    figure.querySelector(".invdb-links")?.remove();
-    figure.append(links);
-  }
-  function equipment(roots, partial) {
-    const panel = el("section", "equipment");
-    const board = el("div", "board");
-    const person = svg("svg", { class: "invdb-figure", viewBox: "0 0 180 430", "aria-hidden": true });
-    person.append(svg("use", { href: "#loadout-survivor" }));
-    board.append(person);
-    const remaining = new Set(roots);
-    for (const [key] of slots) {
-      const item = roots.find(obj => slotOf(obj) === key.toLowerCase());
+  // Los accesorios no declarados y las ranuras de mods conservan su nombre y orden.
+  function sockets(keys, items, partial, parent) {
+    const remaining = new Set(items);
+    const strip = el("div", parent ? "sockets" : "board");
+    strip.setAttribute("role", "group");
+    strip.setAttribute("aria-label", parent ? "Accesorios de " + nameOf(parent) : "Ranuras de equipo");
+    for (const key of keys) {
+      const item = items.find(obj => slotOf(obj) === key.toLowerCase() && remaining.has(obj));
       remaining.delete(item);
-      board.append(socket(key, item, partial));
+      strip.append(socket(key, item, partial, parent));
     }
-    panel.append(heading("person", "Equipo", (roots.length - remaining.size) + " / " + slots.length), board);
-    if (remaining.size) {
-      const others = el("div", "sockets");
-      for (const item of remaining) {
-        const key = item.at.slot || "Sin ranura";
-        others.append(socket(key, item, partial, null, key));
-      }
-      panel.append(heading("grid", "Otras ranuras", remaining.size), others);
-    }
-    return panel;
-  }
-
-  function accessories(pack, children, partial) {
-    const remaining = new Set(children.filter(item => item.at.kind === "slot"));
-    const sockets = el("div", "sockets");
-    for (const key of pack.slots || []) {
-      const item = children.find(child => slotOf(child) === key.toLowerCase() && remaining.has(child));
-      remaining.delete(item);
-      sockets.append(socket(key, item, partial, pack));
-    }
-    for (const item of remaining) sockets.append(socket(item.at.slot, item, partial, pack));
-    return sockets;
+    for (const item of remaining) strip.append(socket(item.at.slot || "Sin ranura", item, partial, parent));
+    return strip;
   }
 
   function positive(n) { return Number.isSafeInteger(n) && n > 0; }
@@ -258,98 +274,140 @@
   }
   function place(item, pack) {
     const tile = itemButton(item, "tile", pack);
-    const { col, row, flip } = item.at;
-    const [w, h] = item.span || [];
-    tile.style.gridColumn = (col + 1) + (w ? " / span " + w : "");
-    tile.style.gridRow = (row + 1) + (h ? " / span " + h : "");
-    if (flip) tile.append(el("span", "turn", "↻"));
-    if (!item.known || !item.span) {
-      tile.classList.add("invdb-unknown");
-      tile.append(el("b", "question", "?"));
-    } else {
-      tile.append(icon(glyph(item)));
-      if (w >= 3 && h >= 2) tile.append(el("strong", "name", nameOf(item)));
-      if (w >= 3 && h >= 3) tile.append(stateText(item));
-      if (w === 1 && h >= 2 && item.quantity) tile.append(el("small", "units", numbers.format(item.quantity.value)));
-    }
-    tile.dataset.level = item.health?.explicit ? item.health.level : "unknown";
+    const { col, row } = item.at;
+    // El lector ya intercambió los ejes de size para construir span cuando flip es true.
+    const [w, h] = item.span || [1, 1];
+    tile.style.gridColumn = (col + 1) + " / span " + w;
+    tile.style.gridRow = (row + 1) + " / span " + h;
     return tile;
   }
 
-  // La lista junto a la rejilla conserva nombre, estado y controles incluso para una celda de 36 px.
-  function contents(doc, pack) {
+  // Unión de huellas por franjas. No reserva una matriz del tamaño de una rejilla de mod.
+  function capacity(grid, cargo) {
+    const boxes = cargo.map(({ at, span }) => {
+      const [w, h] = span || [1, 1];
+      return { x: at.col, right: at.col + w, y: at.row, bottom: at.row + h };
+    }).sort((a, b) => a.x - b.x);
+    const edges = [...new Set(boxes.flatMap(box => [box.y, box.bottom]))].sort((a, b) => a - b);
+    let used = 0;
+    for (let i = 1; i < edges.length; i++) {
+      let right = 0;
+      for (const box of boxes) {
+        if (box.y >= edges[i] || box.bottom < edges[i]) continue;
+        used += Math.max(0, box.right - Math.max(box.x, right)) * (edges[i] - edges[i - 1]);
+        right = Math.max(right, box.right);
+      }
+    }
+    // Si solo conocemos la celda de origen, la ocupación es una cota inferior.
+    const prefix = cargo.some(item => !item.span) ? "≥" : "";
+    return "(" + prefix + used + "/" + grid.w * grid.h + ")";
+  }
+
+  function contents(doc, pack, counter) {
     const body = el("div", "contents");
     const children = pack.children.map(index => doc.nodes[index]);
-    const sockets = accessories(pack, children, doc.status === "partial");
-    if (sockets.childElementCount) body.append(sockets);
+    const attached = children.filter(item => item.at.kind === "slot");
+    if (attached.length || pack.slots?.length) {
+      body.append(sockets(pack.slots || [], attached, doc.status === "partial", pack));
+    }
     const grid = pack.grid;
     const usable = grid && positive(grid.w) && positive(grid.h);
-    const surface = el("div", "surface");
-    const board = el("div", "grid");
-    const list = el("div", "list");
-    const outside = el("div", "outside");
+    const cargo = [], outside = [];
+    for (const child of children) {
+      if (child.at.kind !== "cargo") continue;
+      if (usable && fits(child, grid)) cargo.push(child);
+      else outside.push(child);
+    }
+    counter.textContent = usable ? capacity(grid, cargo) : "";
     if (usable) {
+      const board = el("div", "grid");
       board.setAttribute("role", "group");
-      board.setAttribute("aria-label", nameOf(pack) + " · " + size([grid.w, grid.h]));
+      board.setAttribute("aria-label", nameOf(pack) + " · " + size([grid.w, grid.h]) + " " + counter.textContent);
       board.style.setProperty("--invdb-cols", grid.w);
       board.style.setProperty("--invdb-rows", grid.h);
+      for (const child of cargo) board.append(place(child, pack));
+      const scroll = el("div", "scroll");
+      scroll.append(board);
+      body.append(scroll);
       if (grid.source === "inferred") {
         board.classList.add("invdb-inferred");
         body.append(el("span", "estimate", "Tamaño mínimo estimado"));
       }
-      const scroll = el("div", "scroll");
-      scroll.append(board);
-      surface.append(scroll);
-      body.append(surface);
     }
     if (pack.flags.includes("cargo_ambiguous")) body.append(el("span", "estimate", "Rejilla ambigua según config"));
-    for (const child of children) {
-      if (child.at.kind !== "cargo") continue;
-      if (!usable || !fits(child, grid)) outside.append(row(child, pack));
-      else {
-        board.append(place(child, pack));
-        list.append(row(child, pack));
-      }
-    }
-    if (list.childElementCount) surface.append(list);
-    if (outside.childElementCount) {
+    if (outside.length) {
+      const tray = el("div", "outside");
       const title = el("strong", "outside-title", "Fuera de rejilla");
       title.prepend(icon("alert"));
-      outside.prepend(title);
-      body.append(outside);
+      tray.append(title);
+      for (const item of outside) tray.append(itemButton(item, "entry", pack));
+      body.append(tray);
     }
     return body;
   }
-  function packHeading(item) {
-    const head = el("div", "pack-head");
-    head.title = describe(item);
-    const name = el("h4", "pack-name", nameOf(item));
-    name.prepend(icon(glyph(item)));
-    head.append(name);
-    if (item.grid) head.append(el("span", "dimensions", size([item.grid.w, item.grid.h])));
-    return head;
+  function packHeading(item, trail = "") {
+    const title = el("h4", "pack-title");
+    if (trail) title.append(el("span", "crumb", trail));
+    title.append(el("span", "pack-name", nameOf(item)), el("span", "capacity"));
+    return title;
   }
-  function layout(doc) {
+  function character(doc, held) {
+    const column = el("section", "character");
+    const person = svg("svg", { class: "invdb-figure", viewBox: "0 0 180 430", "aria-hidden": true });
+    person.append(svg("use", { href: "#loadout-survivor" }));
+    const hands = el("div", "hands");
+    hands.append(el("h3", "heading", "Manos"));
+    if (held) {
+      const head = packHeading(held);
+      hands.append(head, itemButton(held, "held"));
+      if (container(held)) hands.append(contents(doc, held, head.querySelector(".invdb-capacity")));
+    } else {
+      const empty = el("div", "unheld");
+      empty.setAttribute("role", "img");
+      empty.setAttribute("aria-label", doc.status === "partial" ? "Manos sin confirmar" : "Manos vacías");
+      hands.append(empty);
+    }
+    const quick = el("div", "quick");
+    quick.setAttribute("aria-hidden", "true");
+    for (let i = 1; i <= 7; i++) quick.append(el("span", "key", i));
+    column.append(person, hands, quick);
+    return column;
+  }
+  function fold(section, control, closed) {
+    section.hidden = closed;
+    control.setAttribute("aria-expanded", String(!closed));
+    control.querySelector(".invdb-chevron").textContent = closed ? "▲" : "▼";
+  }
+  function layout(doc, collapsed) {
     const roots = doc.roots.map(i => doc.nodes[i]);
+    const held = roots.find(item => slotOf(item) === "hnd");
+    const equipment = roots.filter(item => item !== held);
+    const keys = slots.map(([key]) => key);
+    const rank = new Map(keys.map((key, i) => [key.toLowerCase(), i]));
+    const order = item => rank.get(slotOf(item)) ?? keys.length;
+    equipment.sort((a, b) => order(a) - order(b));
     const panels = el("div", "layout");
     const cargo = el("section", "cargo");
-    const rank = item => {
-      const index = order.indexOf(slotOf(item));
-      return index < 0 ? order.length : index;
-    };
-    const packs = roots.filter(container).sort((a, b) => rank(a) - rank(b));
-    cargo.append(heading("grid", "Contenedores", packs.length));
-    for (const item of packs) {
+    const board = sockets(keys, equipment, doc.status === "partial");
+    const packs = el("div", "packs");
+    const controls = new Map([...board.querySelectorAll("button")].map(b => [b.dataset.id, b]));
+    for (const item of equipment.filter(container)) {
       const section = el("section", "pack");
-      const head = packHeading(item);
-      head.append(openButton(item));
-      const meta = el("div", "meta");
-      meta.append(slotLabel(item.at.slot || "Sin ranura"), stateText(item));
-      section.append(head, meta, contents(doc, item));
-      cargo.append(section);
+      section.dataset.pack = item.id;
+      const head = el("div", "pack-head");
+      const title = packHeading(item);
+      const dismiss = button("fold", "Plegar " + nameOf(item));
+      dismiss.append(icon("close"));
+      head.append(picture(item), title, dismiss);
+      section.append(head, contents(doc, item, title.querySelector(".invdb-capacity")));
+      const control = controls.get(item.id);
+      control.setAttribute("aria-description", "Clic o espacio para plegar o desplegar. Doble clic o Enter para abrir.");
+      fold(section, control, collapsed.has(item.id));
+      packs.append(section);
     }
-    if (!packs.length) cargo.append(el("p", "muted", "Sin contenedores equipados."));
-    panels.append(equipment(roots, doc.status === "partial"), cargo);
+    if (!packs.childElementCount) packs.append(el("p", "muted", "Sin contenedores equipados."));
+    cargo.append(el("h3", "heading", "Equipo"), board, packs);
+    panels.append(character(doc, held), cargo);
     return panels;
   }
 
@@ -428,7 +486,8 @@
     dismiss.append(icon("close"));
     dismiss.title = "Cerrar (Esc)";
     dismiss.onclick = back.onclick = () => close(win);
-    bar.append(back, win.crumb, dismiss);
+    win.summary = el("div", "summary");
+    bar.append(back, win.summary, dismiss);
     dialog.append(bar, win.panel);
     dialog.addEventListener("focusin", () => bringForward(win));
     dialog.addEventListener("pointerdown", () => bringForward(win));
@@ -444,13 +503,69 @@
       if (bar.hasPointerCapture(event.pointerId)) position(win, event.clientX - offset[0], event.clientY - offset[1]);
     };
   }
-  function itemDetails(item) {
-    const detail = el("div", "detail");
-    const description = el("div", "info");
-    description.append(stateText(item), el("span", "amount", [quantity(item), liquid(item)].filter(Boolean).join(" · ")),
-      el("span", "muted", location(item) + " · " + size(item.span || item.size)), el("code", "class", item.class));
-    detail.append(icon(glyph(item)), description);
-    return detail;
+  // Un único tooltip por ficha, también para los objetos de las ventanas.
+  function tooltips(wrapper, byId, signal) {
+    const tip = el("div", "tip");
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    wrapper.append(tip);
+    let anchor;
+    function hide() {
+      anchor = null;
+      tip.hidden = true;
+    }
+    function positionTip() {
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      const bounds = anchor.closest(".invdb-packs, .invdb-panel, .invdb-board")?.getBoundingClientRect();
+      if (!anchor.isConnected || !r.width || r.bottom <= Math.max(0, bounds?.top ?? 0) ||
+          r.top >= Math.min(innerHeight, bounds?.bottom ?? innerHeight)) return hide();
+      // En ventanas pequeñas dejar visible la rejilla completa junto al tooltip.
+      const grid = anchor.closest(".invdb-window .invdb-grid")?.getBoundingClientRect();
+      const limit = innerWidth - tip.offsetWidth - 8;
+      const x = grid && grid.right + 8 <= limit ? grid.right + 8 : Math.min(limit, r.right + 8);
+      let y = r.top + r.height / 2;
+      if (grid && grid.right + 8 > limit && grid.bottom + tip.offsetHeight + 6 < innerHeight) y = grid.bottom + 6;
+      else if (x < r.right && x + tip.offsetWidth > r.left) y = r.bottom + 6;
+      if (y + tip.offsetHeight > innerHeight - 8) y = r.top - tip.offsetHeight - 6;
+      tip.style.left = Math.max(8, x) + "px";
+      tip.style.top = Math.max(8, y) + "px";
+    }
+    function show(control) {
+      if (!control) return hide();
+      if (control === anchor) return;
+      anchor = control;
+      const item = byId.get(control.dataset.id);
+      if (!item) {
+        tip.replaceChildren(el("span", "tip-slot", control.getAttribute("aria-label")));
+      } else {
+        const head = el("div", "tip-head");
+        head.dataset.level = level(item);
+        const state = level(item) === "worn" ? "Buen estado" : condition(item)[1];
+        head.append(el("span", "dot"), el("strong", "name", nameOf(item)), el("span", "condition", state));
+        const body = el("div", "tip-body");
+        const info = el("div", "info");
+        info.append(el("code", "class", item.class));
+        const amount = [quantity(item), liquid(item)].filter(Boolean).join(" · ");
+        if (amount) info.append(el("span", "amount", amount));
+        const place = item.at.kind === "slot" ? slotLabel(item.at.slot) : location(item);
+        info.append(el("span", "muted", place + " · " + size(item.span || item.size)));
+        if (!item.known) info.append(el("span", "estimate", "Clase desconocida"));
+        body.append(picture(item), info);
+        tip.replaceChildren(head, body);
+      }
+      tip.hidden = false;
+      positionTip();
+    }
+    const selector = "button[data-id], .invdb-vacant";
+    for (const type of ["focusin", "pointerover"]) {
+      wrapper.addEventListener(type, event => show(event.target.closest(selector)), { signal });
+    }
+    wrapper.addEventListener("pointerleave", hide, { signal });
+    wrapper.addEventListener("focusout", hide, { signal });
+    window.addEventListener("resize", positionTip, { signal });
+    window.addEventListener("scroll", positionTip, { capture: true, signal });
+    return { show, hide, tip };
   }
 
   function mount(node, steam, fetchJson) {
@@ -474,10 +589,9 @@
     wrapper.append(main);
     node.replaceChildren(wrapper);
     const windows = new Map(), byId = new Map(), parent = new Map();
-    const observer = new ResizeObserver(entries => {
-      for (const entry of entries) if (entry.target.isConnected) connectSlots(entry.target);
-    });
-    let doc, loading = false, poll;
+    const tips = tooltips(wrapper, byId, signal);
+    const collapsed = new Set();
+    let doc, loading = false, poll, foldTimer;
 
     function announce(text) {
       notice.textContent = text;
@@ -492,25 +606,32 @@
     }
     function draw(win) {
       const item = byId.get(win.id);
-      const path = pathTo(win.id).map(id => nameOf(byId.get(id))).join(" › ");
-      win.crumb.textContent = win.crumb.title = path;
+      const names = pathTo(win.id).map(id => nameOf(byId.get(id)));
+      const path = names.join(" › ");
+      const head = packHeading(item, names.slice(0, -1).join(" › "));
+      win.summary.replaceChildren(picture(item), head);
       win.element.setAttribute("aria-label", path);
-      win.panel.replaceChildren(packHeading(item), container(item) ? contents(doc, item) : itemDetails(item));
+      win.summary.title = path;
+      win.panel.replaceChildren(contents(doc, item, head.querySelector(".invdb-capacity")));
       position(win);
     }
 
-    // Conservar la acción concreta (baldosa o «Abrir») aunque cambien los índices del documento.
+    // Restaurar el control de origen aunque cambien los índices del documento.
     function target(control) {
       if (!control || !wrapper.contains(control)) return null;
       const owner = control.closest(".invdb-window");
       return { owner: owner?.dataset.window, id: control.dataset.id, cls: control.classList[0],
-        cargo: !!control.closest(".invdb-cargo") };
+        pack: control.closest(".invdb-pack")?.dataset.pack, slot: control.closest(".invdb-socket")?.dataset.slot };
     }
     function restore(ref) {
       if (!ref) return;
       const scope = ref.owner ? windows.get(ref.owner)?.element : main;
       const candidates = scope?.querySelectorAll("." + CSS.escape(ref.cls)) || [];
-      const control = [...candidates].find(el => el.dataset.id === ref.id && !!el.closest(".invdb-cargo") === ref.cargo);
+      let control = [...candidates].find(el => el.dataset.id === ref.id &&
+        el.closest(".invdb-pack")?.dataset.pack === ref.pack && el.closest(".invdb-socket")?.dataset.slot === ref.slot);
+      if (control?.closest(".invdb-pack[hidden]")) {
+        control = body.querySelector('.invdb-board [data-id="' + CSS.escape(ref.pack) + '"]');
+      }
       const top = stack.at(-1);
       const fallback = top && wrapper.contains(top.element) ? top.element : title;
       (control || fallback).focus({ preventScroll: true });
@@ -524,6 +645,7 @@
       if (win.element.contains(notice)) announce(notice.textContent);
     }
     function close(win) {
+      tips.hide();
       for (const other of windows.values()) {
         if (pathTo(other.id).includes(win.id)) remove(other);
       }
@@ -534,7 +656,7 @@
       let win = windows.get(id);
       if (!win) {
         const previous = stack.at(-1);
-        win = { id, element: el("section", "window"), crumb: el("strong", "crumb"), panel: el("div", "panel") };
+        win = { id, element: el("section", "window"), panel: el("div", "panel") };
         if (previous && !mobile.matches) {
           win.x = previous.x + 24;
           win.y = previous.y + 24;
@@ -552,18 +674,58 @@
       (first || win.element).focus({ preventScroll: true });
     }
 
+    function toggle(control) {
+      const id = control.dataset.id;
+      const section = body.querySelector('[data-pack="' + CSS.escape(id) + '"]');
+      const closed = !section.hidden;
+      if (closed) collapsed.add(id);
+      else collapsed.delete(id);
+      fold(section, control, closed);
+    }
     function activate(event) {
+      if (event.repeat) return;
+      const dismiss = event.target.closest(".invdb-fold");
+      if (dismiss && event.type === "click") {
+        const id = dismiss.closest(".invdb-pack").dataset.pack;
+        const button = body.querySelector('.invdb-board [data-id="' + CSS.escape(id) + '"]');
+        toggle(button);
+        button.focus({ preventScroll: true });
+        return;
+      }
       const control = event.target.closest("button[data-id]");
-      if (!control || event.repeat) return;
-      if (event.type === "keydown" && event.key !== "Enter") return;
-      if (event.type === "click" && event.detail && event.pointerType !== "touch" && !control.matches(".invdb-open")) return;
+      if (!control) return;
+      const inStrip = control.hasAttribute("aria-expanded");
+      if (event.type === "keydown" && event.key !== "Enter" && !(inStrip && event.key === " ")) return;
       event.preventDefault();
+      if (!container(byId.get(control.dataset.id))) {
+        tips.show(control);
+        return;
+      }
+      if (inStrip && (event.key === " " || (event.pointerType === "touch" && collapsed.has(control.dataset.id)))) {
+        toggle(control);
+        return;
+      }
+      if (event.type === "click" && event.detail && event.pointerType !== "touch") {
+        // La tira distingue el clic de plegado del doble clic para abrir una ventana.
+        if (inStrip) {
+          clearTimeout(foldTimer);
+          if (event.detail === 1) foldTimer = setTimeout(() => toggle(control), 260);
+        }
+        return;
+      }
+      clearTimeout(foldTimer);
+      tips.hide();
       open(control);
     }
     for (const type of ["click", "dblclick", "keydown"]) wrapper.addEventListener(type, activate, { signal });
     document.addEventListener("keydown", event => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       const win = stack.at(-1);
+      if (!win && !tips.tip.hidden && wrapper.contains(event.target)) {
+        event.preventDefault();
+        tips.hide();
+        return;
+      }
       const origin = event.target instanceof Element ? event.target : document.activeElement;
       if (!win || !wrapper.contains(win.element) || win.element.closest("dialog") !== origin?.closest("dialog")) return;
       event.preventDefault(); // La ficha puede ser un <dialog> modal del panel.
@@ -589,13 +751,17 @@
       stamp(time, doc);
       source.hidden = !doc.roots.length;
       const available = doc.status === "ok" || doc.status === "partial";
-      observer.disconnect();
-      body.replaceChildren(warnings(doc), available && doc.roots.length ? layout(doc) : emptyState(doc));
-      const board = body.querySelector(".invdb-board");
-      if (board) observer.observe(board);
+      clearTimeout(foldTimer);
+      tips.hide();
+      for (const id of collapsed) if (!byId.has(id) || !container(byId.get(id))) collapsed.delete(id);
+      const scroll = body.querySelector(".invdb-packs")?.scrollTop || 0;
+      const slotScroll = body.querySelector(".invdb-board")?.scrollTop || 0;
+      body.replaceChildren(warnings(doc), available && doc.roots.length ? layout(doc, collapsed) : emptyState(doc));
+      if (scroll) body.querySelector(".invdb-packs")?.scrollTo(0, scroll);
+      if (slotScroll) body.querySelector(".invdb-board")?.scrollTo(0, slotScroll);
       const removed = [];
       for (const win of [...windows.values()].reverse()) {
-        if (available && byId.has(win.id)) draw(win);
+        if (available && byId.has(win.id) && container(byId.get(win.id))) draw(win);
         else {
           removed.push(win.element.querySelector(".invdb-pack-name").textContent);
           if (focus?.owner === win.id) focus = win.opener;
@@ -643,7 +809,7 @@
       controller.abort();
       clearInterval(timer);
       clearTimeout(poll);
-      observer.disconnect();
+      clearTimeout(foldTimer);
       for (const win of windows.values()) remove(win);
       wrapper.remove();
     });

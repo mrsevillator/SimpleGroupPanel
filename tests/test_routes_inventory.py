@@ -38,6 +38,8 @@ EXPECTED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/login"),
     ("GET", "/static/app.css"),
     ("GET", "/static/app.js"),
+    ("GET", "/static/chatty.css"),
+    ("GET", "/static/chatty.js"),
     ("GET", "/static/favicon.svg"),
     ("GET", "/static/login.css"),
     ("POST", "/api/bans/guid/{guid}/remove"),
@@ -158,6 +160,8 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/login"),
     ("GET", "/static/app.css"),
     ("GET", "/static/app.js"),
+    ("GET", "/static/chatty.css"),
+    ("GET", "/static/chatty.js"),
     ("GET", "/static/favicon.svg"),
     ("GET", "/static/login.css"),
     ("POST", "/agent/v1/results"),
@@ -213,7 +217,7 @@ def test_app_registers_exactly_the_v2_and_v3_routes(tmp_path: Path):
 
     # Listas ordenadas, no conjuntos: una ruta repetida o una de más/de menos falla aquí.
     assert sorted(actual) == sorted(EXPECTED_ROUTES + V3_ROUTES)
-    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 29 + 21
+    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 31 + 21
 
 
 def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
@@ -227,7 +231,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 96
+    assert len(actual) == len(CENTRAL_ROUTES) == 98
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

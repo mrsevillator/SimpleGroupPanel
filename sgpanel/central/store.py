@@ -16,10 +16,12 @@ los lee nunca (contrato, «Roles»).
 
 from __future__ import annotations
 
+import base64
 import copy
 import datetime as dt
 import hashlib
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -73,6 +75,55 @@ CREATE INDEX IF NOT EXISTS idx_agent_incidents_server ON agent_incidents(server_
 SNAPSHOT_COLUMNS = (
     "server_id, agent_id, agent_version, seq, sent_at, received_at, state, map, events_cursor"
 )
+
+#: Tope de una página de eventos (`limit` mayor se recorta, no da error).
+# Tope por página: la tarjeta del mapa pide 5000 (capacidad del anillo de 1.x).
+MAX_EVENT_PAGE = 5000
+
+#: Campos del evento en los que busca `q` (el contrato excluye `raw` y `uid`).
+SEARCH_FIELDS: tuple[str, ...] = ("name", "steam64", "text")
+
+#: Longitud máxima de `q` (más largo -> 400, contrato v2.2).
+MAX_EVENT_QUERY = 100
+
+#: Versión del cursor opaco de `before` (`v1:<at>:<id>` en base64url).
+_BEFORE_VERSION = "v1"
+
+
+def encode_before(at: float, event_id: int) -> str:
+    """Cursor opaco de paginación hacia atrás para el evento `(at, id)`.
+
+    Base64url de `v1:<at>:<id>`: el cliente no lo interpreta, solo lo reenvía
+    en `before`. `at` va con `repr` (ida y vuelta exacta del `float`) e `id`
+    desempata los eventos del mismo segundo (el `id` es el rowid de la tabla).
+    """
+    raw = f"{_BEFORE_VERSION}:{float(at)!r}:{int(event_id)}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_before(cursor: str) -> tuple[float, int]:
+    """`encode_before` al revés. `ValueError` si el cursor no es válido."""
+    text = str(cursor or "").strip()
+    if not text:
+        raise ValueError("cursor vacío")
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8")
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise ValueError("cursor que no es base64url") from exc
+    version, sep, rest = raw.partition(":")
+    if not sep or version != _BEFORE_VERSION:
+        raise ValueError("cursor de otra versión")
+    at_text, sep2, id_text = rest.rpartition(":")
+    if not sep2:
+        raise ValueError("cursor incompleto")
+    try:
+        at = float(at_text)
+        event_id = int(id_text)
+    except ValueError as exc:
+        raise ValueError("cursor ilegible") from exc
+    if not math.isfinite(at) or event_id < 0:
+        raise ValueError("cursor fuera de rango")
+    return at, event_id
 
 
 def init_db(db_path: str | Path) -> None:
@@ -342,19 +393,60 @@ class Store:
         server_id: str,
         *,
         since: float | None = None,
+        until: float | None = None,
         limit: int = 200,
         category: str | None = None,
+        categories: Iterable[str] | None = None,
+        q: str | None = None,
+        steam64: str | None = None,
+        before: str | None = None,
     ) -> dict[str, Any]:
-        """JSON de `GET /api/servers/{id}/server-events` (misma forma que en 1.x)."""
-        size = max(0, int(limit))
+        """JSON de `GET /api/servers/{id}/server-events` (misma forma que en 1.x).
+
+        Sin los argumentos nuevos el cuerpo es el de siempre (`events` y
+        `categories` idénticos) más `matched` y `next_before`. Filtros, todos
+        opcionales y combinables: `since`/`until` por `at`, `category` o
+        `categories` (lista), `steam64` exacto y `q` como subcadena sin
+        distinguir mayúsculas sobre `SEARCH_FIELDS` (nunca `raw` ni `uid`).
+
+        `matched` cuenta **todos** los que cumplen los filtros (no la página) y
+        `next_before` es el cursor de `before` del último evento de la página
+        cuando quedan más, o `None`. La paginación va por `(at, id)`: estable
+        con varios eventos en el mismo segundo.
+        """
+        size = max(0, min(int(limit), MAX_EVENT_PAGE))
         clauses = ["server_id = ?"]
         params: list[Any] = [server_id]
         if since is not None:
             clauses.append("at >= ?")
             params.append(float(since))
+        if until is not None:
+            clauses.append("at <= ?")
+            params.append(float(until))
+        selected = [str(name) for name in (categories or ()) if str(name)]
         if category:
-            clauses.append("category = ?")
-            params.append(str(category))
+            selected = [str(category)]
+        if selected:
+            clauses.append(f"category IN ({', '.join('?' * len(selected))})")
+            params.extend(selected)
+        if steam64:
+            clauses.append("json_extract(payload, '$.steam64') = ?")
+            params.append(str(steam64))
+        if q:
+            # `lower` de SQLite solo pliega A-Z (sin acentos): basta para el
+            # contrato y evita una función de Python por fila (100 000 filas).
+            search = " OR ".join(
+                f"instr(lower(coalesce(json_extract(payload, '$.{field}'), '')), lower(?)) > 0"
+                for field in SEARCH_FIELDS
+            )
+            clauses.append(f"({search})")
+            params.extend([str(q)] * len(SEARCH_FIELDS))
+        paged = list(clauses)
+        paged_params = list(params)
+        if before:
+            at, event_id = decode_before(before)
+            paged.append("(at < ? OR (at = ? AND id < ?))")
+            paged_params.extend([at, at, event_id])
         conn = audit.connect(self.db_path)
         try:
             counts = {
@@ -365,18 +457,36 @@ class Store:
                     (server_id,),
                 ).fetchall()
             }
+            matched = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS total FROM server_events WHERE {' AND '.join(clauses)}",
+                    params,
+                ).fetchone()["total"]
+                or 0
+            )
             rows = conn.execute(
-                "SELECT payload FROM server_events "
-                f"WHERE {' AND '.join(clauses)} ORDER BY at DESC, id DESC LIMIT ?",
-                (*params, size),
+                "SELECT payload, at, id FROM server_events "
+                f"WHERE {' AND '.join(paged)} ORDER BY at DESC, id DESC LIMIT ?",
+                (*paged_params, size + 1),
             ).fetchall()
         finally:
             conn.close()
+        next_before = None
+        if len(rows) > size:
+            if size > 0:
+                last = rows[size - 1]
+                next_before = encode_before(float(last["at"]), int(last["id"]))
+            rows = rows[:size]
         events = [_loads(row["payload"], {}) for row in rows]
-        categories = {name: counts.get(name, 0) for name in CATEGORIES}
+        categories_counts = {name: counts.get(name, 0) for name in CATEGORIES}
         for name, total in counts.items():
-            categories.setdefault(name, total)
-        return {"events": events, "categories": categories}
+            categories_counts.setdefault(name, total)
+        return {
+            "events": events,
+            "categories": categories_counts,
+            "matched": matched,
+            "next_before": next_before,
+        }
 
     def server_events_count(self, server_id: str) -> int:
         conn = audit.connect(self.db_path)

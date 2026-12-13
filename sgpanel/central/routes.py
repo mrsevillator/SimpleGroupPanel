@@ -51,6 +51,7 @@ from .commands import (
 )
 # El mismo formato ISO 8601 UTC con `Z` que `last_snapshot_at` (una sola regla).
 from .store import _iso as snapshot_iso
+from .store import MAX_EVENT_QUERY, decode_before
 from .inventory import REFRESH_INTERVAL_SECONDS
 
 router = APIRouter()
@@ -1663,25 +1664,69 @@ async def api_server_events(
     server_id: str,
     request: Request,
     since: float | None = None,
+    until: float | None = None,
     limit: int = 200,
     category: str | None = None,
+    categories: str | None = None,
+    q: str | None = None,
+    steam64: str | None = None,
+    before: str | None = None,
     principal: Principal = Depends(require_perm("map.view")),
 ) -> JSONResponse:
+    """Eventos del servidor, con búsqueda, filtros y paginación (BRIEF v2.2).
+
+    Los parámetros nuevos son opcionales: sin ellos la página es la de 1.x y el
+    mapa sigue leyendo la misma ruta. `q` busca sin distinguir mayúsculas en
+    `name`, `steam64` y `text` (nunca en `raw` ni `uid`); `before` es el cursor
+    opaco que devuelve `next_before` en la respuesta anterior.
+    """
+
+    def invalid(message: str) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": message}, status_code=400)
+
     server = _server_or_404(request, server_id)
+    needle = (q or "").strip()
+    if len(needle) > MAX_EVENT_QUERY:
+        return invalid(f"q no puede pasar de {MAX_EVENT_QUERY} caracteres")
+    needle = needle or None
+    exact_steam = ""
+    if steam64 is not None and steam64.strip():
+        exact_steam = steam64.strip()
+        if not STEAM64_RE.fullmatch(exact_steam):
+            return invalid(f"steam64 inválido: {exact_steam!r}")
     selected = (category or "").strip().lower() or None
-    if selected is not None and selected not in CATEGORIES:
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": f"categoría desconocida: {selected!r} "
-                f"(usa {', '.join(CATEGORIES)})",
-            },
-            status_code=400,
+    listed = (categories or "").strip()
+    names = [item.strip().lower() for item in listed.split(",")] if listed else []
+    names = [item for item in names if item]
+    if selected is not None and names:
+        return invalid("usa category o categories, no las dos")
+    if selected is not None:
+        names = [selected]
+    unknown = [name for name in names if name not in CATEGORIES]
+    if unknown:
+        return invalid(
+            f"categoría desconocida: {unknown[0]!r} (usa {', '.join(CATEGORIES)})"
         )
+    cursor = (before or "").strip()
+    if cursor:
+        try:
+            decode_before(cursor)
+        except ValueError:
+            return invalid("before no es un cursor válido")
+    else:
+        cursor = ""
     if limit < 0:
-        return JSONResponse({"ok": False, "error": "limit no puede ser negativo"}, status_code=400)
+        return invalid("limit no puede ser negativo")
     body = _central(request).store.events(
-        server.id, since=since, limit=limit, category=selected
+        server.id,
+        since=since,
+        until=until,
+        limit=limit,
+        category=None,
+        categories=names,
+        q=needle,
+        steam64=exact_steam or None,
+        before=cursor or None,
     )
     return JSONResponse(body)
 

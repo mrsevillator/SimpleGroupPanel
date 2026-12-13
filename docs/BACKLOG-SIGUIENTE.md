@@ -140,6 +140,11 @@ Pedido por el dueño el 2026-12-13. Va después de cerrar y enseñar el inventar
 6. **Alerta nueva:** avisa cuando el nick actual o un nick pasado de Steam de un jugador conectado coincide
    con alguien que está viendo un stream en directo.
 
+Requisito del dueño: hay que saber quién entra a ver el stream, no solo quién escribe en el chat. Con
+leer el chat no basta.
+
+Forma de trabajo: el plan lo decide un council al empezar; implementa DeepSeek y revisa Sol.
+
 Sin decidir todavía: plataformas (¿solo Twitch o también Kick o YouTube?), cómo se obtiene la lista de
 espectadores (Twitch solo da la lista completa con un token de moderador del canal; hay que comprobarlo)
 y cómo se comparan los nicks (exacto o aproximado).

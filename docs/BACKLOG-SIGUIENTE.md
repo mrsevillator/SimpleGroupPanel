@@ -148,3 +148,16 @@ Forma de trabajo: el plan lo decide un council al empezar; implementa DeepSeek y
 Sin decidir todavía: plataformas (¿solo Twitch o también Kick o YouTube?), cómo se obtiene la lista de
 espectadores (Twitch solo da la lista completa con un token de moderador del canal; hay que comprobarlo)
 y cómo se comparan los nicks (exacto o aproximado).
+
+## Pedido el 2026-12-13, tras la alpha.7
+
+1. **Perfil del jugador: nombres pasados.**
+   - Los nombres que CFTools guarda en sus «traces»: nombre de jugador y nombre de perfil, con número de usos,
+     primer y último uso y servidor. Hay que comprobar qué ruta de la Data API los da; la v2 `player` trae
+     `omega.name_history`, pero solo del servidor propio.
+   - Los nombres pasados de Steam. La Web API oficial no da historial; hay que ver qué fuente vale y,
+     si no hay ninguna fiable, quedarse con los que el panel haya visto él mismo.
+2. **Tareas pendientes por servidor:** un botón debajo de Ranking en cada servidor, que abre un kanban propio
+   de ese servidor. Se crean tareas, todos pueden comentarlas y adjuntar capturas, y se mueven entre columnas.
+3. **Chat:** dos pestañas, una de chat entre administradores sin IA y otra con NexoBot, y un buscador en el
+   chat.

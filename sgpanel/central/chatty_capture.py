@@ -492,22 +492,32 @@ class ChattyService:
         """Devuelve un lote a la **cabeza** de la cola sin pasar de `MAX_PENDING`.
 
         Si no cabe, se descartan antes los JOIN/PART (el 353 de la próxima
-        entrada los reconstruye) y, si aun así sobra, lo más viejo. Devuelve
-        cuántas filas se descartaron.
+        entrada los reconstruye) y, si aun así sobra, lo más viejo. Se hace en
+        **una** pasada lineal y con el lock tomado el mínimo tiempo posible: con
+        la cola llena, el hilo de IRC está esperando para encolar (REVIEW-R2).
+        Devuelve cuántas filas se descartaron.
         """
         if not rows:
             return 0
-        dropped = 0
         with self._lock:
-            self._pending[:0] = rows
-            while len(self._pending) > MAX_PENDING:
-                for index, item in enumerate(self._pending):
-                    if item.get("kind") in ("join", "part"):
-                        self._pending.pop(index)
-                        break
-                else:
-                    self._pending.pop(0)
-                dropped += 1
+            merged = deque(rows)
+            merged.extend(self._pending)
+            excess = len(merged) - MAX_PENDING
+            dropped = max(0, excess)
+            if excess > 0:
+                kept: deque[dict[str, Any]] = deque()
+                removed = 0
+                for item in merged:
+                    if removed < excess and item.get("kind") in ("join", "part"):
+                        removed += 1
+                        continue
+                    kept.append(item)
+                # Lo que no se pudo tirar por JOIN/PART se tira por el principio
+                # (lo más viejo del lote devuelto y de la cola).
+                for _ in range(excess - removed):
+                    kept.popleft()
+                merged = kept
+            self._pending = list(merged)
             self._drop_count += dropped
         return dropped
 
@@ -575,6 +585,11 @@ class ChattyService:
         fuera de `_irc_loop` y dejar el panel sin captura IRC: la reconexión ya
         está programada cuando se lee la lista de presencias, y ese error se
         queda aquí.
+
+        Quedan pendientes de confirmar las presencias de IRC y también las de
+        Helix de un canal que ya **no** está en modo `helix`: tras un 403 no hay
+        sondeo que las cierre y, si no se marcan, siguen abiertas para siempre
+        (REVIEW-R2, sonda g).
         """
         self._close_irc()
         with self._lock:
@@ -588,11 +603,22 @@ class ChattyService:
         except sqlite3.Error:
             logger.exception("Chatty: no se pudieron marcar las presencias pendientes")
             return
+        # Los canales que siguen en modo `helix` no se tocan: su lista es la
+        # verdad y la ausencia en dos sondeos ya los cierra.
+        helix_kept: set[int] = set()
+        for row in rows:
+            if "helix" not in str(row.get("sources") or ""):
+                continue
+            channel_id = int(row["channel_id"])
+            if channel_id in helix_kept:
+                continue
+            if self.mode_of(channel_id) == "helix":
+                helix_kept.add(channel_id)
         with self._lock:
             # Las presencias de IRC quedan «pendientes de confirmar»: si el 353
             # nuevo no las trae, se cierran a los 10 min.
             for row in rows:
-                if "helix" in str(row.get("sources") or ""):
+                if int(row["channel_id"]) in helix_kept:
                     continue
                 self._unconfirmed[(int(row["channel_id"]), str(row["user_login"]))] = now
 
@@ -606,9 +632,12 @@ class ChattyService:
             return
         # Las credenciales cambiaron (se autorizó, se borró o se rotó una
         # cuenta): la conexión actual usa otra identidad, así que se reconecta
-        # ya, para mandar `PASS` o para dejar de usarla.
+        # ya, para mandar `PASS` o para dejar de usarla. Lo que ya esté en el
+        # socket se procesa antes de cerrarlo: son mensajes recibidos que no
+        # pueden perderse por la reconexión.
         if self._accounts_generation() != self._irc_generation:
-            logger.info("Chatty: cambiaron las credenciales de IRC, se reconecta")
+            logger.info("Chatty: cambió la identidad de IRC, se reconecta")
+            self._drain_irc(now)
             self._schedule_reconnect(now)
             self._next_connect = now
             return
@@ -633,6 +662,29 @@ class ChattyService:
             logger.warning("Chatty: 180 s sin datos, se reconecta")
             self._schedule_reconnect(now)
         self._pump_joins(now)
+
+    def _drain_irc(self, now: float) -> None:
+        """Procesa lo que ya llegó al socket antes de cerrarlo.
+
+        Se usa al reconectar por un cambio de identidad: los mensajes que el
+        servidor ya entregó están en el socket y no pueden perderse por la
+        reconexión (REVIEW-R2, P1). Si la conexión se rompe a mitad, se deja.
+        """
+        conn = self._irc
+        if conn is None:
+            return
+        for _ in range(2000):
+            try:
+                line = conn.read(0.0)
+            except OSError:
+                break
+            if line is None:
+                break
+            self._last_rx = now
+            self.handle_line(line, now)
+            if self._irc is not conn:
+                # Una línea (p. ej. RECONNECT) ya cerró la conexión.
+                break
 
     def _send(self, line: str) -> None:
         conn = self._irc
@@ -1138,6 +1190,18 @@ class ChattyService:
         if applied is None:
             logger.info("Chatty: se descarta Get Chatters de un canal que ya no se sigue")
             return False
+        # La lista del sondeo es la verdad: quien entra abre un intervalo con su
+        # evento `join`, igual que en IRC (PLAN-BASE §6, source=helix).
+        for login in applied.get("opened_logins") or []:
+            self._emit(
+                channel_id,
+                "join",
+                moment,
+                user_login=str(login),
+                extra={"source": "helix"},
+                source="helix",
+                dedup=f"helix-join:{login}:{int(moment)}",
+            )
         # La pasada completa fue bien: el canal deja de estar degradado.
         rt["degraded"] = ""
         rt["error"] = ""

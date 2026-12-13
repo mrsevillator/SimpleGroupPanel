@@ -20,6 +20,7 @@ el log ni el mensaje de error) y no se manda cabecera si está vacía.
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import logging
@@ -172,6 +173,25 @@ TOOLS: list[dict[str, Any]] = [
 
 #: Tope de resultados de herramientas de Chatty (PLAN-BASE §8).
 CHATTY_RESULT_MAX_BYTES = 32 * 1024
+
+#: Listas de primer nivel que el recorte de 32 KiB puede vaciar por el final.
+CHATTY_TRIM_LIST_KEYS = (
+    "events",
+    "messages",
+    "present",
+    "viewers",
+    "matches",
+    "channels",
+    "deaths",
+)
+
+#: Claves que el recorte nunca toca: una coincidencia de nick es justo lo que
+#: el modelo tiene que ver (`chatty_cross_deaths`, REVIEW-R2).
+CHATTY_TRIM_KEEP_KEYS = ("nick_matches", "matches")
+
+#: Entradas que se dejan en una lista anidada (p. ej. `present` de cada muerte)
+#: antes de tirar la entrada entera; el total se conserva en `<clave>_total`.
+CHATTY_NESTED_LIST_MAX = 25
 
 #: Texto de cada evento en las herramientas de Chatty.
 CHATTY_EVENT_TEXT_CHARS = 300
@@ -685,26 +705,115 @@ class NexoBot:
         }
 
     @staticmethod
+    def _json_size(value: Any) -> int:
+        """Bytes UTF-8 que ocupa `value` serializado como JSON."""
+        return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _has_kept_matches(value: Any) -> bool:
+        """¿Esta entrada lleva alguna de las listas que el recorte conserva?"""
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in CHATTY_TRIM_KEEP_KEYS and isinstance(item, list) and item:
+                    return True
+            return any(NexoBot._has_kept_matches(item) for item in value.values())
+        if isinstance(value, list):
+            return any(NexoBot._has_kept_matches(item) for item in value)
+        return False
+
+    @staticmethod
+    def _trim_nested_lists(entry: dict[str, Any]) -> None:
+        """Recorta las listas que van dentro de una entrada, sin quitarla.
+
+        El caso real es una muerte con su `present` de 1 000 logins: se dejan
+        las primeras entradas y el total (`present_total`), pero la muerte y su
+        `nick_matches` siguen ahí (REVIEW-R2, P1).
+        """
+        for key, value in list(entry.items()):
+            if isinstance(value, dict):
+                NexoBot._trim_nested_lists(value)
+                continue
+            if not isinstance(value, list):
+                continue
+            for item in value:
+                if isinstance(item, dict):
+                    NexoBot._trim_nested_lists(item)
+            if key in CHATTY_TRIM_KEEP_KEYS or len(value) <= CHATTY_NESTED_LIST_MAX:
+                continue
+            entry[key] = value[:CHATTY_NESTED_LIST_MAX]
+            entry.setdefault(f"{key}_total", len(value))
+
+    @staticmethod
+    def _shrink_texts(value: Any, limit: int = 200) -> bool:
+        """Último recurso: acorta cadenas largas en vez de perder entradas."""
+        changed = False
+        if isinstance(value, dict):
+            for key, item in list(value.items()):
+                if isinstance(item, str) and len(item) > limit:
+                    value[key] = item[:limit]
+                    changed = True
+                elif isinstance(item, (dict, list)):
+                    changed = NexoBot._shrink_texts(item, limit) or changed
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, str) and len(item) > limit:
+                    value[index] = item[:limit]
+                    changed = True
+                elif isinstance(item, (dict, list)):
+                    changed = NexoBot._shrink_texts(item, limit) or changed
+        return changed
+
+    @staticmethod
+    def _drop_until_fit(trimmed: dict[str, Any]) -> None:
+        """Quita entradas del final hasta caber, nunca una coincidencia de nick."""
+        while NexoBot._json_size(trimmed) > CHATTY_RESULT_MAX_BYTES:
+            dropped = False
+            for key in CHATTY_TRIM_LIST_KEYS:
+                items = trimmed.get(key)
+                if not isinstance(items, list) or not items:
+                    continue
+                if key == "deaths" and len(items) <= 1:
+                    # La muerte con su cruce es el resultado: no se tira.
+                    continue
+                if NexoBot._has_kept_matches(items[-1]):
+                    continue
+                items.pop()
+                dropped = True
+                if NexoBot._json_size(trimmed) <= CHATTY_RESULT_MAX_BYTES:
+                    return
+            if not dropped and not NexoBot._shrink_texts(trimmed):
+                return
+
+    @staticmethod
     def _trim_chatty_result(name: str, result: dict[str, Any]) -> dict[str, Any]:
-        """Recorta un resultado de Chatty a 32 KiB por el final (`truncated:true`)."""
+        """Recorta un resultado de Chatty a 32 KiB por el final (`truncated:true`).
+
+        Trabaja sobre una **copia** y baja a las listas anidadas antes de tirar
+        una entrada entera: una muerte con 1 000 presentes ya no se lleva por
+        delante la lista `deaths` ni la coincidencia de nick (REVIEW-R2, P1).
+        """
         if not name.startswith("chatty_") or not isinstance(result, dict):
             return result
         try:
-            size = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            size = NexoBot._json_size(result)
         except (TypeError, ValueError):
             return result
         if size <= CHATTY_RESULT_MAX_BYTES:
             return result
-        trimmed = dict(result)
-        # Se recortan las listas grandes por el final hasta caber; el tope
-        # global de 512 KiB de `MAX_TOOL_RESULTS_BYTES` sigue rigiendo aparte.
-        for key in ("events", "viewers", "matches", "channels", "deaths", "present", "messages"):
+        trimmed = copy.deepcopy(result)
+        # 1) Listas anidadas dentro de cada entrada de las listas conocidas.
+        for key in CHATTY_TRIM_LIST_KEYS:
             items = trimmed.get(key)
             if not isinstance(items, list):
                 continue
-            while items and len(json.dumps(trimmed, ensure_ascii=False).encode("utf-8")) > CHATTY_RESULT_MAX_BYTES:
-                items.pop()
-            if not items:
+            for item in items:
+                if isinstance(item, dict):
+                    NexoBot._trim_nested_lists(item)
+        # 2) Si aun así no cabe, entradas del final (nunca una coincidencia).
+        # El tope global de 512 KiB de `MAX_TOOL_RESULTS_BYTES` sigue aparte.
+        NexoBot._drop_until_fit(trimmed)
+        for key in CHATTY_TRIM_LIST_KEYS:
+            if trimmed.get(key) == []:
                 trimmed.pop(key, None)
         trimmed["truncated"] = True
         return trimmed
@@ -847,11 +956,13 @@ class NexoBot:
         # La baja del panel cierra sesiones pero no retira los permisos
         # concedidos (`users.set_disabled`), así que una mención encolada antes
         # de la baja seguiría autorizada: se comprueba la ficha en cada
-        # herramienta, no solo el permiso.
+        # herramienta, no solo el permiso. Si la ficha no se puede leer, se
+        # deniega (fallar cerrado): sin BD de usuarios no hay puerta.
         try:
             record = users_mod.get(central.cfg.db_path, author)
-        except Exception:  # noqa: BLE001 - sin BD de usuarios se cae al permiso
-            record = None
+        except Exception:  # noqa: BLE001 - la puerta no adivina
+            logger.warning("NexoBot: no se pudo leer la ficha de %s: se deniega", author)
+            return {"error": "no se pudo comprobar la ficha de quien te ha preguntado"}
         if record is not None and bool(record.get("disabled")):
             return {"error": "quien te ha preguntado tiene la cuenta deshabilitada"}
         if name == "chatty_cross_deaths" and not central.is_owner(author) and "map.view" not in perms:

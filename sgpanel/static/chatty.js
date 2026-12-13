@@ -65,7 +65,7 @@
     accountError: "",
     selected: null,
     present: null,
-    presentBusy: false,
+    presentSeq: 0,
     feed: null,
     feedBusy: false,
     feedSeq: 0,
@@ -569,7 +569,7 @@
     if (body) put(body, empty(5, message, true));
   }
 
-  async function loadPresent(seq) {
+  async function loadPresent() {
     const channel = selectedChannel();
     if (!channel) {
       state.present = null;
@@ -578,21 +578,23 @@
       return;
     }
     state.selected = channel.id;
-    if (state.presentBusy) return;
-    state.presentBusy = true;
+    // Cada carga lleva su número y se pinta solo si sigue siendo la última y el
+    // canal seleccionado no ha cambiado: sin esto, una respuesta lenta del
+    // canal 1 se pintaba con el canal 2 en el selector (REVIEW-R2, sonda e).
+    const seq = ++state.presentSeq;
+    const channelId = String(channel.id);
+    const current = () => seq === state.presentSeq && String(state.selected) === channelId;
     try {
       const params = new URLSearchParams({ limit: "500" });
       const q = (node("chatty-present-search")?.value || "").trim();
       if (q) params.set("q", q.slice(0, 100));
       const data = await call(`/api/chatty/channels/${encodeURIComponent(channel.id)}/present?` + params);
-      if (seq !== state.seq && seq !== -1) return;
+      if (!current()) return;
       state.present = data;
       renderPresent(data || {}, channel);
     } catch (error) {
-      if (seq !== state.seq && seq !== -1) return;
+      if (!current()) return;
       renderPresentError(error.status === 404 ? "Ese canal ya no se sigue." : error.message);
-    } finally {
-      state.presentBusy = false;
     }
   }
 
@@ -643,16 +645,35 @@
     return params;
   }
 
+  function disableDownloads() {
+    // Sin tipos no hay consulta que descargar: los enlaces quedan desactivados
+    // en vez de seguir apuntando a la búsqueda anterior (REVIEW-R2, sonda d).
+    for (const link of [node("chatty-download-csv"), node("chatty-download-jsonl")]) {
+      if (!link) continue;
+      link.removeAttribute("href");
+      link.setAttribute("aria-disabled", "true");
+    }
+  }
+
   function syncDownloads(query) {
-    if (!checkedKinds().length) return;
+    if (!checkedKinds().length) {
+      disableDownloads();
+      return;
+    }
     // El enlace sale de la **misma** consulta que las filas (la guardada en la
     // página), no del formulario: cambiar el filtro a mitad de carga no puede
     // dejar el feed con una búsqueda y la descarga con otra.
     const base = "/api/chatty/download?" + (query || feedParams().toString());
     const csv = node("chatty-download-csv");
     const jsonl = node("chatty-download-jsonl");
-    if (csv) csv.href = base + "&format=csv";
-    if (jsonl) jsonl.href = base + "&format=jsonl";
+    if (csv) {
+      csv.removeAttribute("aria-disabled");
+      csv.href = base + "&format=csv";
+    }
+    if (jsonl) {
+      jsonl.removeAttribute("aria-disabled");
+      jsonl.href = base + "&format=jsonl";
+    }
   }
 
   function feedRow(entry) {
@@ -719,6 +740,11 @@
 
   async function loadFeed(reset = false) {
     if (!checkedKinds().length) {
+      // Sin tipos no hay búsqueda: se invalida la que estuviera en vuelo y se
+      // desactivan las descargas, para no seguir con los filtros anteriores
+      // (REVIEW-R2, sonda d).
+      state.feedSeq++;
+      state.feedBusy = false;
       state.feed = {
         rows: [],
         next: null,
@@ -727,6 +753,7 @@
         query: "",
         error: "Selecciona al menos un tipo de evento.",
       };
+      disableDownloads();
       renderFeed();
       return;
     }
@@ -770,11 +797,13 @@
     }
   }
 
-  // La consulta de la página sin el cursor de paginación: es la que identifica
-  // «esta búsqueda» para la descarga y para «cargar más».
+  // La consulta de la página sin el cursor de paginación ni el `limit` de las
+  // filas: es la que identifica «esta búsqueda» para la descarga y para «cargar
+  // más». El servidor ignora `limit` en la descarga, es un nit quitarlo.
   function feedParamsForDownload(params) {
     const copy = new URLSearchParams(params.toString());
     copy.delete("before");
+    copy.delete("limit");
     return copy.toString();
   }
 
@@ -849,7 +878,7 @@
         renderFeed();
         return;
       }
-      await Promise.all([loadPresent(seq), loadMatches(seq)]);
+      await Promise.all([loadPresent(), loadMatches(seq)]);
       if (!state.feed) {
         injectKinds();
         await loadFeed(true);
@@ -889,7 +918,7 @@
 
   function onPresentInput() {
     clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => loadPresent(-1), 250);
+    state.searchTimer = setTimeout(() => loadPresent(), 250);
     syncPresentTimer();
   }
 
@@ -903,7 +932,7 @@
     if (!state.open) return;
     state.presentTimer = setInterval(() => {
       if (!state.open) return;
-      loadPresent(-1);
+      loadPresent();
     }, 15000);
   }
 
@@ -935,7 +964,7 @@
     if (presentChannel) {
       presentChannel.addEventListener("change", () => {
         state.selected = presentChannel.value;
-        loadPresent(-1);
+        loadPresent();
       });
     }
     const presentSearch = node("chatty-present-search");
@@ -984,8 +1013,8 @@
     state.searchTimer = 0;
     state.seq++;
     state.feedSeq++;
+    state.presentSeq++;
     state.feedBusy = false;
-    state.presentBusy = false;
     // El sondeo del device flow sigue vivo: el código de un solo uso caduca en
     // Twitch y el usuario puede volver a la vista mientras tanto.
   }

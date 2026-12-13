@@ -33,6 +33,7 @@ import http.client
 import json
 import logging
 import os
+import sqlite3
 import ssl
 import threading
 import time
@@ -58,6 +59,12 @@ HELIX_URL = "https://api.twitch.tv/helix"
 
 #: Se refresca el token de acceso este margen antes de que caduque.
 REFRESH_MARGIN_SECONDS = 120.0
+
+#: Reintentos de la escritura del token rotado: SQLite puede estar ocupado un
+#: instante (`audit.connect` con `timeout`) justo después de que Twitch consuma
+#: el refresh token de un solo uso. El par nuevo nunca puede perderse.
+STORE_REFRESH_ATTEMPTS = 3
+STORE_REFRESH_BACKOFF_SECONDS = 0.05
 
 #: Flujos de device code vivos a la vez (PLAN-FINAL §4.A).
 MAX_LIVE_FLOWS = 5
@@ -446,8 +453,15 @@ class ChattyAccounts:
         # pueden pisarse (el refresh token es de un solo uso).
         self._account_locks: dict[int, threading.RLock] = {}
         # Generación de credenciales: el hilo de IRC la compara con la que
-        # registró su conexión para reconectar cuando cambie la cuenta o el token.
+        # registró su conexión para reconectar cuando cambie la **identidad**
+        # con la que se conecta (alta o borrado de cuenta, otra cuenta, scopes
+        # de chat nuevos), no en cada rotación rutinaria del access token.
         self._generation = 0
+        # Par (access, refresh) rotado que no se pudo escribir todavía, por
+        # cuenta. El refresh token de Twitch es de un solo uso: si SQLite falla
+        # justo después de rotarlo, el nuevo vive aquí hasta que se pueda
+        # persistir (nunca se vuelve a pedir con el viejo).
+        self._pending_refresh: dict[int, dict[str, Any]] = {}
         self._box_error = ""
         self._box: SecretBox | None = None
         self._client: TwitchClient | None = None
@@ -492,18 +506,34 @@ class ChattyAccounts:
 
     @property
     def generation(self) -> int:
-        """Contador de cambios de credenciales (alta, borrado o rotación).
+        """Contador de cambios de **identidad** para IRC (alta, borrado, cuenta).
 
         El hilo de IRC compara este número con el que registró al conectar: si
         ha cambiado, la conexión usa credenciales de otra generación y hay que
         reconectar (para enviar `PASS` al autorizar o dejar de usarlas al
-        borrar la cuenta).
+        borrar la cuenta). Un refresco rutinario del access token **no** sube
+        este número: la sesión ya autenticada sigue viva y el token nuevo se
+        usa en la próxima reconexión natural (REVIEW-R2, P1).
         """
         with self._lock:
             return self._generation
 
+    def _irc_identity(self) -> tuple[int, str] | None:
+        """Cuenta que elegiría `token_for_irc`, sin hablar con Twitch.
+
+        La primera fila `ok` con `chat:read`, en el mismo orden que
+        `token_for_irc`: si cambia, IRC tiene que volver a registrarse.
+        """
+        for row in self.account_rows():
+            if str(row["status"]) != "ok":
+                continue
+            if "chat:read" not in str(row["scopes"] or "").split():
+                continue
+            return int(row["id"]), str(row["login"])
+        return None
+
     def _bump(self) -> None:
-        """Marca un cambio de credenciales para que IRC reconecte."""
+        """Marca un cambio de identidad para que IRC reconecte."""
         with self._lock:
             self._generation += 1
 
@@ -678,7 +708,11 @@ class ChattyAccounts:
 
         - si la cuenta se borró mientras se esperaba a Twitch, no se recrea;
         - un 400/401 tardío no invalida una fila que otro refresco ya renovó;
-        - si otro refresco ya dejó un token vigente, se usa ese y no se pide otro.
+        - si otro refresco ya dejó un token vigente, se usa ese y no se pide otro;
+        - si SQLite falla justo después de rotar, se reintenta la escritura y, si
+          sigue fallando, el par nuevo se conserva en memoria y se guarda en el
+          siguiente intento: el de un solo uso nunca se pierde ni se marca la
+          cuenta `invalid` por un fallo local (REVIEW-R2, P1).
         """
         box = self._box
         client = self._client
@@ -691,7 +725,22 @@ class ChattyAccounts:
             current = self.account_row(account_id)
             if current is None:
                 # La cuenta se borró mientras se esperaba: no se resucita.
+                self._pending_refresh.pop(account_id, None)
                 return None
+            pending = self._pending_refresh.get(account_id)
+            if pending is not None:
+                if bytes(pending["refresh_enc"] or b"") != bytes(current["refresh_enc"] or b""):
+                    # La fila cambió desde la rotación: el par en memoria ya no
+                    # es el vigente y no puede pisar la escritura de otro.
+                    self._pending_refresh.pop(account_id, None)
+                else:
+                    written = self._persist_refresh(pending["kwargs"])
+                    if written is None:
+                        # SQLite sigue caído: se usa el par nuevo en memoria y
+                        # no se vuelve a pedir un token con el viejo.
+                        return dict(pending["row"])
+                    self._pending_refresh.pop(account_id, None)
+                    return self.account_row(account_id) if written else None
             started = current["refresh_enc"]
             if (
                 bytes(started or b"") != bytes(row.get("refresh_enc") or b"")
@@ -732,20 +781,67 @@ class ChattyAccounts:
             # Twitch puede devolver `scope` como array: se guarda en el mismo
             # formato separado por espacios que la validación del token.
             scopes = normalize_scopes(doc.get("scope")) or " ".join(CHATTY_SCOPES)
-            stored = self._store_refresh(
-                account_id=account_id,
-                refresh_enc=started,
-                login=str(current["login"]),
-                display_name=str(current["display_name"] or ""),
-                scopes=scopes,
-                access=access,
-                refresh=new_refresh,
-                expires_at=now + max(0.0, seconds),
-                validated_at=now,
-            )
-            if not stored:
+            kwargs: dict[str, Any] = {
+                "account_id": account_id,
+                "refresh_enc": started,
+                "login": str(current["login"]),
+                "display_name": str(current["display_name"] or ""),
+                "scopes": scopes,
+                "access": access,
+                "refresh": new_refresh,
+                "expires_at": now + max(0.0, seconds),
+                "validated_at": now,
+            }
+            written = self._persist_refresh(kwargs)
+            if written is None:
+                # SQLite no deja escribir el par rotado: se queda en memoria
+                # (con la fila tal como quedaría) y se guarda en el siguiente
+                # intento. Nunca se marca `invalid` por un fallo local.
+                memo = dict(current)
+                memo.update(
+                    {
+                        "login": kwargs["login"],
+                        "display_name": kwargs["display_name"],
+                        "scopes": scopes,
+                        "access_enc": box.encrypt(access),
+                        "refresh_enc": box.encrypt(new_refresh),
+                        "expires_at": kwargs["expires_at"],
+                        "validated_at": now,
+                        "status": "ok",
+                        "error": "",
+                    }
+                )
+                self._pending_refresh[account_id] = {
+                    "refresh_enc": started,
+                    "kwargs": kwargs,
+                    "row": memo,
+                }
+                return memo
+            self._pending_refresh.pop(account_id, None)
+            if not written:
                 return None
             return self.account_row(account_id)
+
+    def _persist_refresh(self, kwargs: dict[str, Any]) -> bool | None:
+        """Escribe el token rotado reintentando ante un SQLite ocupado.
+
+        `None` si todos los intentos fallaron por un error de SQLite (el par
+        rotado sigue en memoria); `True`/`False` es lo que diga la escritura
+        condicional de `_store_refresh` (fila escrita o fila que cambió).
+        """
+        for attempt in range(STORE_REFRESH_ATTEMPTS):
+            try:
+                return bool(self._store_refresh(**kwargs))
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "Chatty: no se pudo guardar el token rotado (%s) en el intento %d/%d",
+                    type(exc).__name__,
+                    attempt + 1,
+                    STORE_REFRESH_ATTEMPTS,
+                )
+                if attempt + 1 < STORE_REFRESH_ATTEMPTS:
+                    time.sleep(STORE_REFRESH_BACKOFF_SECONDS * float(attempt + 1))
+        return None
 
     def _store_refresh(
         self,
@@ -764,6 +860,9 @@ class ChattyAccounts:
 
         `False` si la fila cambió (otro refresco) o se borró: en ese caso no se
         escribe nada y, en particular, no se vuelve a insertar la cuenta.
+
+        No sube la generación de IRC: rotar el access token no cambia con qué
+        identidad está registrada la sesión viva (REVIEW-R2, P1).
         """
         box = self._box
         if box is None:
@@ -791,8 +890,6 @@ class ChattyAccounts:
             conn.commit()
         finally:
             conn.close()
-        if changed:
-            self._bump()
         return bool(changed)
 
     def refresh_account(
@@ -814,8 +911,14 @@ class ChattyAccounts:
         """Marca la cuenta como inválida, **solo** si sigue siendo esa fila.
 
         Con `refresh_enc` la escritura es condicional: un 400 tardío de un
-        refresco no invalida una cuenta que otro refresco ya renovó.
+        refresco no invalida una cuenta que otro refresco ya renovó. La
+        generación de IRC solo sube si la cuenta que usaría IRC ya es otra
+        (una cuenta que solo sirve para Helix no corta el chat al invalidarse).
         """
+        try:
+            before = self._irc_identity()
+        except sqlite3.Error:
+            before = None
         conn = audit.connect(self.db_path)
         try:
             if refresh_enc is None:
@@ -837,7 +940,13 @@ class ChattyAccounts:
             conn.commit()
         finally:
             conn.close()
-        if changed:
+        if not changed:
+            return
+        try:
+            after = self._irc_identity()
+        except sqlite3.Error:
+            after = None
+        if before is None or after != before:
             # La cuenta que elige IRC puede haber cambiado.
             self._bump()
 

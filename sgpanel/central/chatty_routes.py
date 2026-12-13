@@ -189,8 +189,8 @@ async def api_chatty_add_channel(
     else:
         account_id = None
 
-    try:
-        channel = store.add_channel(
+    def create() -> dict[str, Any]:
+        return store.add_channel(
             login=login,
             platform=platform,
             display_name=login,
@@ -201,6 +201,22 @@ async def api_chatty_add_channel(
             account_role=role,
             now=now(request),
         )
+
+    try:
+        if account_id is None:
+            channel = create()
+        else:
+            # La comprobación de moderador esperó a Twitch: la cuenta puede
+            # haberse borrado mientras tanto. Bajo el mismo lock que usa
+            # `delete_account` se vuelve a leer y, si ya no está, no se asocia
+            # una cuenta fantasma al canal (REVIEW-R2, sonda a).
+            accounts = _accounts(request)
+            with accounts._lock_for(account_id):
+                if accounts.account_row(account_id) is None:
+                    return _error(
+                        "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
+                    )
+                channel = create()
     except ChattyError as exc:
         return _error(exc.detail, exc.status_code)
     _service(request).refresh()
@@ -280,7 +296,22 @@ async def api_chatty_patch_channel(
         changes["streamer_steam64"] = steam64
     if broadcaster_id:
         changes["broadcaster_id"] = broadcaster_id
-    updated = store.update_channel(channel_id, now=now(request), **changes)
+
+    def apply() -> dict[str, Any] | None:
+        return store.update_channel(channel_id, now=now(request), **changes)
+
+    if has_account and account_id is not None:
+        # Mismo motivo que en el alta: entre el `channel_role` y la escritura la
+        # cuenta puede haberse borrado (REVIEW-R2, sonda a).
+        accounts = _accounts(request)
+        with accounts._lock_for(int(account_id)):
+            if accounts.account_row(int(account_id)) is None:
+                return _error(
+                    "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
+                )
+            updated = apply()
+    else:
+        updated = apply()
     if updated is None:
         return _error("canal desconocido", 404)
     _service(request).refresh()

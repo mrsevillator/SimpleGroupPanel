@@ -1239,9 +1239,10 @@ class ChattyStore:
         y se devuelve None (`seen` y las presencias del canal eliminado se
         quedan como están).
 
-        Devuelve `{"opened": n, "touched": n, "missing": [{user_login, sources}]}`
-        con las presencias abiertas que **no** salieron en la lista, para que el
-        servicio decida las ausencias (dos seguidas) fuera de la transacción.
+        Devuelve `{"opened": n, "touched": n, "opened_logins": [...], "missing":
+        [{user_login, sources}]}` con las presencias abiertas que **no**
+        salieron en la lista, para que el servicio decida las ausencias (dos
+        seguidas) fuera de la transacción y emita el `join` de las nuevas.
         """
         expected = None if account_id is None else int(account_id)
         conn = self._conn()
@@ -1266,6 +1267,7 @@ class ChattyStore:
             open_rows = {str(row["user_login"]): row for row in rows}
             opened = 0
             touched = 0
+            opened_logins: list[str] = []
             for login, item in seen.items():
                 row = open_rows.get(login)
                 if row is not None:
@@ -1296,6 +1298,7 @@ class ChattyStore:
                     ),
                 )
                 opened += 1
+                opened_logins.append(login)
             missing = [
                 {
                     "user_login": login,
@@ -1310,7 +1313,12 @@ class ChattyStore:
             raise
         finally:
             conn.close()
-        return {"opened": opened, "touched": touched, "missing": missing}
+        return {
+            "opened": opened,
+            "touched": touched,
+            "opened_logins": opened_logins,
+            "missing": missing,
+        }
 
     def open_presence_rows(self, channel_id: int | None = None) -> list[dict[str, Any]]:
         """Presencias abiertas (de un canal o de todos), con el canal resuelto."""
@@ -1403,15 +1411,18 @@ class ChattyStore:
     ) -> list[dict[str, Any]]:
         """Cuentas cuya presencia cubre `at` (con la ventana de `window_seconds`).
 
-        `first_seen <= at + w` y `coalesce(left_at, last_seen) >= at - w`, la
-        consulta que el plan deja preparada para el cruce con muertes.
+        `first_seen <= at + w` y, para una presencia cerrada, `left_at >= at - w`.
+        Una presencia **abierta** (`left_at IS NULL`) cuenta en cualquier
+        `at >= first_seen - w`, escriba o no: en IRC quien mira en silencio no
+        refresca `last_seen` y aun así está presente en una muerte posterior
+        (REVIEW-R2, P1).
         """
         window = max(0.0, float(window_seconds))
         conn = self._conn()
         try:
             rows = conn.execute(
                 "SELECT * FROM chatty_presence WHERE channel_id = ? "
-                "AND first_seen <= ? AND coalesce(left_at, last_seen) >= ? "
+                "AND first_seen <= ? AND (left_at IS NULL OR left_at >= ?) "
                 "ORDER BY first_seen",
                 (int(channel_id), float(at) + window, float(at) - window),
             ).fetchall()

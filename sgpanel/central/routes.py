@@ -49,6 +49,7 @@ from .commands import (
     InvalidCommand,
     command_perm,
 )
+from .identities import refresher_for as cftools_names_refresher
 # El mismo formato ISO 8601 UTC con `Z` que `last_snapshot_at` (una sola regla).
 from .store import _iso as snapshot_iso
 from .store import MAX_EVENT_QUERY, decode_before
@@ -784,12 +785,22 @@ async def api_cftools_banlist(
                 "bans": [],
             }
         )
+    # Los nombres de los baneados que CFTools solo identifica por `cftools_id`
+    # se piden aparte, sin retrasar esta respuesta (BRIEF v2.2 §4). Se lanza
+    # antes de montar las filas: lo que la tanda aprenda ya sale en esta respuesta.
+    _refresh_cftools_names(
+        request,
+        central,
+        [str(row.get("identifier") or "") for row in snapshot.rows],
+        now(request),
+    )
+    bans = _banlist_bans(snapshot.rows, central)
     return JSONResponse(
         {
             "configured": True,
             "unknown": False,
             "truncated": bool(snapshot.truncated),
-            "bans": _banlist_bans(snapshot.rows, central),
+            "bans": bans,
         }
     )
 
@@ -983,17 +994,22 @@ async def _in_thread(fn: Any, *args: Any) -> Any:
 # -- 1. estadísticas y estado de un jugador ----------------------------------
 
 
-def _known_names(central: Any) -> dict[str, str]:
-    """`steam64 -> nombre` de lo que el panel ya sabe (usuarios y fotos)."""
-    names_by_id: dict[str, str] = {}
+def _known_names(central: Any) -> dict[str, tuple[str, str]]:
+    """`steam64 -> (nombre, origen)` de lo que el panel ya sabe (usuarios y fotos).
+
+    `origen` es el `name_source` del contrato: ``"steam"`` (perfil o cuenta del
+    panel) o ``"dayz"`` (últimas fotos de los agentes). El de Steam manda, igual
+    que antes; sirve para decir de dónde salió el nombre, no solo cuál es.
+    """
+    names_by_id: dict[str, tuple[str, str]] = {}
     for steam64, profile in central.steam_profiles().items():
         name = str(profile.get("name") or "").strip()
         if steam64 and name:
-            names_by_id[steam64] = name
+            names_by_id[steam64] = (name, "steam")
     for steam64, name in central.dayz_names().items():
         text = str(name or "").strip()
         if steam64 and text:
-            names_by_id.setdefault(steam64, text)
+            names_by_id.setdefault(steam64, (text, "dayz"))
     return names_by_id
 
 
@@ -1296,17 +1312,39 @@ async def api_server_cftools_info(
 
 
 def _list_entries(central: Any, client: Any, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Entradas con `steam64`/`name` solo si el panel ya los conoce (BRIEF §4)."""
+    """Entradas con `steam64`/`name` de la tabla `cftools_identities` (BRIEF v2.2).
+
+    El Steam64 sale de la tabla persistente y, si no, de la caché en memoria del
+    cliente. El nombre, en este orden: el de Steam o DayZ que el panel ya conoce
+    para ese Steam64 (`_known_names`) y, si no hay, el de CFTools de la tabla.
+    `name_source` dice de dónde salió (``"steam"``, ``"dayz"``, ``"cftools"`` o
+    `None`); no se quita ni se renombra ningún campo de antes.
+
+    Sin red: la tanda de nombres (`_refresh_cftools_names`) la lanza la ruta.
+    """
     names_by_id = _known_names(central)
+    identities = getattr(central, "identities", None)
+    known_rows = (
+        identities.fill([entry.get("cftools_id") for entry in entries])
+        if identities is not None
+        else {}
+    )
     out: list[dict[str, Any]] = []
     for entry in entries:
         cftools_id = str(entry.get("cftools_id") or "")
-        steam64 = client.steam64_of(cftools_id)
+        row = known_rows.get(cftools_id) or {}
+        steam64 = str(row.get("steam64") or "") or client.steam64_of(cftools_id)
+        known_name, known_source = (
+            names_by_id.get(steam64, ("", "")) if steam64 else ("", "")
+        )
+        cftools_name = str(row.get("name") or "").strip()
+        name = known_name or cftools_name
         out.append(
             {
                 "steam64": steam64 or None,
                 "cftools_id": cftools_id,
-                "name": (names_by_id.get(steam64) or None) if steam64 else None,
+                "name": name or None,
+                "name_source": known_source if known_name else ("cftools" if cftools_name else None),
                 "comment": str(entry.get("comment") or ""),
                 "expires_at": entry.get("expires_at"),
                 "created_at": entry.get("created_at"),
@@ -1316,8 +1354,37 @@ def _list_entries(central: Any, client: Any, entries: list[dict[str, Any]]) -> l
     return out
 
 
+def _refresh_cftools_names(
+    request: Request, central: Any, cftools_ids: Iterable[str], moment: float
+) -> None:
+    """Lanza en segundo plano la tanda de nombres de CFTools (BRIEF v2.2 §4).
+
+    Nunca espera a CFTools ni puede romper la respuesta: el plan (qué servidores
+    tocan `GSM/list` y qué cuentas tocan `v2 player`) es local y las consultas
+    van en un hilo, con su tope de 20 cuentas y su espera de 5 min por servidor.
+    """
+    try:
+        identities = getattr(central, "identities", None)
+        client = getattr(central, "cftools", None)
+        if identities is None or client is None:
+            return
+        servers = [
+            str(getattr(server, "cftools_server_api_id", "") or "")
+            for server in central.spec.servers
+        ]
+        cftools_names_refresher(request.app.state, identities).refresh(
+            client, servers, cftools_ids, moment
+        )
+    except Exception as exc:  # noqa: BLE001 - el nombre es un extra: la lista ya está servida
+        logger.warning("No se pudo lanzar la tanda de nombres de CFTools: %s", type(exc).__name__)
+
+
 async def _list_response(request: Request, server_id: str, kind: str) -> JSONResponse:
-    """Lista de admins del servidor, con caché de 60 s en el cliente."""
+    """Lista de admins del servidor, con caché de 60 s en el cliente.
+
+    La respuesta se monta con la tabla de identidades; la tanda que pregunta a
+    CFTools por los que siguen sin nombre corre aparte (BRIEF v2.2 §4).
+    """
     server = _server_or_404(request, server_id)
     central = _central(request)
     client = central.cftools
@@ -1330,6 +1397,12 @@ async def _list_response(request: Request, server_id: str, kind: str) -> JSONRes
         )
     except CftoolsError as exc:
         raise _cftools_http(exc) from None
+    _refresh_cftools_names(
+        request,
+        central,
+        [str(entry.get("cftools_id") or "") for entry in entries],
+        now(request),
+    )
     return JSONResponse(
         {
             "configured": True,
@@ -1568,25 +1641,37 @@ def _ban_order(row: dict[str, Any]) -> tuple[int, int, float, str]:
     )
 
 
-def _banlist_item(row: dict[str, Any], known: dict[str, str]) -> dict[str, Any]:
+def _banlist_item(row: dict[str, Any], known: dict[str, tuple[str, str]], identities: Any) -> dict[str, Any]:
     """Un ban de la lista entera con la forma del contrato (BRIEF v2.2).
 
-    `cftools_id` es el `identifier` interno, solo si tiene la forma de CFTools;
-    `steam64` y `name` salen de la propia fila y, el nombre, de lo que el
-    central ya sepa de ese Steam64 (`known`). Nada de red por ban.
+    `cftools_id` es el `identifier` interno, solo si tiene la forma de CFTools.
+    El `steam64` sale de la propia fila y, si no, de la tabla
+    `cftools_identities` (aprendido por `lookup`, `GSM/list` o `v2 player`). El
+    nombre, en este orden: el de Steam/DayZ que ya conoce el panel (`known`), el
+    de la propia fila y el que guardó CFTools. `name_source` dice de dónde
+    salió; nada de red por ban.
     """
     steam64 = str(row.get("steam64") or "").strip()
     if not STEAM64_RE.fullmatch(steam64):
         steam64 = ""
     cftools_id = str(row.get("identifier") or "")
-    name = names.clean_name(row.get("name")) or (
-        names.clean_name(known.get(steam64)) if steam64 else ""
-    )
+    known_name, known_source = known.get(steam64, ("", "")) if steam64 else ("", "")
+    row_name = names.clean_name(row.get("name"))
+    table_name = ""
+    if identities is not None and CFTOOLS_ID_RE.fullmatch(cftools_id):
+        known_row = identities.row_of(cftools_id)
+        if not steam64:
+            steam64 = str(known_row.get("steam64") or "").strip()
+        table_name = names.clean_name(known_row.get("name"))
+    name = known_name or row_name or table_name
     return {
         "ban_id": str(row.get("ban_id") or ""),
         "cftools_id": cftools_id if CFTOOLS_ID_RE.fullmatch(cftools_id) else None,
         "steam64": steam64 or None,
         "name": name or None,
+        "name_source": (
+            known_source if known_name else ("cftools" if (row_name or table_name) else None)
+        ),
         "reason": str(row.get("reason") or ""),
         "created_at": row.get("created_at"),
         "expires_at": row.get("expires_at"),
@@ -1597,16 +1682,13 @@ def _banlist_item(row: dict[str, Any], known: dict[str, str]) -> dict[str, Any]:
 def _banlist_bans(rows: list[dict[str, Any]], central: Any) -> list[dict[str, Any]]:
     """Filas de la lista entera, ordenadas y con la forma pública.
 
-    `_known_names` (usuarios y últimas fotos) solo se lee si alguna fila trae
-    Steam64 y no trae nombre: es una lectura local, sin red.
+    `_known_names` (usuarios y últimas fotos) es una lectura local, sin red; la
+    tabla de identidades de CFTools cubre lo que la fila no traiga.
     """
     ordered = sorted(rows, key=_ban_order)
-    needs_names = any(
-        row.get("steam64") and not names.clean_name(row.get("name"))
-        for row in ordered
-    )
-    known = _known_names(central) if needs_names else {}
-    return [_banlist_item(row, known) for row in ordered]
+    known = _known_names(central)
+    identities = getattr(central, "identities", None)
+    return [_banlist_item(row, known, identities) for row in ordered]
 
 
 # -- mapa --------------------------------------------------------------------

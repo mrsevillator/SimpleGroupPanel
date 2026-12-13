@@ -203,6 +203,20 @@ def player_payload(cftools_id: str) -> dict[str, Any]:
     }
 
 
+def gsm_session(
+    cftools_id: str, steam64: str = "", *, player_name: str = "Alfa"
+) -> dict[str, Any]:
+    """Sesión de `GSM/list` con la forma medida (BRIEF v2.2 §2).
+
+    ``cftools_id``, ``gamedata.player_name`` y ``gamedata.steam64``: lo único
+    que el central usa de un jugador en línea.
+    """
+    return {
+        "cftools_id": cftools_id,
+        "gamedata": {"player_name": player_name, "steam64": steam64},
+    }
+
+
 def board_row(index: int, *, name: str, kills: int) -> dict[str, Any]:
     """Fila de ranking desde la forma medida del leaderboard."""
     row = materialize(_non_empty_leaderboard_shape())
@@ -244,6 +258,11 @@ class FakeCftools:
         }
         #: si se fija, `player_v2` devuelve esto tal cual (pruebas de forma).
         self.player_body: dict[str, Any] | None = None
+        #: `cftools_id` que ese `player_v2` sí conoce; `None` = todos. Los demás
+        #: dan 404, como cuando el jugador no jugó en ese servidor (BRIEF v2.2).
+        self.player_known: set[str] | None = None
+        #: sesiones de `GSM/list` por `cftools_server_api_id` (vacíos por defecto).
+        self.gsm: dict[str, list[dict[str, Any]]] = {}
         #: fallos inyectables: `fail_once("whitelist_get", 500, {...})`.
         self.failures: dict[str, list[tuple[int, dict[str, Any], dict[str, str]]]] = {}
         #: peticiones recibidas: método, ruta, consulta, cuerpo y token.
@@ -340,10 +359,20 @@ class FakeCftools:
             failure = self._fail("player")
             if failure:
                 return failure
+            cftools_id = str(query.get("cftools_id") or "")
+            if self.player_known is not None and cftools_id not in self.player_known:
+                return 404, {"error": "not-found", "status": False}, {}
             if self.player_body is not None:
                 return 200, self.player_body, {}
-            cftools_id = str(query.get("cftools_id") or "")
             return 200, player_payload(cftools_id), {}
+
+        matched = re.fullmatch(r"/v1/server/([0-9a-fA-F-]+)/GSM/list", path)
+        if method == "GET" and matched:
+            failure = self._fail("gsm")
+            if failure:
+                return failure
+            sessions = self.gsm.get(matched.group(1), [])
+            return 200, {"sessions": list(sessions), "status": True}, {}
 
         matched = re.fullmatch(r"/v1/server/([0-9a-fA-F-]+)/leaderboard", path)
         if method == "GET" and matched:

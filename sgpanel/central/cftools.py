@@ -33,6 +33,13 @@ el texto de ningún error. Lo único que se registra es el código HTTP.
 - la lista **entera** de baneos de la banlist, 60 s —también cuando la lectura
   falló, para no martillear a CFTools—; un baneo o un desbaneo la invalidan.
 
+**Identidades persistentes (BRIEF v2.2).** La caché ``cftools_id -> steam64``
+de arriba se pierde al reiniciar: por eso cada `lookup` correcto **también**
+graba la pareja en la tabla ``cftools_identities`` (si el cliente recibió un
+``identities``; ver ``sgpanel/central/identities.py``). Esa tabla es la que
+alimenta `steam64` y `name` en las listas y en la banlist, con ``GSM/list`` y
+``v2 player`` como fuentes adicionales.
+
 **Cliente HTTP.** ``urllib`` con TLS verificado, sin proxies del sistema y sin
 seguir redirecciones (el mismo opener que NexoBot: un 3xx no reenvía el Bearer),
 ``timeout`` de 10 s. Toda petición lleva ``User-Agent: <application_id>``, que
@@ -345,10 +352,15 @@ class CftoolsClient:
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] | None = None,
         base_url: str = CFTOOLS_API_BASE,
+        identities: Any | None = None,
     ) -> None:
         self.config = config
         self._env = env
         self._clock = clock or time.monotonic
+        #: Tabla `cftools_identities` (BRIEF v2.2). `None` = sin persistencia
+        #: (los tests que construyen un cliente suelto): cada `lookup` sigue
+        #: aprendiendo en memoria, como antes.
+        self.identities = identities
         #: Inyectable en tests (mismo patrón que `NexoBot.transport`). El de
         #: producción manda `User-Agent: <application_id>` en cada petición.
         self.transport = (
@@ -447,6 +459,19 @@ class CftoolsClient:
             self._forget(steam, key_lock)
             return _found(cftools_id)
 
+    def _learn(self, cftools_id: str, steam64: str) -> None:
+        """Graba la pareja en la tabla persistente (BRIEF v2.2). Nunca lanza.
+
+        La caché en memoria (`_reverse`) se pierde al reiniciar; la tabla no. Un
+        fallo de la BD no puede tumbar un `lookup` que ya salió bien.
+        """
+        if self.identities is None:
+            return
+        try:
+            self.identities.record_lookup(cftools_id, steam64)
+        except Exception as exc:  # noqa: BLE001 - la BD es un extra del lookup
+            logger.warning("No se pudo guardar la identidad de CFTools: %s", type(exc).__name__)
+
     # -- caché -------------------------------------------------------------
     def _cached(self, steam: str) -> Any:
         """Valor cacheado (``str`` o ``None``) o ``_MISSING`` si toca preguntar."""
@@ -490,6 +515,7 @@ class CftoolsClient:
                 raise CftoolsError(502, DETAIL_FAILED)
             with self._lock:
                 _remember(self._reverse, value, steam, float(self._clock()))
+            self._learn(value, steam)
             return value
         if status == 404:
             return None
@@ -698,6 +724,47 @@ class CftoolsClient:
                 moment + LEADERBOARD_TTL_SECONDS,
             )
         return copy_rows(rows), cached_at
+
+    def gsm_list(self, server_api_id: str) -> list[dict[str, Any]]:
+        """Jugadores **en línea** del servidor: `cftools_id`, Steam64 y nombre.
+
+        ``GET /v1/server/{api_id}/GSM/list`` devuelve ``sessions[]`` con
+        ``cftools_id``, ``gamedata.player_name`` y ``gamedata.steam64`` (medido
+        el 2026-12-13: con 24 en línea devolvió las 24). Un 404 se trata como
+        «ese servidor no tiene GSM» (lista vacía), no como fallo. Solo lectura:
+        ningún test toca la API real.
+        """
+        response = self._request(
+            "GET",
+            f"{self.base_url}/v1/server/{_quote(server_api_id)}/GSM/list",
+            tag=f"gsm:{server_api_id}",
+            max_bytes=CFTOOLS_MAX_LIST_BYTES,
+        )
+        if response.status == 200:
+            return gsm_rows(response.body)
+        if response.status == 404:
+            return []
+        raise _rejected("la lista de jugadores en línea", response)
+
+    def player_name(self, server_api_id: str, cftools_id: str) -> str | None:
+        """Último nombre conocido del jugador en ese servidor (``v2 player``).
+
+        ``None`` es el 404 (ese jugador no jugó en ese servidor, BRIEF v2.2);
+        ``\"\"`` es un 200 sin nombre utilizable. Se asume que el **último**
+        elemento de ``omega.name_history`` es el más reciente (el BRIEF lo deja
+        como suposición: el panel no tiene otra pista en el código).
+        """
+        response = self._request(
+            "GET",
+            f"{self.base_url}/v2/server/{_quote(server_api_id)}/player"
+            f"?cftools_id={_quote(cftools_id)}",
+            tag=f"player:{server_api_id}",
+        )
+        if response.status == 200:
+            return latest_player_name(response.body, cftools_id)
+        if response.status == 404:
+            return None
+        raise _rejected("el nombre del jugador", response)
 
     def server_info(self, server_api_id: str) -> dict[str, Any]:
         """`uptime`, `gametime` y próximo reinicio del servidor (caché de 60 s)."""
@@ -1197,6 +1264,62 @@ def stats_of(body: Mapping[str, Any], cftools_id: str) -> dict[str, Any] | None:
         "weapons": weapons[:15],
         "zones": dict(sorted(zones.items())),
     }
+
+
+def gsm_rows(body: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Sesiones de ``GSM/list`` normalizadas: `cftools_id`, Steam64 y nombre.
+
+    Tolerante (la forma medida puede cambiar): acepta el `cftools_id` en la
+    sesión o bajo `user`, y el Steam64 y el nombre en `gamedata` (o en la raíz).
+    Una sesión sin `cftools_id` válido no vale; el Steam64 se descarta si no
+    tiene la forma del panel y el nombre pasa por `clean_name`.
+    """
+    raw = body.get("sessions")
+    if not isinstance(raw, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in raw[:CFTOOLS_MAX_LIST_ENTRIES]:
+        session = _table_of(item)
+        if not session:
+            continue
+        user = _table_of(session.get("user"))
+        cftools_id = _as_text(session.get("cftools_id")) or _as_text(
+            user.get("cftools_id")
+        )
+        if not CFTOOLS_ID_RE.fullmatch(cftools_id):
+            continue
+        gamedata = _table_of(session.get("gamedata"))
+        steam64 = _as_text(gamedata.get("steam64")) or _as_text(session.get("steam64"))
+        name = _as_text(gamedata.get("player_name")) or _as_text(gamedata.get("name"))
+        rows.append(
+            {
+                "cftools_id": cftools_id,
+                "steam64": steam64 if STEAM64_RE.fullmatch(steam64) else "",
+                "name": clean_name(name),
+            }
+        )
+    return rows
+
+
+def latest_player_name(body: Mapping[str, Any], cftools_id: str) -> str:
+    """Último nombre de ``omega.name_history`` de ese jugador; `\"\"` si no hay.
+
+    El jugador llega **bajo su `cftools_id`** (como en ``stats_of``): otra clave
+    no son sus nombres. Se asume que el último de la lista es el más reciente,
+    como deja el BRIEF; los vacíos se saltan.
+    """
+    node = body.get(cftools_id)
+    if not isinstance(node, dict):
+        return ""
+    omega = _table_of(node.get("omega"))
+    history = omega.get("name_history")
+    if not isinstance(history, list):
+        return ""
+    for item in reversed(history):
+        name = clean_name(item)
+        if name:
+            return name
+    return ""
 
 
 def leaderboard_rows(body: Mapping[str, Any], limit: int) -> list[dict[str, Any]]:

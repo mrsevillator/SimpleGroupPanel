@@ -26,6 +26,7 @@ from .chat import BOT_ID, BOT_NAME, ChatStore
 from .cftools import CftoolsClient
 from .commands import CommandQueue
 from .config import CentralSpec
+from .identities import CftoolsIdentities
 from .inventory import RefreshOrders
 from .nexobot import NexoBot
 from .store import Store
@@ -92,7 +93,10 @@ class Central:
         self.inventory = RefreshOrders(clock=self.clock)
         self.chat = ChatStore(cfg.db_path, clock=self.clock)
         self.nexobot = NexoBot(cfg, spec, self)
-        self.cftools = CftoolsClient(spec.cftools)
+        # BRIEF v2.2: pareja `cftools_id` <-> Steam64 y nombres de CFTools, en la
+        # BD del central para que sobrevivan al reinicio.
+        self.identities = CftoolsIdentities(cfg.db_path)
+        self.cftools = CftoolsClient(spec.cftools, identities=self.identities)
         self.fingerprint = _fingerprint(cfg)
 
     # -- lateral ----------------------------------------------------------

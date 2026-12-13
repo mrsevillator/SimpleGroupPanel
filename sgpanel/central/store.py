@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS agent_incidents (
     PRIMARY KEY (server_id, incident_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_incidents_server ON agent_incidents(server_id);
+
+-- BRIEF v2.2: pareja `cftools_id` <-> Steam64 y nombre de CFTools, aprendidos
+-- por `lookup`, `GSM/list` y `v2 player` (ver `sgpanel/central/identities.py`).
+-- Persistente: sobrevive al reinicio, al contrario que la caché en memoria.
+CREATE TABLE IF NOT EXISTS cftools_identities (
+    cftools_id  TEXT PRIMARY KEY,
+    steam64     TEXT,
+    name        TEXT,
+    name_source TEXT NOT NULL DEFAULT '',
+    fetched_at  REAL NOT NULL DEFAULT 0,
+    miss_until  REAL
+);
 """
 
 #: Columnas de la foto que se leen al arrancar.

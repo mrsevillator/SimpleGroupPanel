@@ -94,6 +94,10 @@ def central_client(
     app = create_app(cfg, queued_poll_interval=None, incidents_interval=0, **app_kwargs)
     app.state.steam_get = NoSteamGet()
     app.state.name_spawn = lambda job: job()
+    # La tanda de nombres de CFTools (BRIEF v2.2) tampoco corre sola en los
+    # tests: sin esto, cada lista podría dejar un hilo hablando con el CFTools
+    # falso después de cerrarse. Quien la necesite inyecta su propio `spawn`.
+    app.state.cftools_name_spawn = lambda job: None
     if who is not None:
         app.add_middleware(PrincipalMiddleware, who=who)
     with TestClient(app, base_url="https://testserver") as client:

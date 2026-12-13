@@ -161,17 +161,21 @@ def test_rows_are_dropped_ordered_and_filled_from_the_row_only(tmp_path: Path):
     assert by_id["ban6"]["name"] is None
     assert by_id["ban2"]["active"] is False
     assert by_id["ban1"]["active"] is True
-    # La forma exacta del contrato, sin `identifier` interno.
+    # La forma exacta del contrato, sin `identifier` interno. `name_source`
+    # (BRIEF v2.2) dice de dónde salió el nombre: aquí, de la propia fila.
     assert set(by_id["ban1"]) == {
         "ban_id",
         "cftools_id",
         "steam64",
         "name",
+        "name_source",
         "reason",
         "created_at",
         "expires_at",
         "active",
     }
+    assert by_id["ban1"]["name_source"] == "cftools"
+    assert by_id["ban6"]["name_source"] is None
     # Nada de una consulta por ban: el Steam64 no se resuelve con la API.
     assert fake.calls_to("GET", "/v1/users/lookup") == []
 

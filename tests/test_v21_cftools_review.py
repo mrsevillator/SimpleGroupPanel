@@ -94,7 +94,11 @@ def cftools_app(
     with central_client(cfg, who) as client:
         spec = client.app.state.central.spec.cftools
         client.app.state.central.cftools = CftoolsClient(
-            spec, base_url=fake.url, env=ENV, clock=clock
+            spec,
+            base_url=fake.url,
+            env=ENV,
+            clock=clock,
+            identities=client.app.state.central.identities,
         )
         yield client
 

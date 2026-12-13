@@ -23,7 +23,7 @@ import sqlite3
 import time
 from typing import Any
 
-from . import audit, orders
+from . import audit, inventory_db, orders
 from .config import Config
 from .sources import adminqueue
 
@@ -368,6 +368,43 @@ def validate_snapshot(data: Any) -> int:
         raise SnapshotDataError(f"m_Data inválido: {exc}") from exc
 
 
+def is_db_document(doc: Any) -> bool:
+    """True si el documento es de esquema 2 (el de `players.db`, PLAN §3)."""
+    return isinstance(doc, dict) and doc.get("schema") == 2
+
+
+def validate_photo(doc: Any) -> int:
+    """Valida la foto del jugador y devuelve su número de objetos.
+
+    B3 (PLAN §1): reparte por esquema. Esquema 2 → `inventory_db.validate_doc`
+    (esquema cerrado, índices, un solo padre y profundidad); cualquier otro →
+    `validate_snapshot`, que es la foto del mod y sigue intacta. Los dos caminos
+    lanzan `SnapshotDataError`, que es lo que ya esperan las cinco puertas.
+    """
+    if is_db_document(doc):
+        try:
+            return inventory_db.validate_doc(doc)
+        except SnapshotDataError:
+            raise
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise SnapshotDataError(str(exc) or "documento inválido") from exc
+    return validate_snapshot(doc)
+
+
+def photo_steam64(doc: Any) -> str:
+    """Steam64 del que es la foto, en los dos esquemas ("" si no lo dice)."""
+    if not isinstance(doc, dict):
+        return ""
+    if is_db_document(doc):
+        value = doc.get("steam64")
+        return str(value) if isinstance(value, str) else ""
+    player = doc.get("player")
+    if not isinstance(player, dict):
+        return ""
+    value = player.get("steam64")
+    return str(value) if value is not None else ""
+
+
 # -- canal ------------------------------------------------------------------
 
 
@@ -606,10 +643,9 @@ def _source_of(data: Any) -> str:
 
 def _validated(data: Any, row: dict[str, Any] | None) -> int:
     """Valida la foto y que sea del jugador pedido. Lanza `SnapshotDataError`."""
-    count = validate_snapshot(data)
+    count = validate_photo(data)
     expected = str((row or {}).get("player_uid") or "")
-    player = data.get("player") if isinstance(data, dict) else None
-    reported = str(player.get("steam64")) if isinstance(player, dict) else ""
+    reported = photo_steam64(data)
     if expected and reported != expected:
         raise SnapshotDataError(
             f"m_Data inválido: el mod devolvió el jugador {reported} y se pidió {expected}"

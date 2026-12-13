@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fingerprint": "test-catalog-min",
+  "note": "Catalogo SINTETICO de prueba. Los valores no son autoridad del juego; los reales salen de los PBO instalados.",
+  "mods": ["@ExampleMod"],
+  "unreadable": [],
+  "classes": {
+    "huntingjacket_autumn": {"name": "HuntingJacket_Autumn", "display_name": null, "size": [4, 3], "cargo": [6, 4], "cargo_ambiguous": false, "attachments": [], "slots": ["Body"], "qmax": null, "mod": null},
+    "smallprotectorcase": {"name": "SmallProtectorCase", "display_name": null, "size": [3, 4], "cargo": [3, 4], "cargo_ambiguous": false, "attachments": [], "slots": [], "qmax": null, "mod": null},
+    "waterbottle": {"name": "WaterBottle", "display_name": null, "size": [1, 3], "cargo": null, "cargo_ambiguous": false, "attachments": [], "slots": [], "qmax": 1000, "mod": null},
+    "bandagedressing": {"name": "BandageDressing", "display_name": null, "size": [1, 2], "cargo": null, "cargo_ambiguous": false, "attachments": [], "slots": [], "qmax": null, "mod": null},
+    "rag": {"name": "Rag", "display_name": null, "size": [1, 3], "cargo": null, "cargo_ambiguous": false, "attachments": [], "slots": [], "qmax": 6, "mod": null},
+    "mountainbag_green": {"name": "MountainBag_Green", "display_name": null, "size": [5, 7], "cargo": [7, 8], "cargo_ambiguous": false, "attachments": ["Chemlight", "WalkieTalkie", "GasCooker", "CookingEquipment"], "slots": ["Back"], "qmax": null, "mod": null},
+    "pliers": {"name": "Pliers", "display_name": null, "size": [1, 3], "cargo": null, "cargo_ambiguous": false, "attachments": [], "slots": [], "qmax": null, "mod": null}
+  }
+}

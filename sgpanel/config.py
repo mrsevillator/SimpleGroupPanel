@@ -36,6 +36,75 @@ STEAM64_RE = re.compile(r"\A7656119[0-9]{10}\Z")
 #: Papeles del panel 2.0 (SPEC-F1).
 ROLES = ("standalone", "agent", "central")
 
+#: Nada de esto forma parte de una carpeta de mod en `[dayz] mods`.
+MOD_FORBIDDEN_CHARS = (";", "~", "\x00", "\r", "\n")
+
+
+def _mod_segments(text: str) -> list[str]:
+    return [part for part in re.split(r"[\\/]+", text) if part]
+
+
+def mod_entry_problem(entry: Any, server_dir: str | Path | None) -> str | None:
+    """Motivo por el que `[dayz] mods` rechaza esta entrada, o `None` si vale.
+
+    Fail-closed (revisión de Neon, P1 #6). Una entrada es una carpeta de mod:
+    relativa a `dayz.server_dir` o una ruta absoluta local. Se rechazan las
+    entradas vacías, `;`, `~`, los caracteres de control, los segmentos `.`/`..`,
+    las rutas UNC o de dispositivo (`\\\\host\\share`, `//host/share`) y todo lo
+    que al resolverlo se salga de `server_dir` (incluidos `/Windows`, `\\Windows`
+    y `D:foo`, que `Path.is_absolute()` no considera absolutos en Windows).
+
+    Se usa desde `Config.validate()` y desde el agente (`resolve_mods`): una
+    `Config` construida sin `validate()` tampoco se cuela por el otro lado.
+    """
+    text = str(entry).strip() if isinstance(entry, str) else ""
+    if not text:
+        return "entrada vacía"
+    for bad in MOD_FORBIDDEN_CHARS:
+        if bad in text:
+            return f"no se admite {bad!r}"
+    if text.startswith(("\\\\", "//")):
+        return "no se admiten rutas UNC"
+    if any(segment in (".", "..") for segment in _mod_segments(text)):
+        return "no se admiten segmentos «.» ni «..»"
+    path = Path(text)
+    # En Windows una ruta UNC acaba en `drive`, no en `root`.
+    if path.drive.startswith(("\\\\", "//")):
+        return "no se admiten rutas UNC"
+    if path.is_absolute():
+        if path.drive and not path.root:
+            return "ruta absoluta sin raíz"
+        return None
+    # Relativa: con unidad (`D:foo`) o con raíz (`/Windows`, `\Windows`) se
+    # descartaría `server_dir` al unirla, así que no es una carpeta de mod.
+    if path.drive or path.root:
+        return "ruta relativa con unidad o raíz"
+    if server_dir is None or str(server_dir).strip() == "":
+        return "una ruta relativa exige dayz.server_dir"
+    root = Path(server_dir)
+    try:
+        resolved_root = root.resolve()
+        resolved = (root / path).resolve()
+    except (OSError, RuntimeError):
+        return "ruta no resoluble"
+    if resolved == resolved_root:
+        return "apunta a dayz.server_dir, no a un mod"
+    if not resolved.is_relative_to(resolved_root):
+        return "se sale de dayz.server_dir"
+    return None
+
+
+def resolve_mod_entry(entry: Any, server_dir: str | Path | None) -> Path | None:
+    """Carpeta del mod ya unida a `server_dir`, o `None` si no es segura."""
+    if mod_entry_problem(entry, server_dir) is not None:
+        return None
+    path = Path(str(entry).strip())
+    if path.is_absolute():
+        return path
+    if server_dir is None:
+        return None
+    return Path(server_dir) / path
+
 
 class ConfigError(Exception):
     """Configuración ausente, mal formada o insegura para arrancar."""
@@ -130,6 +199,10 @@ class DayzConfig:
     # "local" = la máquina del panel (que es la del servidor: lee sus ficheros);
     # o un nombre IANA ("Europe/Madrid") vía `zoneinfo`.
     adm_timezone: str = "local"
+    # B3 §3 (PLAN §2): lista de mods de reserva cuando no se puede leer la línea
+    # de comandos del `DayZServer_x64.exe`. Rutas relativas a `server_dir` o
+    # absolutas; **nunca** se recorren todos los `@*`.
+    mods: tuple[str, ...] = ()
 
 
 @dataclass
@@ -283,6 +356,17 @@ class Config:
             if not Path(self.dayz.server_dir).is_dir():
                 problems.append(
                     f"dayz.server_dir no es un directorio: {self.dayz.server_dir}"
+                )
+
+        # B3 §3: `[dayz] mods` es una lista de carpetas de mod, no una línea de
+        # comandos. Fail-closed: una entrada vacía, con `;`, con `~`, con `..`,
+        # una ruta UNC o una que se salga de `server_dir` no arranca el proceso
+        # (revisión de Neon, P1 #6).
+        for entry in self.dayz.mods:
+            problem = mod_entry_problem(entry, self.dayz.server_dir)
+            if problem is not None:
+                problems.append(
+                    f"dayz.mods tiene una entrada inválida: {entry!r} ({problem})"
                 )
 
         # BRIEF h4-admtime: la hora del ADM se lee en esta zona.
@@ -660,6 +744,7 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
         types_xml=_resolve(dayz.get("types_xml"), "dayz.types_xml", base),
         adm_timezone=_as_str(dayz.get("adm_timezone"), "dayz.adm_timezone", "local").strip()
         or "local",
+        mods=_as_str_list(dayz.get("mods"), "dayz.mods", ()),
     )
     cfg.rcon = RconConfig(
         host=_as_str(rcon.get("host"), "rcon.host", "127.0.0.1"),

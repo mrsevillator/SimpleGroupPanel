@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "source": "players.db",
+  "steam64": "76561190000000003",
+  "status": "no_row",
+  "detail": "El jugador no tiene fila en players.db",
+  "read_at": "2026-12-13T10:03:00Z",
+  "saved": {"saved_at": null, "precision_s": null, "db_mtime": "2026-12-13T10:02:38Z", "alive": false, "storage_version": null},
+  "catalog": {"state": "ready", "fingerprint": "test-catalog-min", "mods_source": "process", "mods": [], "unreadable": [], "unknown_classes": []},
+  "roots": [],
+  "nodes": []
+}

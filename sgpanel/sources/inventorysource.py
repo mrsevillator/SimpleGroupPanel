@@ -325,11 +325,10 @@ def request_snapshot(
         return False, f"mod: {code}{suffix}", dict(empty)
     data = doc.get("m_Data")
     try:
-        inventory.validate_snapshot(data)
+        inventory.validate_photo(data)
         if not isinstance(data, dict):
             raise inventory.SnapshotDataError("m_Data inválido: debe ser un objeto JSON")
-        player = data.get("player")
-        reported = str(player.get("steam64")) if isinstance(player, dict) else ""
+        reported = inventory.photo_steam64(data)
         if reported != steam64:
             raise inventory.SnapshotDataError(
                 f"la foto es de {reported or '?'} y se pidió {steam64}"

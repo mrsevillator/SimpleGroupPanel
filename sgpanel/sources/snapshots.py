@@ -96,13 +96,12 @@ def read_saved(
         return None
 
     try:
-        count = inventory.validate_snapshot(data)
+        count = inventory.validate_photo(data)
     except inventory.SnapshotDataError as exc:
         log.warning("foto de %s no leída: %s", steam64, exc)
         return None
 
-    player = data.get("player") if isinstance(data, dict) else None
-    reported = player.get("steam64") if isinstance(player, dict) else None
+    reported = inventory.photo_steam64(data)
     if reported != steam64:
         log.warning("foto de %s no leída: la foto es de %r", steam64, reported)
         return None

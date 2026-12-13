@@ -289,6 +289,7 @@ class CommandExecutor:
         clock: Callable[[], float] | None = None,
         groups_reader: Callable[[], Any] | None = None,
         db_path: str | Path | None = None,
+        inventory: Any | None = None,
     ) -> None:
         self.cfg = cfg
         self._clock = clock if clock is not None else time.time
@@ -297,6 +298,9 @@ class CommandExecutor:
         )
         self._db_path = self._resolve_db_path(cfg, db_path)
         self._results: OrderedDict[str, dict[str, Any]] = self._load_results()
+        #: B3: fuente de `players.db` (catálogo + lector + vigía). `None` = solo
+        #: la foto del mod, como antes de B3 (agente sin `server_dir`).
+        self.inventory = inventory
 
     def __len__(self) -> int:
         return len(self._results)
@@ -474,17 +478,23 @@ class CommandExecutor:
     def _execute_inventory(self, kind: str, args: dict[str, Any], cid: str) -> dict[str, Any]:
         """Inventario de §2: la foto guardada o una foto nueva por el canal.
 
-        `inventory_photo` lee (no escribe) el perfil. `inventory_snapshot` encola
-        `inventory_snapshot` en el canal elegido y espera el `outbox` del mod con
-        el plazo del contrato; ver `inventorysource.request_snapshot`. Nunca lanza:
-        un perfil raro (`status.json` u `outbox` manipulados, JSON anidado) vuelve
-        como `ok:false` con su `detail` en castellano y el bucle de órdenes sigue
-        vivo (revisión de Neon, P1 #5).
+        Desde B3 (PLAN §1) `inventory_photo` prueba primero `players.db`: si hay
+        catálogo listo y la base tiene algo para ese jugador, sirve el documento
+        de esquema 2. Si no, cae a la foto del mod de siempre
+        (`inventorysource.read_photo`, __no se retira__). `inventory_snapshot`
+        encola `inventory_snapshot` en el canal elegido y espera el `outbox` del
+        mod con el plazo del contrato; ver `inventorysource.request_snapshot`.
+        Nunca lanza: un perfil raro (`status.json` u `outbox` manipulados, JSON
+        anidado) vuelve como `ok:false` con su `detail` en castellano y el bucle
+        de órdenes sigue vivo (revisión de Neon, P1 #5).
         """
         profile = getattr(getattr(self.cfg, "dayz", None), "profile_dir", None)
         try:
             steam64 = _arg_steam64(args["steam64"])
             if kind == "inventory_photo":
+                wired = self._players_db_photo(steam64)
+                if wired is not None:
+                    return _result(cid, ok=True, detail="", data=wired)
                 photo, mod = inventorysource.read_photo(profile, steam64)
                 channel = inventorysource.snapshot_channel(profile)
                 data = {
@@ -499,6 +509,24 @@ class CommandExecutor:
             # Blindaje: nada tumba el bucle (RecursionError es un RuntimeError).
             return _result(cid, ok=False, detail=f"inventario: {type(exc).__name__}")
         return _result(cid, ok=ok, detail=detail, data=data)
+
+    def _players_db_photo(self, steam64: str) -> dict[str, Any] | None:
+        """El documento §3 de `players.db`, o `None` para caer a la foto del mod.
+
+        Solo `ok` y `partial` se sirven: `no_row`, `no_data` y `error` significan
+        que `players.db` no tiene nada que enseñar, y la foto del mod
+        (`StorageLogger`) puede seguir teniéndolo. Nunca lanza: el bucle de
+        órdenes sigue vivo pase lo que pase (BRIEF B3 §1).
+        """
+        source = self.inventory
+        if source is None:
+            return None
+        try:
+            data = source.photo_data(steam64)
+        except Exception as exc:  # noqa: BLE001 - una orden nunca rompe el bucle
+            logger.warning("inventario de players.db no servido: %s", type(exc).__name__)
+            return None
+        return data if isinstance(data, dict) else None
 
     def _execute_fs(self, kind: str, args: dict[str, Any], cid: str) -> dict[str, Any]:
         """Órdenes de lectura de §1: sin efectos, así que sin RCon ni acciones.

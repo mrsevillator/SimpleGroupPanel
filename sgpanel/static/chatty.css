@@ -1,0 +1,135 @@
+/* Vista «Chatty» (PLAN-FINAL §4.D).
+   Solo lo propio de la vista: el resto (tarjetas, tablas, insignias, botones,
+   avisos y paginador) usa app.css, que ya se carga antes. */
+
+.chatty-approx { margin-bottom: var(--s4); }
+
+.chatty-channels {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: var(--s3);
+  padding: var(--s3) 14px 14px;
+}
+
+.chatty-channel {
+  display: grid;
+  gap: var(--s2);
+  padding: 12px 13px;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: var(--small-radius);
+  min-width: 0;
+}
+
+.chatty-channel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s1) var(--s2);
+}
+
+.chatty-channel-head h3 { min-width: 0; overflow-wrap: anywhere; }
+
+.chatty-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+
+.chatty-channel .facts { margin-top: 0; }
+
+.chatty-channel-error { margin-top: 2px; }
+
+.chatty-channel-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 7px;
+  padding-top: 2px;
+  border-top: 1px solid var(--soft-line);
+}
+
+.chatty-channel-tools .field { flex: 1 1 140px; min-width: 0; font-size: 11.5px; }
+.chatty-channel-tools .field select { min-width: 0; width: 100%; }
+
+.chatty-accounts-tools { padding: 12px 14px 0; display: flex; flex-wrap: wrap; gap: 8px; }
+
+.chatty-device {
+  margin: 12px 14px 0;
+  padding: 12px 14px;
+  background: var(--inset);
+  border: 1px dashed var(--edge);
+  border-radius: var(--small-radius);
+  display: grid;
+  gap: var(--s2);
+}
+
+.chatty-code {
+  font-size: clamp(26px, 5vw, 40px);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: .18em;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.chatty-device a { color: var(--blue); overflow-wrap: anywhere; }
+
+.chatty-present-tools { gap: 12px; }
+.chatty-present-tools .field { max-width: 240px; }
+.chatty-present-tools .search { flex: 1 1 220px; min-width: 0; }
+
+#chatty-period {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: var(--small-radius);
+  overflow: hidden;
+  align-self: flex-end;
+}
+
+#chatty-period button {
+  flex: auto;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  color: var(--muted);
+  background: var(--inset);
+}
+
+#chatty-period button + button { border-left: 1px solid var(--line); }
+#chatty-period button:hover,
+#chatty-period button:focus-visible { background: var(--accent-bg); color: var(--text); outline-offset: -2px; }
+#chatty-period button[aria-pressed="true"] { background: var(--accent-bg); color: var(--text); }
+
+.chatty-suspects { display: inline-flex; align-items: center; gap: 6px; align-self: center; font-weight: 600; }
+
+.chatty-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 100%;
+  padding: 2px 0 0;
+  border: 0;
+}
+
+.chatty-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  font-size: 12px;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.chatty-kind:hover { border-color: var(--edge); }
+.chatty-kind .count { padding: 0 5px; font-size: 11px; }
+.chatty-kind:has(input:not(:checked)) { color: var(--dim); background: transparent; }
+
+.chatty-text { overflow-wrap: anywhere; max-width: 640px; }
+
+#chatty-accounts-note a, #chatty-device-status a { color: inherit; }
+
+@media (max-width: 700px) {
+  .chatty-channels { grid-template-columns: 1fr; }
+  #chatty-period { flex: 1 1 100%; }
+}

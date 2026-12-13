@@ -185,11 +185,12 @@ const views = [
   ["bans", "Bans", "ban", "players.ban", "Administración"],
   ["lists", "Whitelist y prioridad", "listCheck", "", "Administración"],
   ["chat", "Chat", "chat", "chat.use", "Administración"],
+  ["chatty", "Chatty", "eye", "chatty.view", "Administración"],
   ["access", "Accesos", "key", "users.view", "Administración"],
   ["sessions", "Sesiones", "clock", "audit.view", "Administración"],
   ["audit", "Auditoría", "log", "audit.view", "Administración"],
 ];
-const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", incidents: "i", bans: "b", lists: "w", chat: "c", access: "a", sessions: "s", audit: "u" };
+const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", incidents: "i", bans: "b", lists: "w", chat: "c", chatty: "t", access: "a", sessions: "s", audit: "u" };
 const has = (perm) => state.me?.perms.includes(perm) === true;
 const isPassword = () => !state.me.steam64 && state.me.session.idle_minutes === 0;
 function allowedView(name) {
@@ -197,7 +198,7 @@ function allowedView(name) {
   if (!state.me || !view) return false;
   if (name === "ranking") return !!server;
   if (name === "lists") return !!server && entryLists.some((list) => has(list.perm));
-  if ((name === "chat" || name === "events") && !server) return false;
+  if ((name === "chat" || name === "events" || name === "chatty") && !server) return false;
   if (name === "self") return !!state.me.steam64;
   if (name === "groups" && state.health?.groups?.status === "absent") return false;
   if (["access", "sessions"].includes(name) && isPassword()) return false;
@@ -253,6 +254,7 @@ function configureAccount(me) {
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
   if (allowedView("chat")) setupChat();
   if (allowedView("events")) setupEventHistory();
+  if (allowedView("chatty")) window.Chatty?.setup();
   $("#quick-search").hidden = !allowedView("players");
   put($("#shortcut-list"), views.filter(([id]) => allowedView(id)).map(([id, label]) =>
     `<div data-shortcut="${id}"><dt>${id === "lists" ? listTitle() : label}</dt><dd><kbd>g</kbd> <kbd>${viewKeys[id]}</kbd></dd></div>`).join("") +
@@ -312,6 +314,7 @@ const icons = {
   fit: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>',
   flag: '<path d="M5 22V3h14l-3 5 3 5H7v9z"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
 };
 function icon(name) {
   return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
@@ -704,6 +707,7 @@ const incidentRules = {
   build_blocked_daily: "Colocaciones bloqueadas", drop_blocked_daily: "Objetos soltados bloqueados",
   flag_expiring: "Bandera próxima a caducar",
   panel_while_playing: "Conectado al panel y jugando", panel_while_playing_recent: "Entró al juego tras salir del panel",
+  stream_sniping_suspect: "Posible stream sniping",
 };
 const incidentStates = { open: "Abierta", seen: "Vista", closed: "Cerrada" };
 const inbox = { rows: [], detail: null, marking: new Set(), actionError: "" };
@@ -843,6 +847,9 @@ function incidentEvidence(item) {
     case "drop_blocked_daily":
       fields = [["Día (UTC)", e.date], [item.rule === "build_blocked_daily" ? "Intentos de construir o desplegar bloqueados" : incidentRules.drop_blocked_daily, e.total],
         ["Umbral diario", e.threshold], ["Último bloqueo", incidentDate(e.last_iso)]];
+      break;
+    case "stream_sniping_suspect":
+      fields = [["Canal", e.channel], ["Espectador", e.viewer_login], ["Nick del jugador", e.player_name], ["Origen del nick", e.name_source], ["Puntuación", e.score == null ? null : e.score >= 0.999 ? "idéntico" : "parecido al " + Math.round(e.score * 100) + " %"], ["Regla", e.match_rule], ["Lista", e.presence_mode], ["En directo", e.live == null ? "Desconocido" : e.live ? "Sí" : "No"]];
       break;
     case "flag_expiring":
       fields = [["Caducidad", incidentDate(e.expires_iso)], ["Tiempo restante al evaluar", e.hours_left == null ? null : number.format(e.hours_left) + " h"],
@@ -5121,6 +5128,7 @@ async function loadEntries(list, sequence, signal) {
 
 const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, lists: 0 };
 async function loadView(name, force = false) {
+  if (name === "chatty") return window.Chatty?.load(force);
   if (name === "events") return loadEventHistory();
   if (!allowedView(name) || !Object.hasOwn(viewRequests, name)) return;
   if (name === "self" && !server) return;
@@ -5321,6 +5329,7 @@ function switchTab(name, load = true) {
   }
   if (load) window.scrollTo(0, 0);
   if (allowedView("chat") && chatSession?.open !== (name === "chat")) startChatPolling(name === "chat");
+  if (name !== "chatty") window.Chatty?.stop();
   activeTip = null;
   if (name === "map") scheduleMap();
   if (load && !server && name === "self") loadCard(state.selected);

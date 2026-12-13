@@ -193,3 +193,13 @@ async def app_css():
 @router.get("/static/app.js", dependencies=[Depends(require_session)])
 async def app_js():
     return static_response("app.js", "application/javascript")
+
+
+@router.get("/static/chatty.css", dependencies=[Depends(require_session)])
+async def chatty_css():
+    return static_response("chatty.css", "text/css")
+
+
+@router.get("/static/chatty.js", dependencies=[Depends(require_session)])
+async def chatty_js():
+    return static_response("chatty.js", "application/javascript")

@@ -7,7 +7,9 @@
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/login.css">
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/chatty.css">
   <script src="/static/app.js" defer></script>
+  <script src="/static/chatty.js" defer></script>
 </head>
 <body class="console">
 <a class="skip" href="#workspace">Saltar al contenido</a>
@@ -392,6 +394,114 @@
           </div>
         </form>
       </div>
+    </section>
+
+    <section id="tab-chatty" class="view" role="tabpanel" aria-labelledby="nav-chatty" hidden>
+      <div class="view-title">
+        <h1>Chatty</h1>
+        <span class="meta">Twitch · presencia aproximada</span>
+      </div>
+      <p id="chatty-status" class="notice warn" role="status" hidden></p>
+      <p class="notice chatty-approx">Esta lista es de cuentas de Twitch con el chat conectado. Quien mira sin iniciar sesión o con el chat cerrado no aparece. Una coincidencia de nick no prueba nada.</p>
+
+      <article class="card" aria-labelledby="chatty-channels-title">
+        <div class="card-bar">
+          <h2 id="chatty-channels-title"><span data-icon="eye"></span>Canales seguidos <span id="chatty-channels-count" class="count">—</span></h2>
+          <span class="meta" id="chatty-capabilities"></span>
+        </div>
+        <form id="chatty-channel-form" class="query-bar" hidden>
+          <label class="field">Canal de Twitch<input id="chatty-channel-login" type="search" maxlength="25" placeholder="login del canal" autocomplete="off" required></label>
+          <label class="field">Steam64 del streamer (opcional)<input id="chatty-channel-steam" type="search" inputmode="numeric" pattern="7656119[0-9]{10}" placeholder="76561190000000123" autocomplete="off"></label>
+          <label class="field">Cuenta de Twitch<select id="chatty-channel-account"><option value="">Sin cuenta: lista parcial por IRC</option></select></label>
+          <button type="submit" class="button accent">Seguir</button>
+        </form>
+        <p id="chatty-channel-error" class="notice error" role="alert" hidden></p>
+        <div id="chatty-channels" class="chatty-channels"></div>
+        <p id="chatty-channels-empty" class="card-note" hidden></p>
+      </article>
+
+      <article class="card" id="chatty-accounts-card" aria-labelledby="chatty-accounts-title" hidden>
+        <div class="card-bar">
+          <h2 id="chatty-accounts-title"><span data-icon="key"></span>Cuentas de Twitch</h2>
+          <span class="meta">Los tokens se guardan cifrados y no se muestran</span>
+        </div>
+        <p id="chatty-accounts-note" class="card-note" hidden></p>
+        <div class="chatty-accounts-tools"><button type="button" class="button" id="chatty-connect">Conectar cuenta de Twitch</button></div>
+        <div id="chatty-device" class="chatty-device" hidden>
+          <p>Pega este código en Twitch para autorizar la cuenta:</p>
+          <p id="chatty-device-code" class="chatty-code mono"></p>
+          <p><a id="chatty-device-link" href="https://www.twitch.tv/activate" target="_blank" rel="noopener noreferrer">Abrir Twitch en una pestaña nueva</a></p>
+          <p id="chatty-device-status" class="meta" role="status"></p>
+        </div>
+        <div class="table-wrap"><table aria-label="Cuentas de Twitch conectadas">
+          <thead><tr><th scope="col">Cuenta</th><th scope="col">Estado</th><th scope="col">Canales</th><th scope="col">Última validación</th><th scope="col"><span class="sr-only">Quitar</span></th></tr></thead>
+          <tbody id="chatty-accounts-body"></tbody></table></div>
+      </article>
+
+      <article class="card" aria-labelledby="chatty-present-title">
+        <div class="card-bar">
+          <h2 id="chatty-present-title"><span data-icon="users"></span>Presentes ahora</h2>
+          <span class="meta" id="chatty-present-meta"></span>
+        </div>
+        <div class="query-bar chatty-present-tools">
+          <label class="field">Canal<select id="chatty-present-channel"></select></label>
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar cuenta de Twitch</span>
+            <input id="chatty-present-search" type="search" maxlength="100" placeholder="Cuenta de Twitch" autocomplete="off"></label>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Cuentas con el chat conectado" tabindex="0">
+          <table aria-label="Cuentas con el chat conectado, aproximado">
+            <thead><tr><th scope="col">Cuenta</th><th scope="col">Desde</th><th scope="col">Última señal</th><th scope="col">Fuentes</th><th scope="col">Coincide</th></tr></thead>
+            <tbody id="chatty-present-body"><tr><td class="empty" colspan="5">Cargando presentes…</td></tr></tbody>
+          </table>
+        </div>
+        <p id="chatty-present-note" class="card-note">Lista aproximada: cuentas de Twitch con el chat conectado. Quien mira sin iniciar sesión o con el chat cerrado no aparece. Una coincidencia de nick no prueba nada.</p>
+      </article>
+
+      <article class="card" aria-labelledby="chatty-feed-title">
+        <div class="card-bar">
+          <h2 id="chatty-feed-title"><span data-icon="log"></span><span id="chatty-feed-total">Chat y eventos</span></h2>
+          <span class="meta">Descargar: <a id="chatty-download-csv" href="#" download>CSV</a> · <a id="chatty-download-jsonl" href="#" download>JSONL</a></span>
+        </div>
+        <form id="chatty-feed-form" class="query-bar" role="search" aria-label="Chat y eventos capturados">
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar por cuenta o texto</span>
+            <input id="chatty-feed-search" type="search" maxlength="100" placeholder="Cuenta, nombre o texto" autocomplete="off"></label>
+          <div id="chatty-period" role="group" aria-label="Periodo hasta ahora">
+            <button type="button" data-minutes="15">15 m</button>
+            <button type="button" data-minutes="60">1 h</button>
+            <button type="button" data-minutes="360">6 h</button>
+            <button type="button" data-minutes="1440">24 h</button>
+            <button type="button" data-minutes="0">Todo</button>
+          </div>
+          <label class="field">Canal<select id="chatty-feed-channel"><option value="">Todos los canales</option></select></label>
+          <label class="meta chatty-suspects"><input id="chatty-feed-suspects" type="checkbox"> Solo sospechosos</label>
+          <fieldset id="chatty-kinds" class="chatty-kinds"><legend class="sr-only">Tipos de evento y sus totales</legend></fieldset>
+        </form>
+        <div class="table-wrap" role="region" aria-label="Chat y eventos capturados" tabindex="0">
+          <table aria-label="Chat y eventos capturados, más recientes primero">
+            <thead><tr><th scope="col">Hora</th><th scope="col">Canal</th><th scope="col">Tipo</th><th scope="col">Cuenta</th><th scope="col">Texto</th></tr></thead>
+            <tbody id="chatty-feed-body"></tbody>
+          </table>
+        </div>
+        <div class="pager" id="chatty-feed-pager" hidden>
+          <span class="meta" id="chatty-feed-loaded" role="status"></span>
+          <span id="chatty-feed-error" class="error-text" role="alert" hidden></span>
+          <button type="button" class="button" id="chatty-feed-more">Cargar más</button>
+        </div>
+      </article>
+
+      <article class="card" aria-labelledby="chatty-matches-title">
+        <div class="card-bar">
+          <h2 id="chatty-matches-title"><span data-icon="alert"></span>Coincidencias recientes</h2>
+          <span class="meta">Indicio para revisar a mano, nunca una prueba</span>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Coincidencias de nick" tabindex="0">
+          <table aria-label="Coincidencias de nick entre presentes y jugadores">
+            <thead><tr><th scope="col">Canal</th><th scope="col">Espectador</th><th scope="col">Jugador</th><th scope="col">Origen del nick</th><th scope="col">Puntuación</th><th scope="col">Servidor</th><th scope="col">Última vez</th><th scope="col">Incidencia</th></tr></thead>
+            <tbody id="chatty-matches-body"><tr><td class="empty" colspan="8">Cargando coincidencias…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="card-note">La comparación es aproximada: «idéntico» es el caso de puntuación 1,0 tras normalizar el nombre. Un nick común puede coincidir sin que sea nadie.</p>
+      </article>
     </section>
 
     <section id="tab-access" class="view" role="tabpanel" aria-labelledby="nav-access" hidden>

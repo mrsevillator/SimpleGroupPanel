@@ -185,6 +185,11 @@
             <div id="map-status" class="map-message" role="status">Cargando posiciones…</div>
             <div id="map-tip" class="map-tip" role="tooltip" hidden></div>
           </div>
+          <div id="event-context" hidden>
+            <span role="status"></span>
+            <button type="button" class="button small" id="event-return">Volver a Eventos</button>
+            <button type="button" class="icon-button" id="event-dismiss" aria-label="Quitar marcador"><span data-icon="close"></span></button>
+          </div>
           <div class="map-toolbar">
             <div class="zoom-tools" role="group" aria-label="Escala del mapa">
               <button id="zoom-out" class="icon-button" aria-label="Alejar" title="Alejar"><span data-icon="minus"></span></button>
@@ -197,7 +202,7 @@
           <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
-          <div class="card-bar"><h2 id="events-title"><span data-icon="log"></span>Eventos del servidor</h2><span class="meta">Hora local</span></div>
+          <div class="card-bar"><h2 id="events-title"><span data-icon="log"></span><span id="events-title-label">Eventos del servidor</span></h2><span class="meta">Hora local</span></div>
           <fieldset id="event-filters"><legend class="sr-only">Filtrar eventos por categoría</legend></fieldset>
           <p id="events-status" class="card-note" role="status">Cargando eventos…</p>
           <ol id="event-list" tabindex="0" aria-label="Eventos del servidor, más recientes primero" hidden></ol>
@@ -215,6 +220,56 @@
           <p id="map-image-note" class="card-note" role="status" hidden></p>
         </aside>
       </div>
+    </section>
+
+    <section id="tab-events" class="view" role="tabpanel" aria-labelledby="nav-events" hidden>
+      <div class="view-title"><h1>Eventos</h1><span class="meta" id="events-zone">Hora local</span></div>
+      <article class="card">
+        <form id="events-query" class="query-bar" role="search" aria-label="Eventos del servidor">
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar por nombre, Steam64 o texto</span>
+            <input id="events-search" type="search" maxlength="100" placeholder="Jugador, Steam64 o texto (ej. AKM, WoodenCrate)"></label>
+          <button type="button" class="button" id="events-player" hidden></button>
+          <button type="button" class="button" id="events-share" hidden>Copiar enlace</button>
+          <button type="button" class="button" id="events-clear" disabled>Limpiar filtros</button>
+          <details id="events-filters" open>
+            <summary>Filtros</summary>
+            <div class="event-options">
+              <label class="field">Desde<input id="events-since" type="datetime-local"></label>
+              <label class="field">Hasta<input id="events-until" type="datetime-local"></label>
+              <div id="events-period" role="group" aria-label="Periodo hasta ahora">
+                <button type="button" data-minutes="15">15 m</button>
+                <button type="button" data-minutes="60">1 h</button>
+                <button type="button" data-minutes="360">6 h</button>
+                <button type="button" data-minutes="1440">24 h</button>
+                <button type="button" data-minutes="0">Todo</button>
+              </div>
+              <div id="events-sets" role="group" aria-label="Grupos de categorías">
+                <button type="button" data-set="all">Todas</button>
+                <button type="button" data-set="quiet">Sin objetos</button>
+                <button type="button" data-set="combat">Combate</button>
+              </div>
+              <fieldset id="events-categories" class="presets"><legend class="sr-only">Categorías y totales del servidor</legend></fieldset>
+              <span class="meta">Totales del servidor<span class="event-hint"> · Alt + clic para aislar una categoría</span></span>
+            </div>
+          </details>
+        </form>
+        <div class="card-bar">
+          <h2><span data-icon="log"></span><span id="events-total" role="status">Eventos del servidor</span></h2>
+          <div aria-live="polite"><button type="button" class="button small accent" id="events-new" hidden></button></div>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Historial de eventos" tabindex="0">
+          <table class="events-table reflow" aria-label="Eventos del servidor, más recientes primero">
+            <thead><tr><th scope="col">Hora</th><th scope="col">Categoría</th><th scope="col">Jugador</th><th scope="col">Descripción</th><th scope="col">Posición</th><th scope="col"><span class="sr-only">Copiar</span></th></tr></thead>
+            <tbody id="events-body"></tbody>
+          </table>
+        </div>
+        <div class="pager" id="events-pager" hidden>
+          <span class="meta" id="events-loaded" role="status"></span>
+          <span id="events-error" class="error-text" role="alert" hidden></span>
+          <button type="button" class="button" id="events-retry" hidden>Reintentar</button>
+          <button type="button" class="button" id="events-more" aria-controls="events-body">Cargar más</button>
+        </div>
+      </article>
     </section>
 
     <section id="tab-ranking" class="view" role="tabpanel" aria-labelledby="nav-ranking" hidden>

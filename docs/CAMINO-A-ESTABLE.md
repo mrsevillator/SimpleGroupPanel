@@ -1,0 +1,54 @@
+# Camino a la 2.0.0 estable
+
+Lista viva de lo que falta para publicar la 2.0 como versión estable y no como alpha. El plan es desplegar la
+última alpha en un servidor real una o dos semanas e ir tachando esta lista. Si en ese tiempo no aparece nada
+grave, se publica la 2.0.0.
+
+Un punto solo se tacha con evidencia: qué se comprobó, cómo y en qué versión. Lo que solo cubren los tests no
+cuenta como probado en real.
+
+## 1. Probado contra los servicios reales
+
+- [ ] **CFTools, lista maestra de baneos.** La tarjeta de Bans muestra baneos reales. Hoy CFTools responde 500 a
+      `GET` de la banlist (fallo suyo, pendiente de soporte); mientras dure, la tarjeta debe enseñar el aviso
+      ámbar y nunca «sin baneos».
+- [ ] **CFTools, nombres en whitelist y prioridad.** Tras unas horas con jugadores conectados, las entradas de
+      jugadores que han jugado muestran su nombre en vez del identificador.
+- [ ] **Steam, nombre y foto.** El central pide perfiles reales: la ficha, Accesos y Sesiones enseñan nombre y
+      avatar, sin 429 en el log.
+- [ ] **Inventario, lista de mods desde la línea de comandos.** Con un `DayZServer_x64` normal arrancado con
+      `-mod`, el agente informa `mods_source: process` y los objetos de esos mods salen con tamaño. (Probado con
+      DayZDiag en la alpha.6: allí salió `none`.)
+- [ ] **Inventario, vuelta a la foto del mod.** Con `players.db` ilegible o sin `server_dir`, el panel enseña la
+      foto que manda el mod. Hoy solo lo cubren los tests.
+- [x] **Inventario desde `players.db` con un jugador real.** Alpha.6: 14 objetos con su ranura, contenido y
+      tamaño; `saved_at` cambió con dos guardados reales del servidor.
+- [ ] **Chatty contra Twitch.** Seguir un canal real: llegan chat y eventos, la lista de presentes se llena, la
+      descarga de logs funciona y la alerta salta con una coincidencia de nick preparada a propósito.
+
+## 2. Despliegue y actualización
+
+- [ ] **Actualizar desde la 1.1.1.** Un panel 1.1.1 con sus datos (cuentas, permisos, historial) pasa a la 2.0
+      sin perder nada y sin pasos a mano que no estén en `docs/INSTALAR-2.0.md`.
+- [ ] **Central con varios agentes durante días.** Al menos dos agentes en máquinas distintas, una semana sin
+      reinicios a mano: reconexiones, cortes de red y reinicios del servidor DayZ.
+- [ ] **`world_size` en cada agente.** Las posiciones del mapa cuadran en todos los servidores.
+- [ ] **Instaladores.** `install-windows.ps1` e `install-agent.ps1` en una máquina limpia, siguiendo solo la
+      guía.
+
+## 3. Calidad del código
+
+- [x] **CI.** `.github/workflows/tests.yml` pasa la suite completa y comprueba la sintaxis del front en cada push
+      y PR.
+- [ ] **Test intermitente.** `tests/test_central_inventory.py`, el caso que falló una vez con `KeyError:
+      'pending'`: encontrar la causa y arreglarla, o explicar por qué no es un fallo real.
+- [ ] **Avisos menores del inventario.** Los 4 que dejó la revisión en el catálogo y el vigía de `saved_at`
+      (carreras entre hilos y un literal duplicado), listados en la PR #8.
+- [ ] **Revisión de lo que llegue después de la alpha.7.** Cada cambio nuevo pasa por su revisión antes de la
+      estable; nada entra en la 2.0.0 sin haber estado en una alpha.
+
+## Cuando todo esté tachado
+
+1. Subir la versión a `2.0.0` en `pyproject.toml`.
+2. Notas de la release con lo que cambia frente a la 1.1.1 y cómo actualizar.
+3. Publicarla como estable (Latest), con el OK del dueño.

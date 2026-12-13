@@ -1089,6 +1089,8 @@ def create_app(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            if central is not None:
+                central.chatty_store.close()
 
     app = FastAPI(
         docs_url=None,

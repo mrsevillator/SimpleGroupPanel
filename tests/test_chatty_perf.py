@@ -315,10 +315,8 @@ def test_la_purga_por_lotes_no_bloquea_una_lectura(tmp_path: Path):
 
 
 def test_la_purga_usa_una_sola_conexion_para_toda_la_pasada(tmp_path: Path, monkeypatch):
-    """Con una conexión por lote, la purga se quedaba a ratos sin conexión
-    abierta y, si la última en cerrarse era la de un lector, SQLite le hacía
-    pagar el checkpoint de todo el WAL (3,4 s en el runner de Windows de CI).
-    Con una sola conexión durante la pasada, ningún lector es la última."""
+    """La purga usa una única conexión propia para toda la pasada (un commit
+    por lote), no una por lote ni las del almacén."""
     store, _cfg = _store(tmp_path)
     channel = store.add_channel(login="canal_0")["id"]
     _bulk_events(store, [channel], 3 * 10_000 + 7)
@@ -333,3 +331,28 @@ def test_la_purga_usa_una_sola_conexion_para_toda_la_pasada(tmp_path: Path, monk
     counts = store.purge(now=T0 + 40 * 86400)
     assert counts["events"] == 3 * 10_000 + 7
     assert len(opened) == 1, f"la purga abrió {len(opened)} conexiones"
+
+
+def test_las_lecturas_no_cierran_conexiones_mientras_corre_la_purga(tmp_path: Path, monkeypatch):
+    """Medido en el runner de Windows de CI: cerrar una conexión SQLite mientras
+    otra hace el checkpoint del WAL espera a que acabe (3-23 s en ese disco).
+    Las lecturas del almacén reutilizan conexiones: tras la primera, no abren
+    ni cierran ninguna."""
+    import sqlite3 as _sqlite3
+
+    store, _cfg = _store(tmp_path)
+    channel = store.add_channel(login="canal_0")["id"]
+    store.events(channel_ids=[channel], limit=50)
+    opened: list[int] = []
+    real = _sqlite3.connect
+
+    def counting(*args, **kwargs):
+        opened.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_sqlite3, "connect", counting)
+    for _ in range(20):
+        store.events(channel_ids=[channel], limit=50)
+        store.channels()
+    assert opened == [], f"las lecturas abrieron {len(opened)} conexiones nuevas"
+    store.close()

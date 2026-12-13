@@ -76,6 +76,38 @@ NAME_HISTORY_RETENTION_DAYS = 365.0
 #: Borrado por lotes de la purga (no bloquear la BD).
 PURGE_BATCH = 10_000
 
+#: Conexiones libres que el almacén guarda para reutilizar.
+POOL_IDLE_MAX = 8
+
+
+class _PooledConnection:
+    """Conexión de `ChattyStore`: `close()` la devuelve al almacén en vez de cerrarla.
+
+    Medido en el runner de Windows de CI: cerrar una conexión SQLite mientras
+    otra hace el checkpoint del WAL (que copia a la base y hace fsync) espera a
+    que ese checkpoint acabe, y en un disco lento son segundos. La consulta en
+    sí no espera. Con conexiones reutilizadas, una lectura de la vista no cierra
+    nada mientras corre la purga.
+
+    `close()` deshace lo que quede sin `commit`, igual que haría cerrarla.
+    """
+
+    __slots__ = ("_raw", "_store", "_closed")
+
+    def __init__(self, raw: sqlite3.Connection, store: "ChattyStore") -> None:
+        self._raw = raw
+        self._store = store
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._store._release(self._raw)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chatty_channels (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -383,13 +415,41 @@ class ChattyStore:
         self._clock = clock if clock is not None else time.time
         self._lock = threading.RLock()
         self._last_purge_day = ""
+        self._idle: list[sqlite3.Connection] = []
+        self._idle_lock = threading.Lock()
         init_db(self.db_path)
 
     def _now(self, now: float | None) -> float:
         return float(self._clock() if now is None else now)
 
     def _conn(self) -> sqlite3.Connection:
-        return audit.connect(self.db_path)
+        """Una conexión del almacén (reutilizada); `close()` la devuelve."""
+        with self._idle_lock:
+            raw = self._idle.pop() if self._idle else None
+        if raw is None:
+            raw = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+            raw.row_factory = sqlite3.Row
+        return _PooledConnection(raw, self)  # type: ignore[return-value]
+
+    def _release(self, raw: sqlite3.Connection) -> None:
+        try:
+            if raw.in_transaction:
+                raw.rollback()
+        except sqlite3.Error:
+            raw.close()
+            return
+        with self._idle_lock:
+            if len(self._idle) < POOL_IDLE_MAX:
+                self._idle.append(raw)
+                return
+        raw.close()
+
+    def close(self) -> None:
+        """Cierra las conexiones guardadas (apagado del panel y tests)."""
+        with self._idle_lock:
+            idle, self._idle = self._idle, []
+        for raw in idle:
+            raw.close()
 
     # -- canales ----------------------------------------------------------
     def channels(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -1782,13 +1842,10 @@ class ChattyStore:
         retention = float(self.config.retention_days) * 86400.0
         cutoff = stamp - retention
         names_cutoff = stamp - NAME_HISTORY_RETENTION_DAYS * 86400.0
-        # Una sola conexión para toda la pasada. Con una por lote, la purga se
-        # quedaba a ratos sin conexión abierta, y si en ese momento la última
-        # que se cerraba era la de un lector, SQLite le hacía pagar a él el
-        # checkpoint de todo el WAL de los lotes: segundos de espera en un disco
-        # lento. Con la conexión de la purga abierta, ningún lector es la última,
-        # y el checkpoint final lo paga la purga al cerrar.
-        conn = self._conn()
+        # Una conexión propia (no del almacén) para toda la pasada, con un commit
+        # por lote. Los checkpoints del WAL corren aquí; las lecturas de la vista
+        # usan conexiones reutilizadas que no se cierran mientras tanto.
+        conn = audit.connect(self.db_path)
         try:
             counts = {
                 "events": self._purge_table(conn, "chatty_events", "at < ?", (cutoff,)),

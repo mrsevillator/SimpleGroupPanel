@@ -555,9 +555,8 @@ def test_deshabilitar_cierra_sesiones_en_la_misma_transaccion(db: Path) -> None:
     user = users.get(db, STEAM64)
     assert user is not None and user["disabled"] is True
     assert len(closer.calls) == 1
-    conn, steam64, now = closer.calls[0]
+    _conn, steam64, now = closer.calls[0]
     assert (steam64, now) == (STEAM64, T0 + 60)
-    assert isinstance(conn, sqlite3.Connection)
     assert len(entries) == 1
     entry = entries[0]
     assert (entry.action, entry.target) == ("disable", STEAM64)

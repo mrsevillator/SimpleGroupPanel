@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from .. import inventory, incidents
+from .. import audit, inventory, incidents
 from ..app import Panel
 from .config import AgentConfig, load_agent_config
 from .runner import AgentRunner
@@ -62,6 +62,8 @@ def create_agent_app(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            # El panel del agente lee y escribe la BD con el pool de `audit`.
+            audit.close_pool()
 
     app = FastAPI(
         docs_url=None,

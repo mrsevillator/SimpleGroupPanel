@@ -2,11 +2,13 @@
 
 En Chatty se midió en el runner de Windows de CI que cerrar una conexión SQLite
 mientras otra conexión hace el checkpoint del WAL espera a que ese checkpoint
-acabe (de 3 a 23 s en ese disco). El resto del panel abre y cierra una conexión
-por llamada con `audit.connect`. Estos tests ponen un lector de la vista contra
-los escritores largos del panel (la purga de `server_events`, la purga de la
-auditoría y las fotos con muchos eventos) y miden cuánto tarda cada lectura y
-cuánto de eso se va en `close()`.
+acabe (de 3 a 23 s en ese disco). El resto del panel usaba `audit.connect`, que
+abría y cerraba una conexión por llamada; ahora `audit.connect` devuelve una
+conexión de un pool por fichero de BD y su `close()` la devuelve al pool (los
+`close()` reales se cuentan aquí sobre las conexiones de debajo). Estos tests
+ponen un lector de la vista contra los escritores largos del panel (la purga de
+`server_events`, la purga de la auditoría y las fotos con muchos eventos) y miden
+cuánto tarda cada lectura y cuánto de eso se va en `close()`.
 """
 
 from __future__ import annotations
@@ -44,7 +46,13 @@ class _TimedConnection(sqlite3.Connection):
 
 @pytest.fixture
 def timed_connect(monkeypatch):
-    """Sustituye `audit.connect` por una que mide el `close()` de cada conexión."""
+    """Cronometra los `close()` reales de las conexiones de debajo del pool.
+
+    `audit.connect` ya no abre y cierra una conexión por llamada: las reutiliza
+    (pool por fichero de BD). Los `close()` que se miden son los de las
+    conexiones de debajo (`audit._open_raw`), que tras el arreglo son pocos: los
+    del tope del pool y los del apagado entre tests.
+    """
 
     closes: list[float] = []
 
@@ -53,12 +61,15 @@ def timed_connect(monkeypatch):
 
     Timed.closes = closes
 
-    def connect(db_path):
-        conn = sqlite3.connect(str(db_path), timeout=5.0, factory=Timed)
+    def open_raw(db_path):
+        conn = sqlite3.connect(
+            str(db_path), timeout=5.0, check_same_thread=False, factory=Timed
+        )
         conn.row_factory = sqlite3.Row
         return conn
 
-    monkeypatch.setattr(audit, "connect", connect)
+    monkeypatch.setattr(audit, "_open_raw", open_raw)
+    audit.close_pool()  # sin conexiones guardadas de otros tests
     return closes
 
 
@@ -141,10 +152,11 @@ def _race(read, write) -> tuple[list[float], float]:
 def _report(label: str, latencies: list[float], closes: list[float], elapsed: float) -> str:
     ordered = sorted(latencies)
     closes_sorted = sorted(closes)
+    worst_close = f"{closes_sorted[-1] * 1000:.0f} ms" if closes_sorted else "sin cierres reales"
     return (
         f"\n{label}: escritor {elapsed * 1000:.0f} ms; {len(latencies)} lecturas, "
         f"peor {ordered[-1] * 1000:.0f} ms, mediana {ordered[len(ordered) // 2] * 1000:.0f} ms; "
-        f"close() peor {closes_sorted[-1] * 1000:.0f} ms "
+        f"close() peor {worst_close} "
         f"(>100 ms: {sum(1 for c in closes if c > 0.1)} de {len(closes)})"
     )
 

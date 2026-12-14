@@ -285,7 +285,7 @@ function configureAccount(me) {
 const icons = {
   tasks: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/>',
   photo: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 5-6 5 5"/>',
-  move: '<path d="M3 8h17l-4-4M21 16H4l4 4"/>',
+  move: '<circle cx="5" cy="12" r="1.25"/><circle cx="12" cy="12" r="1.25"/><circle cx="19" cy="12" r="1.25"/>',
   clip: '<path d="m20 11-8.5 8.5a6 6 0 0 1-8.5-8.5l8-8A4 4 0 0 1 17 9l-8 8a2 2 0 0 1-3-3l8-8"/>',
   remove: '<path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/>',
   ranking: '<path d="M3 21h18M4 17v-6h5v6M9 17V4h6v13m0-9h5v9"/>',
@@ -5760,6 +5760,8 @@ function setup() {
 const taskBoard = (() => {
   const panel = $("#tab-tasks"), board = $("#tasks-board"), detail = $("#task-detail");
   const editor = $("#task-editor"), mover = $("#task-move"), viewer = $("#task-image");
+  const confirmation = $("#task-confirm"), detailBody = $("#task-detail > .dialog-pad");
+  const boardError = $("#tasks-error"), detailStatus = $("#task-detail-status");
   const compose = $("#task-compose"), text = $("#task-text"), files = $("#task-files");
   const editable = () => has("tasks.edit");
   const visible = () => state.tab === "tasks" && !document.hidden;
@@ -5791,22 +5793,33 @@ const taskBoard = (() => {
     } else button.textContent = label;
     return button;
   }
-  function message(node, value = "") {
-    node.textContent = value;
+  function message(node, value = "", kind = "") {
+    if (node === detailStatus) {
+      node.dataset.kind = kind;
+      node.classList.toggle("error", kind === "error");
+      node.setAttribute("role", kind === "error" ? "alert" : "status");
+    }
+    const content = node === boardError ? node.firstElementChild : node;
+    content.textContent = value;
     node.hidden = !value;
+  }
+  $("#tasks-error button").onclick = () => message(boardError);
+  function closeDetail() {
+    detailRequest++;
+    for (const dialog of [viewer, confirmation, editor, detail]) dialog.close();
   }
   function reset() {
     if (writing) writing.controls.forEach((node) => { node.disabled = false; });
     writing = drag = data = selected = null;
-    detailRequest++;
-    for (const dialog of [viewer, mover, editor, detail]) dialog.close();
+    mover.close();
+    closeDetail();
     clearDraft();
     board.replaceChildren();
     $("#tasks-server").textContent = server.name || server.id;
-    $("#tasks-readonly").hidden = !allowedView("tasks") || editable();
+    $("#tasks-readonly").hidden = true;
     $("#task-new").hidden = $("#tasks-retry").hidden = true;
     $("#tasks-progress").textContent = "";
-    message($("#tasks-error"));
+    message(boardError);
     message($("#tasks-moved"));
     message($("#tasks-status"));
   }
@@ -5832,20 +5845,19 @@ const taskBoard = (() => {
         render();
       }
       $("#tasks-retry").hidden = true;
-      message($("#tasks-error"));
+      message(boardError);
       message($("#tasks-status"));
       if (detail.open && !current()) {
-        viewer.close();
-        editor.close();
-        detail.close();
-        message($("#tasks-error"), "La tarea ya no está disponible.");
+        closeDetail();
+        message(boardError, "La tarea ya no está disponible.");
       } else if (detail.open) loadDetail();
     } catch (error) {
       if (sequence !== viewRequests.tasks || !canLoad()) return;
-      if (error.status === 403 || error.status === 404) reset();
+      const unavailable = [403, 404].includes(error.status);
+      if (unavailable) reset();
       message($("#tasks-status"));
-      message($("#tasks-error"), error.message);
-      $("#tasks-retry").hidden = false;
+      message(boardError, error.message);
+      $("#tasks-retry").hidden = unavailable;
     }
   }
   $("#tasks-retry").onclick = () => loadView("tasks");
@@ -5856,8 +5868,11 @@ const taskBoard = (() => {
     node.hidden = !label;
     return node;
   }
+  function authorName(author) {
+    return author?.name?.trim() || "Sin nombre";
+  }
   function avatar(name) {
-    const node = el("span", "task-avatar", name.trim().slice(0, 1).toUpperCase());
+    const node = el("span", "task-avatar", [...name][0].toUpperCase());
     node.setAttribute("aria-hidden", "true");
     return node;
   }
@@ -5868,18 +5883,22 @@ const taskBoard = (() => {
     open.id = "task-open-" + task.id;
     open.setAttribute("aria-haspopup", "dialog");
     const top = el("span", "task-row task-top");
-    top.append(tag(task.label), el("span", "mono", "#" + task.id));
+    const label = tag(task.label);
+    top.append(label, el("span", "mono", "#" + task.id));
     const foot = el("span", "task-row task-foot");
-    const author = task.created_by.name || "Sin nombre";
+    const author = authorName(task.created_by);
+    const description = ["Tarea #" + task.id + ": " + task.title, label.textContent, "por " + author];
     foot.append(avatar(author), el("span", "task-author", author));
-    for (const [symbol, count, label] of [
-      ["chat", task.comment_count, "comentarios"], ["photo", task.attachment_count, "capturas"],
+    for (const [symbol, count, unit] of [
+      ["chat", task.comment_count, "comentario"], ["photo", task.attachment_count, "captura"],
     ]) {
-      const stat = el("span", "task-stat");
-      stat.append(glyph(symbol), String(count), el("span", "sr-only", " " + label));
-      stat.title = count + " " + label;
+      const stat = el("span", count ? "task-stat" : "task-stat is-zero");
+      stat.append(glyph(symbol), String(count));
+      stat.title = count + " " + unit + (count === 1 ? "" : "s");
+      description.push(stat.title);
       foot.append(stat);
     }
+    open.setAttribute("aria-label", description.filter(Boolean).join(", "));
     open.append(top, el("strong", "", task.title), foot);
     item.append(open);
     if (editable()) {
@@ -5903,13 +5922,19 @@ const taskBoard = (() => {
     const focus = board.contains(document.activeElement) && document.activeElement;
     const total = data.tasks.length;
     $("#task-new").hidden = !editable();
+    $("#tasks-readonly").hidden = editable();
     $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" : "";
     board.replaceChildren();
     if (!total) {
       const empty = el("div", "task-empty");
       empty.append(glyph("tasks"), el("h2", "", "Todavía no hay tareas"));
-      if (editable()) empty.append(el("p", "muted", "Crea la primera tarea con «Nueva tarea»."));
+      if (editable()) {
+        const first = action("Crear primera tarea", "button accent", newTask);
+        first.setAttribute("aria-haspopup", "dialog");
+        empty.append(first);
+      }
       board.append(empty);
+      return;
     }
     for (const col of data.columns) {
       const section = el("section", "task-lane");
@@ -5928,8 +5953,11 @@ const taskBoard = (() => {
       const list = el("ol");
       list.append(...tasks.map(card));
       section.append(heading, list);
-      if (!tasks.length && total) section.append(el("p", "empty", "Sin tareas"));
+      if (!tasks.length) section.append(el("p", "empty", "Sin tareas"));
       section.ondragover = (event) => targetDrop(event, section);
+      section.ondragleave = (event) => {
+        if (section.classList.contains("drop-zone") && !section.contains(event.relatedTarget)) clearTarget();
+      };
       section.ondrop = (event) => {
         if (!drag) return;
         const before = targetDrop(event, section), task = drag;
@@ -5978,6 +6006,7 @@ const taskBoard = (() => {
       button.dataset.column = col.id;
       button.prepend(el("span", "task-dot"));
       button.disabled = col.id === task.column;
+      if (button.disabled) button.append(el("span", "sr-only", " (columna actual)"));
       button.append(glyph(button.disabled ? "check" : "arrow"));
       return button;
     }));
@@ -5992,20 +6021,23 @@ const taskBoard = (() => {
   function move(task, column, before) {
     if (writing || !editable()) return;
     const previous = data.tasks, siblings = inColumn(column);
-    if (task.column === column && (siblings[siblings.findIndex((item) => item.id === task.id) + 1]?.id ?? null) === before) return;
     const ordered = previous.filter((item) => item.id !== task.id);
-    ordered.splice(before == null ? ordered.length : ordered.findIndex((item) => item.id === before),
-      0, { ...task, column });
+    const index = ordered.findIndex((item) => item.column === column && item.id === before);
+    if (index < 0) before = null;
+    if (task.column === column && (siblings[siblings.findIndex((item) => item.id === task.id) + 1]?.id ?? null) === before) return;
+    ordered.splice(index < 0 ? ordered.length : index, 0, { ...task, column });
     data.tasks = ordered;
     render();
     write(task.id + "/move", { column, before_id: before }, () => {
       const position = inColumn(column).findIndex((item) => item.id === task.id) + 1;
-      const status = detail.open ? $("#task-detail-status") : $("#tasks-moved");
-      message(status, "Tarea movida a «" + columnName(column) + "», posición " + position + ".");
+      const status = detail.open ? detailStatus : $("#tasks-moved");
+      message(status, "Tarea movida a «" + columnName(column) + "», posición " + position + ".", "moved");
+      if (detail.open) status.scrollIntoView({ block: "nearest" });
     }, () => {
       data.tasks = previous;
       $("#task-column").value = task.column;
       render();
+      return "Se ha recuperado la posición original de la tarea.";
     });
   }
 
@@ -6019,7 +6051,7 @@ const taskBoard = (() => {
     detailRequest++;
     const errorBox = editor.open ? $("#task-editor-error") :
       path.endsWith("/comments") ? $("#task-compose-error") :
-      detail.open ? $("#task-detail-status") : $("#tasks-error");
+      detail.open ? detailStatus : boardError;
     message(errorBox);
     const controls = token.controls = $$(
       "#task-form :is(input,textarea,select,button[type=submit]), #task-compose button, #task-text, " +
@@ -6031,9 +6063,9 @@ const taskBoard = (() => {
       if (token !== writing) return;
     } catch (error) {
       if (token !== writing) return;
-      rollback?.();
-      const target = errorBox.closest("dialog:not([open])") ? $("#tasks-error") : errorBox;
-      message(target, error.message);
+      const recovery = rollback?.();
+      const target = errorBox.closest("dialog:not([open])") ? (detail.open ? detailStatus : boardError) : errorBox;
+      message(target, [error.message, recovery].filter(Boolean).join(" "), "error");
       target.scrollIntoView({ block: "nearest" });
     } finally {
       if (token === writing) {
@@ -6064,7 +6096,10 @@ const taskBoard = (() => {
     message($("#task-editor-error"));
     showDialog(editor, opener);
   }
-  $("#task-new").onclick = (event) => edit(null, "pendiente", event.currentTarget);
+  function newTask(event) {
+    edit(null, "pendiente", event.currentTarget);
+  }
+  $("#task-new").onclick = newTask;
   $("#task-edit").onclick = (event) => edit(current(), current().column, event.currentTarget);
   $("#task-form").onsubmit = (event) => {
     event.preventDefault();
@@ -6077,22 +6112,37 @@ const taskBoard = (() => {
     const body = { title, body: $("#task-description").value, label: $("#task-label").value || null };
     if (!editing) body.column = $("#task-initial").value;
     write(editing ? String(editing.id) : "", body, (task) => {
-      editor.close();
       if (editing) data.tasks = data.tasks.map((item) => item.id === task.id ? task : item);
       else data.tasks.push(task);
       render();
+      if (!editing) editor.opener = $("#task-open-" + task.id);
+      editor.close();
       if (detail.open) showTask(task);
       else $("#task-open-" + task.id)?.focus();
     });
   };
-  $("#task-delete").onclick = () => {
+  function confirmDelete(opener, title, description, accept) {
+    if (writing || !editable()) return;
+    $("#task-confirm-title").textContent = $("#task-confirm-delete").textContent = title;
+    $("#task-confirm-body").textContent = description;
+    $("#task-confirm-delete").onclick = () => {
+      confirmation.close();
+      accept();
+    };
+    showDialog(confirmation, opener);
+  }
+  $("#task-delete").onclick = (event) => {
     const task = current();
-    if (!task?.can_delete || !confirm("¿Borrar la tarea y todos sus comentarios y capturas?")) return;
-    write(task.id + "/delete", undefined, () => {
-      detail.close();
-      data.tasks = data.tasks.filter((item) => item.id !== task.id);
-      render();
-      $("#task-new").focus();
+    if (!task?.can_delete) return;
+    confirmDelete(event.currentTarget, "Borrar tarea", "Se borrará «" + task.title +
+      "» con todos sus comentarios y capturas. Esta acción no se puede deshacer.", () => {
+      if (!current()?.can_delete) return;
+      write(task.id + "/delete", undefined, () => {
+        detail.close();
+        data.tasks = data.tasks.filter((item) => item.id !== task.id);
+        render();
+        $("#task-new").focus();
+      });
     });
   };
   $("#task-column").onchange = (event) => move(current(), event.target.value, null);
@@ -6107,28 +6157,34 @@ const taskBoard = (() => {
     $("#task-number").textContent = "Tarea #" + task.id;
     $("#task-tag").replaceChildren(tag(task.label));
     $("#task-title").textContent = task.title;
-    $("#task-by").replaceChildren(task.created_by.name, " · ", stamp(task.created_at));
+    $("#task-by").replaceChildren(authorName(task.created_by), " · ", stamp(task.created_at));
     $("#task-body").textContent = task.body || "Sin descripción.";
     const column = $("#task-column");
     if (!column.length) options(column, data.columns, task.column);
     column.value = task.column;
-    column.disabled = !editable();
+    column.disabled = column.hidden = column.labels[0].hidden = !editable();
+    const name = $("#task-column-name");
+    name.hidden = editable();
+    name.dataset.column = task.column;
+    name.replaceChildren(el("span", "task-dot"), columnName(task.column));
     $("#task-edit").hidden = compose.hidden = !editable();
     $("#task-delete").hidden = !editable() || !task.can_delete;
   }
   function commentNode(comment) {
     const node = el("article", "task-comment");
     const header = el("div", "task-row");
-    header.append(avatar(comment.author.name), el("strong", "", comment.author.name), stamp(comment.created_at));
+    const author = authorName(comment.author);
+    header.append(avatar(author), el("strong", "", author), stamp(comment.created_at));
     if (editable() && comment.can_delete) {
       const remove = action("Borrar comentario", "task-remove", () => {
-        if (!writing && confirm("¿Borrar este comentario y sus capturas?")) {
+        confirmDelete(remove, "Borrar comentario", "Se borrarán este comentario y sus capturas. Esta acción no se puede deshacer.", () => {
           write(selected + "/comments/" + comment.id + "/delete", undefined, () => {
             node.remove();
             text.focus();
           });
-        }
+        });
       }, "remove");
+      remove.setAttribute("aria-haspopup", "dialog");
       remove.id = "task-remove-" + comment.id;
       header.append(remove);
     }
@@ -6137,11 +6193,14 @@ const taskBoard = (() => {
     const images = el("div", "task-row task-thumbs");
     for (const [index, attachment] of comment.attachments.entries()) {
       const image = el("img");
-      image.alt = "Captura " + (index + 1) + " de " + comment.author.name;
+      image.alt = "Captura " + (index + 1) + " de " + author;
       image.src = serverPath("tasks/attachments/" + attachment.id);
       const button = action("", "task-thumb", () => {
         $("#task-image-title").textContent = image.alt;
-        $("#task-image img").src = image.src;
+        const enlarged = el("img");
+        enlarged.alt = "";
+        enlarged.src = image.src;
+        $("#task-image img").replaceWith(enlarged);
         showDialog(viewer, button);
       });
       button.id = "task-img-" + attachment.id;
@@ -6152,6 +6211,9 @@ const taskBoard = (() => {
     if (images.childElementCount) node.append(images);
     return node;
   }
+  viewer.addEventListener("close", () => {
+    if (!viewer.open) $("#task-image img").removeAttribute("src");
+  });
   function openDetail(task, opener) {
     if (writing) return;
     selected = task.id;
@@ -6160,9 +6222,9 @@ const taskBoard = (() => {
     showTask(task);
     $("#task-comments").replaceChildren();
     $("#task-comment-count").textContent = task.comment_count;
-    message($("#task-detail-status"), "Cargando comentarios…");
+    message(detailStatus, "Cargando comentarios…");
     showDialog(detail, opener);
-    detail.scrollTop = 0;
+    detailBody.scrollTop = 0;
     loadDetail();
   }
   detail.addEventListener("close", () => {
@@ -6177,9 +6239,15 @@ const taskBoard = (() => {
     try {
       const { task, comments } = await request(serverPath("tasks/" + selected));
       if (sequence !== detailRequest || !detail.open) return;
+      if (JSON.stringify(current()) !== JSON.stringify(task)) {
+        data.tasks = data.tasks.map((item) => item.id === task.id ? task : item).sort((a, b) => a.position - b.position);
+        render();
+      }
       showTask(task);
       $("#task-comment-count").textContent = comments.length;
-      message($("#task-detail-status"));
+      // Conservar la confirmación durante la relectura inmediata tras el POST.
+      if (detailStatus.dataset.kind === "moved") delete detailStatus.dataset.kind;
+      else message(detailStatus);
       const snapshot = JSON.stringify(comments);
       if (lastComments === snapshot) return;
       lastComments = snapshot;
@@ -6190,12 +6258,18 @@ const taskBoard = (() => {
       if (!focus.isConnected) recoverFocus(focus);
     } catch (error) {
       if (sequence !== detailRequest || !detail.open) return;
-      if ([403, 404].includes(error.status)) {
-        viewer.close();
-        editor.close();
-        detail.close();
-        message($("#tasks-error"), error.message);
-      } else message($("#task-detail-status"), error.message);
+      if (error.status === 403 || error.status === 404) {
+        // Una lista en vuelo no debe restituir datos que la ficha acaba de retirar.
+        viewRequests.tasks++;
+        panel.removeAttribute("aria-busy");
+        if (error.status === 403) reset();
+        else {
+          closeDetail();
+          data.tasks = data.tasks.filter((item) => item.id !== selected);
+          render();
+        }
+        message(boardError, error.message);
+      } else message(detailStatus, error.message, "error");
     }
   }
 
@@ -6249,13 +6323,14 @@ const taskBoard = (() => {
         continue;
       }
       const node = el("div", "task-preview"), entry = { node, ready: false };
-      const label = file.name + " · " + Math.ceil(file.size / 1024) + " KiB";
+      const name = file.name || "captura";
+      const label = name + " · " + Math.ceil(file.size / 1024) + " KiB";
       node.title = label;
       function remove() {
         pending = pending.filter((item) => item !== entry);
         node.remove();
       }
-      node.append(el("small", "", label), action("Quitar " + file.name, "icon-button", () => {
+      node.append(el("small", "", label), action("Quitar " + name, "icon-button", () => {
         remove();
         message(warning);
         $("#task-attach").focus();
@@ -6285,6 +6360,7 @@ const taskBoard = (() => {
     if (!compose.contains(event.relatedTarget)) compose.classList.remove("drop-zone");
   };
   compose.ondrop = (event) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     compose.classList.remove("drop-zone");
     attach(event.dataTransfer.files);
@@ -6306,7 +6382,7 @@ const taskBoard = (() => {
       list.append(commentNode(comment));
       $("#task-comment-count").textContent = list.childElementCount;
       text.focus();
-      detail.scrollTop = detail.scrollHeight;
+      detailBody.scrollTop = detailBody.scrollHeight;
     });
   };
 

@@ -300,13 +300,16 @@
         <h1>Tareas de <span id="tasks-server"></span></h1>
         <div class="task-row">
           <span id="tasks-progress" class="meta"></span>
-          <span id="tasks-readonly" class="count" hidden>Solo lectura</span>
+          <span id="tasks-readonly" class="badge" hidden>Solo lectura</span>
           <button id="task-new" class="button accent" aria-haspopup="dialog" hidden><span data-icon="plus"></span>Nueva tarea</button>
         </div>
       </div>
-      <div id="tasks-status" role="status"></div>
+      <div id="tasks-status" class="empty" role="status" hidden></div>
       <span class="sr-only" id="tasks-moved" role="status"></span>
-      <div id="tasks-error" class="notice error" role="alert" hidden></div>
+      <div id="tasks-error" class="notice error task-row" role="alert" hidden>
+        <span></span>
+        <button class="icon-button" aria-label="Descartar aviso"><span data-icon="close"></span></button>
+      </div>
       <button id="tasks-retry" class="button" hidden><span data-icon="refresh"></span>Reintentar</button>
       <div id="tasks-board"></div>
     </section>
@@ -577,7 +580,7 @@
     <div class="task-row"><span id="task-number" class="meta mono"></span><span id="task-tag"></span></div>
     <div class="task-row">
       <button id="task-edit" class="button small" aria-haspopup="dialog" hidden>Editar</button>
-      <button id="task-delete" class="icon-button" aria-label="Borrar tarea" title="Borrar tarea" hidden><span data-icon="remove"></span></button>
+      <button id="task-delete" class="icon-button" aria-haspopup="dialog" aria-label="Borrar tarea" title="Borrar tarea" hidden><span data-icon="remove"></span></button>
       <button class="icon-button" data-close aria-label="Cerrar tarea"><span data-icon="close"></span></button>
     </div>
   </div>
@@ -586,6 +589,7 @@
     <div id="task-by" class="meta"></div>
     <div class="task-row task-state">
       <label for="task-column">Columna</label><select id="task-column"></select>
+      <span class="task-row" id="task-column-name" hidden></span>
     </div>
     <p id="task-body" class="task-copy"></p>
     <p id="task-detail-status" class="notice" role="status" hidden></p>
@@ -604,6 +608,18 @@
       <button class="button accent" type="submit"><span data-icon="send"></span>Comentar</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="task-confirm" class="modal" aria-labelledby="task-confirm-title" aria-describedby="task-confirm-body">
+  <div class="dialog-bar">
+    <h2 id="task-confirm-title"></h2>
+    <button class="icon-button" data-close aria-label="Cerrar confirmación"><span data-icon="close"></span></button>
+  </div>
+  <p class="dialog-pad" id="task-confirm-body"></p>
+  <div class="dialog-foot">
+    <button class="button" data-close autofocus>Cancelar</button>
+    <button class="button danger-primary" id="task-confirm-delete"></button>
+  </div>
 </dialog>
 
 <dialog id="task-editor" class="modal" aria-labelledby="task-editor-title">
@@ -635,10 +651,16 @@
   </div>
   <div class="dialog-pad">
     <strong id="task-move-name"></strong>
-    <div id="task-destinations"></div>
-    <div class="task-row">
-      <button id="task-up" class="button"><span data-icon="chevron"></span>Subir</button>
-      <button id="task-down" class="button"><span data-icon="chevron"></span>Bajar</button>
+    <div role="group" aria-labelledby="task-destination-label">
+      <p class="meta" id="task-destination-label">Mover a columna</p>
+      <div id="task-destinations"></div>
+    </div>
+    <div role="group" aria-labelledby="task-order-label">
+      <p class="meta" id="task-order-label">Orden en esta columna</p>
+      <div class="task-row">
+        <button id="task-up" class="button"><span data-icon="chevron"></span>Subir</button>
+        <button id="task-down" class="button"><span data-icon="chevron"></span>Bajar</button>
+      </div>
     </div>
   </div>
 </dialog>
@@ -648,7 +670,7 @@
     <h2 id="task-image-title">Captura</h2>
     <button class="icon-button" data-close aria-label="Cerrar captura"><span data-icon="close"></span></button>
   </div>
-  <img alt="Captura ampliada">
+  <img alt="">
 </dialog>
 
 <dialog id="shortcut-dialog" class="modal" aria-labelledby="shortcut-title">

@@ -23,7 +23,7 @@ import sqlite3
 import time
 from typing import Any
 
-from . import audit, inventory_db, orders
+from . import audit, background, inventory_db, orders
 from .config import Config
 from .sources import adminqueue
 
@@ -986,7 +986,7 @@ async def queued_poller(cfg: Config, interval: float = POLL_QUEUED_INTERVAL_SECO
     while True:
         await asyncio.sleep(delay)
         try:
-            await asyncio.to_thread(poll_queued_orders, cfg)
+            await background.to_thread_waiting(poll_queued_orders, cfg)
         except (sqlite3.Error, OSError):
             continue
 

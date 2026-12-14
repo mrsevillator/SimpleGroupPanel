@@ -6,11 +6,12 @@ oráculo real está en `test_catalog_real.py`, que se salta sin `SGPANEL_DAYZ_DI
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import pytest
 
-from sgpanel.catalog import build_catalog, strings
+from sgpanel.catalog import build_catalog, merge, pbo, store, strings
 
 from . import pbofake
 
@@ -260,3 +261,206 @@ def test_changing_the_csv_invalidates_the_catalog(tmp_path: Path, parsed: list[i
     assert second.fingerprint != first.fingerprint
     assert second.lookup("TShirt_Beige")["display_name"] == "Camiseta de lino"
     assert len(parsed) == 1
+
+
+# ---------------------------------------------------------------------------
+# Regresiones de la revisión (orden, caché rota/ausente, CSV malformado, método)
+# ---------------------------------------------------------------------------
+def _patched_config(
+    name: str,
+    display_name: str,
+    size: tuple[int, int],
+    patch_name: str,
+    required: tuple[str, ...] = (),
+) -> bytes:
+    builder = pbofake.RapBuilder()
+    patch = builder.cls("CfgPatches").cls(patch_name)
+    patch.set("requiredAddons", list(required))
+    node = builder.cls("CfgVehicles").cls(name, "Clothing")
+    node.set("displayName", display_name)
+    node.set("itemSize", list(size))
+    return builder.build()
+
+
+def test_translations_follow_required_addons_order(tmp_path: Path) -> None:
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    mod = tmp_path / "@Mod"
+    (mod / "Addons").mkdir(parents=True)
+    # `a_override.pbo` va antes alfabéticamente, pero depende de `Base`.
+    (mod / "Addons" / "a_override.pbo").write_bytes(
+        pbofake.build_pbo(
+            [
+                ("config.bin", _patched_config("Demo", "$STR_demo", (4, 3), "Override", ("Base",))),
+                ("stringtable.csv", _csv([{"key": "str_demo", "spanish": "Override"}])),
+            ]
+        )
+    )
+    (mod / "Addons" / "z_base.pbo").write_bytes(
+        pbofake.build_pbo(
+            [
+                ("config.bin", _patched_config("Demo", "$STR_demo", (2, 3), "Base")),
+                ("stringtable.csv", _csv([{"key": "str_demo", "spanish": "Base"}])),
+            ]
+        )
+    )
+    catalog = build_catalog(server, [mod], tmp_path / "cache")
+    assert catalog.state == "ready", catalog.error
+    entry = catalog.lookup("Demo")
+    assert entry is not None
+    assert entry["size"] == [4, 3]
+    assert entry["display_name"] == "Override"
+
+
+def test_missing_strings_cache_is_recovered(tmp_path: Path) -> None:
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    cache = tmp_path / "cache"
+    first = build_catalog(server, [], cache)
+    assert first.lookup("Demo")["display_name"] == "Camisa"
+    (sidecar,) = cache.glob("strings-*.json")
+
+    sidecar.unlink()
+    for path in cache.glob("effective-*.json"):
+        path.unlink()
+    recovered = build_catalog(server, [], cache)
+    assert recovered.state == "ready", recovered.error
+    assert recovered.lookup("Demo")["display_name"] == "Camisa"
+    assert sidecar.is_file()
+
+
+def test_corrupt_strings_cache_is_healed(tmp_path: Path) -> None:
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    cache = tmp_path / "cache"
+    first = build_catalog(server, [], cache)
+    assert first.lookup("Demo")["display_name"] == "Camisa"
+    (sidecar,) = cache.glob("strings-*.json")
+
+    sidecar.write_bytes(b"\xff")
+    for path in cache.glob("effective-*.json"):
+        path.unlink()
+    healed = build_catalog(server, [], cache)
+    assert healed.state == "ready", healed.error
+    assert healed.lookup("Demo")["display_name"] == "Camisa"
+
+
+def test_reader_revision_bump_keeps_translations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    cache = tmp_path / "cache"
+    first = build_catalog(server, [], cache)
+    assert first.lookup("Demo")["display_name"] == "Camisa"
+
+    monkeypatch.setattr(store, "READER_REVISION", "catalog-b1-99")
+    monkeypatch.setattr(merge, "READER_REVISION", "catalog-b1-99")
+    upgraded = build_catalog(server, [], cache)
+    assert upgraded.state == "ready", upgraded.error
+    assert upgraded.fingerprint != first.fingerprint
+    assert upgraded.lookup("Demo")["display_name"] == "Camisa"
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        b"spanish,english\r\nstr_demo,Shirt\r\n",
+        b'Language,spanish\r\nstr_demo,"Roto\r\nstr_other,Abrigo\r\n',
+    ],
+)
+def test_malformed_csv_does_not_override_valid_vanilla(
+    tmp_path: Path, malformed: bytes
+) -> None:
+    assert strings.parse_table(malformed) is None
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    mod = tmp_path / "@Mod"
+    (mod / "Addons").mkdir(parents=True)
+    (mod / "Addons" / "bad.pbo").write_bytes(
+        pbofake.build_pbo([("stringtable.csv", malformed)])
+    )
+    catalog = build_catalog(server, [mod], tmp_path / "cache")
+    assert catalog.state == "ready", catalog.error
+    assert catalog.lookup("Demo")["display_name"] == "Camisa"
+
+
+def test_unsupported_compression_method_is_not_read_or_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path, [])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    big_csv = _csv([{"key": f"str_k{i}", "spanish": "Camisa"} for i in range(2000)])
+    payload = bytearray(pbofake.build_pbo([("stringtable.csv", big_csv)]))
+    marker = b"stringtable.csv\x00"
+    struct.pack_into("<I", payload, payload.index(marker) + len(marker), 0x7F)
+    (server / "dta" / "languagecore.pbo").write_bytes(bytes(payload))
+
+    read_calls: list[str] = []
+    bytes_read: list[int] = []
+    original_read = pbo.Pbo.read
+    original_open = open
+
+    def counting_read(bundle: pbo.Pbo, entry: pbo.PboEntry) -> bytes:
+        read_calls.append(entry.name)
+        return original_read(bundle, entry)
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        handle = original_open(file, mode, *args, **kwargs)
+        if mode == "rb" and Path(file).name == "languagecore.pbo":
+            orig = handle.read
+
+            class _Proxy:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return handle.__exit__(*exc)
+
+                def seek(self, *a, **kw):
+                    return handle.seek(*a, **kw)
+
+                def tell(self):
+                    return handle.tell()
+
+                def fileno(self):
+                    return handle.fileno()
+
+                def read(self, n=-1):
+                    data = orig(n)
+                    bytes_read.append(len(data))
+                    return data
+
+            return _Proxy()
+        return handle
+
+    monkeypatch.setattr(pbo.Pbo, "read", counting_read)
+    monkeypatch.setattr(pbo, "open", tracking_open, raising=False)
+
+    cache = tmp_path / "cache"
+    first = build_catalog(server, [], cache)
+    assert first.state == "ready", first.error
+    assert first.lookup("Demo")["display_name"] is None
+    # Ni siquiera en frío debe cargar el cuerpo de un miembro con método 0x7f.
+    assert max(bytes_read, default=0) < len(big_csv)
+
+    read_calls.clear()
+    bytes_read.clear()
+    second = build_catalog(server, [], cache)
+    assert second.state == "ready", second.error
+    assert second.fingerprint == first.fingerprint
+    # En caliente, el fallo está recordado en el índice: ni abre ni llama a `read`.
+    assert "stringtable.csv" not in read_calls
+    assert bytes_read == []

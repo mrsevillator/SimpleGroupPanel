@@ -38,7 +38,7 @@ READER_REVISION = "catalog-b1-2"
 
 @dataclass
 class Addon:
-    """Un PBO con config: sus árboles por miembro, su mod y su posición."""
+    """Un PBO con config o textos: sus árboles por miembro, mod, posición y tabla."""
 
     key: str
     mod: str | None
@@ -46,6 +46,7 @@ class Addon:
     configs: list[RapClass] = field(default_factory=list)
     partial: bool = False
     path: Path | None = None
+    texts: Mapping[str, str] | None = None
 
     def patches(self) -> dict[str, list[str]]:
         """`CfgPatches` de todos sus miembros: nombre -> requiredAddons."""
@@ -315,15 +316,30 @@ def _cargo(chain: list[RapClass], resolver: _Resolver) -> tuple[list[int] | None
     return None, False
 
 
+def _merge_texts(
+    ordered: list[Addon], extra: Mapping[str, str] | None
+) -> dict[str, str] | None:
+    """Tabla de textos en el mismo orden de carga que los configs (`requiredAddons`)."""
+    merged: dict[str, str] = {}
+    for addon in ordered:
+        if addon.texts:
+            merged.update(addon.texts)
+    if extra:
+        merged.update(extra)
+    return merged or None
+
+
 def build_entries(
     addons: list[Addon], texts: Mapping[str, str] | None = None
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Mezcla los addons y devuelve ({clase en minúsculas: entrada}, avisos).
 
-    `texts` es la tabla del `stringtable.csv` (clave en minúsculas) con la que
-    se resuelven los `displayName` que son referencias `$STR_...`.
+    Los textos de cada addon (`Addon.texts`) se fusionan en el mismo orden
+    topológico que sus configs (`requiredAddons`); si se pasa `texts`, se
+    aplica encima como tabla plana.
     """
     ordered, warnings = order_addons(addons)
+    merged_texts = _merge_texts(ordered, texts)
     roots = build_roots(ordered)
     resolver = _Resolver(roots, warnings)
     entries: dict[str, dict[str, Any]] = {}
@@ -336,5 +352,5 @@ def build_entries(
                 continue
             chain = resolver.chain(root_key, node)
             props = resolver.props(node, resolver.root_lookup(root_key))
-            entries[key] = _entry(node, props, chain, resolver, texts)
+            entries[key] = _entry(node, props, chain, resolver, merged_texts)
     return entries, warnings

@@ -207,6 +207,10 @@ class Pbo:
 
     def read(self, entry: PboEntry) -> bytes:
         """Devuelve el contenido descomprimido de `entry`."""
+        if entry.method not in (METHOD_UNCOMPRESSED, METHOD_VERS, METHOD_PACKED):
+            raise PboError(f"método de compresión desconocido {entry.method:#x}")
+        if entry.method == METHOD_PACKED and (entry.original_size or 0) > MAX_EXPANDED:
+            raise PboError(f"miembro {entry.name} declara un tamaño excesivo")
         if entry.data_size == 0:
             return b""
         try:
@@ -218,12 +222,8 @@ class Pbo:
         if len(raw) != entry.data_size:
             raise PboError(f"miembro truncado en {self.path}: {entry.name}")
         if entry.method != METHOD_PACKED:
-            if entry.method not in (METHOD_UNCOMPRESSED, METHOD_VERS):
-                raise PboError(f"método de compresión desconocido {entry.method:#x}")
             return raw
         expected = entry.original_size or 0
-        if expected > MAX_EXPANDED:
-            raise PboError(f"miembro {entry.name} declara un tamaño excesivo")
         limit = expected or MAX_EXPANDED
         out = lzss_expand(raw, limit)
         if expected and len(out) < expected:

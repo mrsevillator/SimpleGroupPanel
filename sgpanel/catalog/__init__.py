@@ -146,12 +146,14 @@ def _prepare(
 
 def _prepare_strings(
     cache: store.Store, path: Path, key: str
-) -> tuple[str, dict[str, str] | None]:
-    """sha del `stringtable.csv` ("" si no lo trae) y su tabla si hubo que leer.
+) -> tuple[str, bytes | None]:
+    """sha del `stringtable.csv` ("" si no trae o es ilegible) y bytes si se leyó.
 
     Igual que con los configs, la firma `(tamaño, mtime_ns)` del PBO decide si
     hay que releerlo: un arranque en caliente no vuelve a tocar los 4,9 MB.
-    Un PBO con el CSV ilegible se queda sin textos y no tumba el catálogo.
+    Un fallo determinista del PBO (p. ej. método de compresión no soportado o
+    miembro truncado) se recuerda en el índice por firma; un `OSError`
+    transitorio no se recuerda.
     """
     try:
         info = path.stat()
@@ -168,29 +170,43 @@ def _prepare_strings(
             cache.remember_strings(key, signature, "")
             return "", None
         data = bundle.read(member)
-    except pbo.PboError:
+    except pbo.PboError as exc:
+        if not isinstance(exc.__cause__, OSError):
+            cache.remember_strings(key, signature, "")
         return "", None
     digest = hashlib.sha256(data).hexdigest()
     cache.remember_strings(key, signature, digest)
+    return digest, data
+
+
+def _materialise_strings(
+    cache: store.Store,
+    path: Path,
+    digest: str,
+    data: bytes | None,
+) -> dict[str, str] | None:
+    """Tabla de textos de un PBO, recuperándola del disco si falta o caducó."""
+    if not digest:
+        return None
     table = cache.load_strings(digest)
-    if table is None:
-        table = strings.parse_table(data)
+    if table is not None:
+        return table
+    if data is None:
+        try:
+            bundle = pbo.Pbo(path)
+            member = bundle.stringtable()
+            if member is None:
+                return None
+            data = bundle.read(member)
+        except pbo.PboError:
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        table = cache.load_strings(digest)
         if table is not None:
-            cache.save_strings(digest, table)
-    return digest, table
-
-
-def _texts(
-    cache: store.Store, sources: list[tuple[str, str, dict[str, str] | None]]
-) -> dict[str, str]:
-    """Tabla de textos del catálogo: gana el último PBO en orden de carga."""
-    table: dict[str, str] = {}
-    for _key, digest, parsed in sources:
-        if not digest:
-            continue
-        loaded = parsed if parsed is not None else cache.load_strings(digest)
-        if loaded:
-            table.update(loaded)
+            return table
+    parsed = strings.parse_table(data)
+    table = parsed if parsed is not None else {}
+    cache.save_strings(digest, table)
     return table
 
 
@@ -251,42 +267,61 @@ def build_catalog(
         if not server.is_dir():
             raise CatalogError(f"no existe el directorio del servidor: {server}")
         candidates: list[tuple[Path, str, str | None, int]] = []
+        dta = _child_dir(server, "dta")
         for path in _vanilla_pbos(server):
-            candidates.append((path, _relative_key(path, server), None, 0))
-        for order, mod in enumerate(mods, start=1):
+            order = 0 if dta is not None and path.parent == dta else 1
+            candidates.append((path, _relative_key(path, server), None, order))
+        for order, mod in enumerate(mods, start=2):
             for path in _mod_pbos(mod):
                 candidates.append((path, _relative_key(path, mod, mod.name), mod.name, order))
         if not candidates:
             raise CatalogError(f"sin PBO bajo {server}")
 
-        prepared: list[tuple[Path, str, str | None, int, str | None, list[tuple[str, bytes]] | None]] = []
+        prepared: list[
+            tuple[
+                Path,
+                str,
+                str | None,
+                int,
+                str | None,
+                list[tuple[str, bytes]] | None,
+                str,
+                bytes | None,
+            ]
+        ] = []
         digests: list[tuple[str, str | None]] = []
         text_digests: list[tuple[str, str | None]] = []
-        text_sources: list[tuple[str, str, dict[str, str] | None]] = []
         unreadable: list[str] = []
         for path, key, mod, order in candidates:
             digest, members = _prepare(cache, path, key)
-            prepared.append((path, key, mod, order, digest, members))
             digests.append((key, digest))
             if digest is None:
                 unreadable.append(key)
-            string_digest, table = _prepare_strings(cache, path, key)
+            string_digest, string_data = _prepare_strings(cache, path, key)
             text_digests.append((key, string_digest))
-            text_sources.append((key, string_digest, table))
+            prepared.append(
+                (path, key, mod, order, digest, members, string_digest, string_data)
+            )
 
         fingerprint = store.fingerprint(digests, text_digests)
         payload = cache.load_effective(fingerprint)
         if payload is None:
             addons: list[merge.Addon] = []
-            for path, key, mod, order, digest, members in prepared:
-                if not digest:
-                    continue
-                addon = _materialise(cache, path, key, mod, order, digest, members)
-                if addon is None:
-                    unreadable.append(key)
-                    continue
-                addons.append(addon)
-            entries, warnings = merge.build_entries(addons, _texts(cache, text_sources))
+            for path, key, mod, order, digest, members, string_digest, string_data in prepared:
+                addon: merge.Addon | None = None
+                if digest:
+                    addon = _materialise(cache, path, key, mod, order, digest, members)
+                    if addon is None:
+                        unreadable.append(key)
+                table = _materialise_strings(cache, path, string_digest, string_data)
+                if addon is not None:
+                    addon.texts = table
+                    addons.append(addon)
+                elif table:
+                    addons.append(
+                        merge.Addon(key=key, mod=mod, order=order, configs=[], path=path, texts=table)
+                    )
+            entries, warnings = merge.build_entries(addons)
             payload = {
                 "schema": store.CACHE_SCHEMA,
                 "revision": merge.READER_REVISION,

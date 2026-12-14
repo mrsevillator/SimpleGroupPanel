@@ -1,6 +1,6 @@
 """Caché en disco del catálogo: configs parseados y catálogo resuelto.
 
-Cuatro capas:
+Tres capas:
 
 - `addon-<sha256 del config>.json`: árbol sin resolver de un PBO. Es inmutable
   (el nombre es el hash de su contenido).
@@ -37,7 +37,7 @@ STRINGS_KEY = "#stringtable"
 def _read_json(path: Path) -> Any:
     try:
         text = path.read_text("utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         return json.loads(text)

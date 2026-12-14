@@ -17,6 +17,9 @@ from __future__ import annotations
 import csv
 import io
 
+#: Cabecera obligatoria de la columna de claves en el formato BIS.
+KEY_COLUMN = "language"
+
 #: Columnas de texto, en orden de preferencia.
 LANGUAGES = ("spanish", "english", "original")
 
@@ -49,13 +52,20 @@ def parse_table(data: bytes) -> dict[str, str] | None:
     text = _decode(data)
     if text is None:
         return None
-    rows = csv.reader(io.StringIO(text, newline=""))
+    rows = csv.reader(io.StringIO(text, newline=""), strict=True)
     try:
         header = next(rows, None)
         if not header:
             return None
         columns = [column.strip().lower() for column in header]
-        wanted = [columns.index(language) for language in LANGUAGES if language in columns]
+        if columns[0] != KEY_COLUMN:
+            return None
+        value_columns = columns[1:]
+        wanted = [
+            value_columns.index(language) + 1
+            for language in LANGUAGES
+            if language in value_columns
+        ]
         if not wanted:
             return None
         table: dict[str, str] = {}

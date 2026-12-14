@@ -439,43 +439,37 @@ def test_helix_emite_join_al_abrir_presencia(tmp_path: Path):
 # -- 10. `_requeue` es lineal ------------------------------------------------
 
 
-def test_requeue_no_es_cuadratico_con_la_cola_llena(monkeypatch):
-    import tempfile
-
+def test_requeue_no_es_cuadratico_con_la_cola_llena(tmp_path: Path, monkeypatch):
     from .test_chatty_irc import _service as _irc_service
 
-    with tempfile.TemporaryDirectory() as tmp:
-        service, store, clock = _irc_service(Path(tmp))
-        service._pending = [{"kind": "message", "n": index} for index in range(MAX_PENDING)]
-        batch = [{"kind": "message", "n": -index} for index in range(5000)]
-        start = time.perf_counter()
-        dropped = service._requeue(batch)
-        took = time.perf_counter() - start
-        assert dropped == 5000
-        assert len(service._pending) == MAX_PENDING
-        assert took < 0.1, f"{took * 1000:.0f} ms con el lock tomado"
+    service, store, clock = _irc_service(tmp_path)
+    service._pending = [{"kind": "message", "n": index} for index in range(MAX_PENDING)]
+    batch = [{"kind": "message", "n": -index} for index in range(5000)]
+    start = time.perf_counter()
+    dropped = service._requeue(batch)
+    took = time.perf_counter() - start
+    assert dropped == 5000
+    assert len(service._pending) == MAX_PENDING
+    assert took < 0.1, f"{took * 1000:.0f} ms con el lock tomado"
 
 
-def test_requeue_descarta_antes_los_join_y_los_part(monkeypatch):
+def test_requeue_descarta_antes_los_join_y_los_part(tmp_path: Path, monkeypatch):
     from sgpanel.central import chatty_capture
 
-    import tempfile
-
     from .test_chatty_irc import _service as _irc_service
 
-    with tempfile.TemporaryDirectory() as tmp:
-        service, store, clock = _irc_service(Path(tmp))
-        monkeypatch.setattr(chatty_capture, "MAX_PENDING", 4)
-        service._pending = [
-            {"kind": "join", "n": 1},
-            {"kind": "message", "n": 2},
-            {"kind": "message", "n": 3},
-            {"kind": "message", "n": 4},
-        ]
-        batch = [{"kind": "message", "n": 5}, {"kind": "part", "n": 6}]
-        assert service._requeue(batch) == 2
-        # Primero fuera el PART del lote y el JOIN viejo; los mensajes se quedan.
-        assert [item["kind"] for item in service._pending] == ["message"] * 4
+    service, store, clock = _irc_service(tmp_path)
+    monkeypatch.setattr(chatty_capture, "MAX_PENDING", 4)
+    service._pending = [
+        {"kind": "join", "n": 1},
+        {"kind": "message", "n": 2},
+        {"kind": "message", "n": 3},
+        {"kind": "message", "n": 4},
+    ]
+    batch = [{"kind": "message", "n": 5}, {"kind": "part", "n": 6}]
+    assert service._requeue(batch) == 2
+    # Primero fuera el PART del lote y el JOIN viejo; los mensajes se quedan.
+    assert [item["kind"] for item in service._pending] == ["message"] * 4
 
 
 # -- 11. el gate falla cerrado ----------------------------------------------

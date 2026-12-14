@@ -668,3 +668,58 @@ def test_memory_abre_una_bd_nueva_en_cada_llamada(
         second.close()
     assert [tuple(row) for row in rows] == []
     assert len(opens) == 2, "`connect(':memory:')` reutilizó una conexión (BD compartida)"
+
+
+# -- 15. El préstamo no toca el disco para resolver la ruta -------------------
+
+
+def test_prestamos_y_lecturas_no_resuelven_la_ruta_cada_vez(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tras la primera vez, ni `connect` ni las lecturas llaman a `Path.resolve()`.
+
+    En Windows `resolve()` abre el fichero de la BD y, durante el checkpoint del
+    WAL de una purga, esa apertura esperó más de 1 s en el runner de CI. Una
+    lectura de la vista no debe pagar eso en cada préstamo.
+    """
+    db = tmp_path / "panel.db"
+    audit.init_db(db)
+    audit.log(db, "kick", actor="admin", target="76561190000000001")
+    audit.recent(db, limit=5)  # primera vez: aquí sí se resuelve
+    relative = Path(db.name)
+    monkeypatch.chdir(tmp_path)
+    audit.recent(relative, limit=5)
+
+    calls: list[str] = []
+    real_resolve = Path.resolve
+
+    def counting_resolve(self, *args, **kwargs):
+        calls.append(str(self))
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    for _ in range(20):
+        conn = audit.connect(db)
+        conn.close()
+        assert audit.recent(db, limit=5)
+        assert audit.recent(str(db), limit=5)
+        assert audit.recent(relative, limit=5)
+    audit.close_pool(db)
+    assert calls == [], f"{len(calls)} llamadas a Path.resolve() en préstamos ya resueltos"
+
+
+def test_la_ruta_relativa_sigue_al_directorio_de_trabajo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """La caché de rutas no confunde dos BDs con el mismo nombre relativo."""
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    audit.init_db("panel.db")
+    audit.log("panel.db", "kick", actor="admin", target="76561190000000001")
+    monkeypatch.chdir(second)
+    audit.init_db("panel.db")
+    assert audit.recent("panel.db", limit=5) == []
+    monkeypatch.chdir(first)
+    assert [row["target"] for row in audit.recent("panel.db", limit=5)] == ["76561190000000001"]

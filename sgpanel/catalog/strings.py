@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 
 #: Cabecera obligatoria de la columna de claves en el formato BIS.
 KEY_COLUMN = "language"
@@ -47,10 +48,28 @@ def _decode(data: bytes) -> str | None:
     return None
 
 
+#: Campo RFC 4180 (entrecomillado con `""` escapado, o sin comillas) + separador.
+_CSV_FIELD = re.compile(
+    r'(?:"[^"]*+(?:""[^"]*+)*+"|[^",\r\n]*+)(?:,|\r\n|\r|\n|\Z)'
+)
+
+
+def _has_valid_quotes(text: str) -> bool:
+    """Comprueba comillas RFC 4180: ningún campo sin entrecomillar lleva `"`."""
+    pos = 0
+    end = len(text)
+    while pos < end:
+        match = _CSV_FIELD.match(text, pos)
+        if match is None or match.end() == pos:
+            return False
+        pos = match.end()
+    return True
+
+
 def parse_table(data: bytes) -> dict[str, str] | None:
     """Tabla `clave en minúsculas -> texto` de un `stringtable.csv`, o None."""
     text = _decode(data)
-    if text is None:
+    if text is None or not _has_valid_quotes(text):
         return None
     rows = csv.reader(io.StringIO(text, newline=""), strict=True)
     try:

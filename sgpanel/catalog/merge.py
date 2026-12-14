@@ -33,7 +33,7 @@ from .rap import OP_APPEND, OP_DELETE, OP_SET, RapClass
 ROOT_NAMES = ("cfgvehicles", "cfgweapons", "cfgmagazines")
 
 #: Se sube a la huella de caché: cambiar el lector invalida lo resuelto.
-READER_REVISION = "catalog-b1-2"
+READER_REVISION = "catalog-b1-3"
 
 
 @dataclass

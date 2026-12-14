@@ -146,19 +146,19 @@ def _prepare(
 
 def _prepare_strings(
     cache: store.Store, path: Path, key: str
-) -> tuple[str, bytes | None]:
-    """sha del `stringtable.csv` ("" si no trae o es ilegible) y bytes si se leyó.
+) -> tuple[str | None, bytes | None]:
+    """sha del `stringtable.csv` ("" sin tabla, None fallo transitorio) y bytes.
 
     Igual que con los configs, la firma `(tamaño, mtime_ns)` del PBO decide si
     hay que releerlo: un arranque en caliente no vuelve a tocar los 4,9 MB.
     Un fallo determinista del PBO (p. ej. método de compresión no soportado o
-    miembro truncado) se recuerda en el índice por firma; un `OSError`
-    transitorio no se recuerda.
+    miembro truncado) se recuerda en el índice por firma como `""`; un
+    `OSError` transitorio devuelve `None` sin recordarse.
     """
     try:
         info = path.stat()
     except OSError:
-        return "", None
+        return None, None
     signature = (info.st_size, info.st_mtime_ns)
     remembered = cache.remembered_strings(key, signature)
     if remembered is not None:
@@ -173,7 +173,8 @@ def _prepare_strings(
     except pbo.PboError as exc:
         if not isinstance(exc.__cause__, OSError):
             cache.remember_strings(key, signature, "")
-        return "", None
+            return "", None
+        return None, None
     digest = hashlib.sha256(data).hexdigest()
     cache.remember_strings(key, signature, digest)
     return digest, data
@@ -182,7 +183,7 @@ def _prepare_strings(
 def _materialise_strings(
     cache: store.Store,
     path: Path,
-    digest: str,
+    digest: str | None,
     data: bytes | None,
 ) -> dict[str, str] | None:
     """Tabla de textos de un PBO, recuperándola del disco si falta o caducó."""
@@ -285,28 +286,32 @@ def build_catalog(
                 int,
                 str | None,
                 list[tuple[str, bytes]] | None,
-                str,
+                str | None,
                 bytes | None,
             ]
         ] = []
         digests: list[tuple[str, str | None]] = []
         text_digests: list[tuple[str, str | None]] = []
         unreadable: list[str] = []
+        strings_incomplete = False
         for path, key, mod, order in candidates:
             digest, members = _prepare(cache, path, key)
             digests.append((key, digest))
             if digest is None:
                 unreadable.append(key)
             string_digest, string_data = _prepare_strings(cache, path, key)
+            if string_digest is None:
+                strings_incomplete = True
             text_digests.append((key, string_digest))
             prepared.append(
                 (path, key, mod, order, digest, members, string_digest, string_data)
             )
 
         fingerprint = store.fingerprint(digests, text_digests)
-        payload = cache.load_effective(fingerprint)
+        payload = None if strings_incomplete else cache.load_effective(fingerprint)
         if payload is None:
             addons: list[merge.Addon] = []
+            effective_text_digests: list[tuple[str, str | None]] = []
             for path, key, mod, order, digest, members, string_digest, string_data in prepared:
                 addon: merge.Addon | None = None
                 if digest:
@@ -314,6 +319,11 @@ def build_catalog(
                     if addon is None:
                         unreadable.append(key)
                 table = _materialise_strings(cache, path, string_digest, string_data)
+                if string_digest and table is None:
+                    strings_incomplete = True
+                    effective_text_digests.append((key, None))
+                else:
+                    effective_text_digests.append((key, string_digest))
                 if addon is not None:
                     addon.texts = table
                     addons.append(addon)
@@ -321,6 +331,8 @@ def build_catalog(
                     addons.append(
                         merge.Addon(key=key, mod=mod, order=order, configs=[], path=path, texts=table)
                     )
+            if strings_incomplete:
+                fingerprint = store.fingerprint(digests, effective_text_digests)
             entries, warnings = merge.build_entries(addons)
             payload = {
                 "schema": store.CACHE_SCHEMA,
@@ -332,7 +344,8 @@ def build_catalog(
                 "warnings": warnings,
                 "partial_addons": [addon.key for addon in addons if addon.partial],
             }
-            cache.save_effective(fingerprint, payload)
+            if not strings_incomplete:
+                cache.save_effective(fingerprint, payload)
         else:
             stored = payload.get("unreadable")
             if isinstance(stored, list):

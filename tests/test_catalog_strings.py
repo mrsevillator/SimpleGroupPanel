@@ -6,6 +6,7 @@ oráculo real está en `test_catalog_real.py`, que se salta sin `SGPANEL_DAYZ_DI
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 
@@ -73,6 +74,11 @@ def test_table_keeps_commas_and_newlines_inside_quotes() -> None:
         _csv([{"key": "str_a", "spanish": "Camiseta roja, de manga corta\ncon cuello"}])
     )
     assert table == {"str_a": "Camiseta roja, de manga corta\ncon cuello"}
+
+
+def test_table_keeps_escaped_quotes_inside_quoted_fields() -> None:
+    raw = b'Language,spanish\r\nstr_a,"Camiseta ""roja"""\r\n'
+    assert strings.parse_table(raw) == {"str_a": 'Camiseta "roja"'}
 
 
 def test_table_without_language_columns_is_dropped() -> None:
@@ -375,6 +381,9 @@ def test_reader_revision_bump_keeps_translations(
     [
         b"spanish,english\r\nstr_demo,Shirt\r\n",
         b'Language,spanish\r\nstr_demo,"Roto\r\nstr_other,Abrigo\r\n',
+        b'Language,spanish\r\nstr_demo, "Roto\r\nstr_other,Abrigo\r\n',
+        b'Language,spanish\r\nstr_demo,foo"bar\r\n',
+        b'Language,spanish\r\nstr_demo, "Bueno"\r\n',
     ],
 )
 def test_malformed_csv_does_not_override_valid_vanilla(
@@ -464,3 +473,105 @@ def test_unsupported_compression_method_is_not_read_or_retried(
     # En caliente, el fallo está recordado en el índice: ni abre ni llama a `read`.
     assert "stringtable.csv" not in read_calls
     assert bytes_read == []
+
+
+def test_previous_reader_revision_cache_is_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Una caché escrita con `catalog-b1-2` (orden antiguo) se invalida y reconstruye."""
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    mod = tmp_path / "@Mod"
+    (mod / "Addons").mkdir(parents=True)
+    (mod / "Addons" / "a_override.pbo").write_bytes(
+        pbofake.build_pbo(
+            [
+                ("config.bin", _patched_config("Demo", "$STR_demo", (4, 3), "Override", ("Base",))),
+                ("stringtable.csv", _csv([{"key": "str_demo", "spanish": "Override"}])),
+            ]
+        )
+    )
+    (mod / "Addons" / "z_base.pbo").write_bytes(
+        pbofake.build_pbo(
+            [
+                ("config.bin", _patched_config("Demo", "$STR_demo", (2, 3), "Base")),
+                ("stringtable.csv", _csv([{"key": "str_demo", "spanish": "Base"}])),
+            ]
+        )
+    )
+    cache = tmp_path / "cache"
+    with monkeypatch.context() as old_env:
+        old_env.setattr(store, "READER_REVISION", "catalog-b1-2")
+        old_env.setattr(merge, "READER_REVISION", "catalog-b1-2")
+        old = build_catalog(server, [mod], cache)
+        assert old.state == "ready", old.error
+
+    # Simula el resultado del orden antiguo (`eae5858`) guardado en `effective-*.json`.
+    (old_effective,) = cache.glob("effective-*.json")
+    stale_payload = json.loads(old_effective.read_text("utf-8"))
+    stale_payload["classes"]["demo"]["display_name"] = "Base"
+    old_effective.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    rebuilt = build_catalog(server, [mod], cache)
+    assert rebuilt.state == "ready", rebuilt.error
+    assert rebuilt.fingerprint != old.fingerprint
+    assert rebuilt.lookup("Demo")["display_name"] == "Override"
+    for sidecar in cache.glob("strings-*.json"):
+        assert json.loads(sidecar.read_text("utf-8"))["revision"] == merge.READER_REVISION
+
+
+def test_transient_error_recovering_strings_is_retried_next_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un `PermissionError` al recuperar `strings-*.json` no fija `display_name=None` en caché."""
+    server = _server(tmp_path, [{"key": "str_demo", "spanish": "Camisa"}])
+    (server / "Addons" / "gear.pbo").write_bytes(
+        pbofake.build_pbo([("config.bin", _config("Demo", "$STR_demo"))])
+    )
+    cache = tmp_path / "cache"
+    baseline = build_catalog(server, [], cache)
+    assert baseline.state == "ready", baseline.error
+    assert baseline.lookup("Demo")["display_name"] == "Camisa"
+
+    for pattern in ("strings-*.json", "effective-*.json"):
+        for path in cache.glob(pattern):
+            path.unlink()
+
+    lang_pbo = server / "dta" / "languagecore.pbo"
+    original_open = open
+    faults_left = 1
+    opens = 0
+
+    def flaky_open(file, mode="r", *args, **kwargs):
+        nonlocal faults_left, opens
+        if Path(file) == lang_pbo:
+            opens += 1
+            if faults_left:
+                faults_left -= 1
+                raise PermissionError(13, "sharing violation", str(file))
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(pbo, "open", flaky_open, raising=False)
+
+    degraded = build_catalog(server, [], cache)
+    assert degraded.state == "ready", degraded.error
+    assert faults_left == 0
+    assert degraded.lookup("Demo")["display_name"] is None
+    assert degraded.fingerprint != baseline.fingerprint
+    assert list(cache.glob("effective-*.json")) == []
+
+    opens = 0
+    retried = build_catalog(server, [], cache)
+    assert retried.state == "ready", retried.error
+    assert opens > 0
+    assert retried.lookup("Demo")["display_name"] == "Camisa"
+    assert retried.fingerprint == baseline.fingerprint
+    assert list(cache.glob("strings-*.json"))
+
+    opens = 0
+    warm = build_catalog(server, [], cache)
+    assert warm.state == "ready", warm.error
+    assert opens == 0
+    assert warm.lookup("Demo")["display_name"] == "Camisa"

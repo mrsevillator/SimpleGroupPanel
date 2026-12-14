@@ -25,6 +25,7 @@ from starlette.datastructures import Headers
 
 from . import (
     audit,
+    background,
     identity,
     identitymap,
     incidents,
@@ -1063,7 +1064,7 @@ def create_app(
                     while True:
                         await asyncio.sleep(sweep_interval)
                         try:
-                            await asyncio.to_thread(panel.maintenance, clock())
+                            await background.to_thread_waiting(panel.maintenance, clock())
                         except Exception:  # noqa: BLE001
                             pass
 

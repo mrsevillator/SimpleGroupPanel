@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import audit, conflict, identity
+from . import audit, background, conflict, identity
 from .config import Config
 from .sources import events as events_source
 from .sources import groups as groups_source
@@ -1607,6 +1607,6 @@ async def evaluate_poller(engine: Engine, interval: float = POLL_INTERVAL_SECOND
     while True:
         await asyncio.sleep(delay)
         try:
-            await asyncio.to_thread(engine.evaluate)
+            await background.to_thread_waiting(engine.evaluate)
         except (sqlite3.Error, OSError):
             continue

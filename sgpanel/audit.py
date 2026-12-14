@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -223,6 +224,25 @@ _POOLS: "OrderedDict[str, list[sqlite3.Connection]]" = OrderedDict()
 #: Serializa el acceso al pool: un préstamo nunca sale dos veces.
 _POOL_LOCK = threading.Lock()
 
+#: Ruta absoluta (sin tocar el disco) -> ruta resuelta. `Path.resolve()` abre
+#: el fichero en Windows y, mientras otra conexión hace el checkpoint del WAL,
+#: esa apertura espera al flush: más de 1 s en el disco del runner de CI. Se
+#: resuelve una vez por ruta y después cada préstamo es solo memoria.
+_DB_KEYS: dict[str, str] = {}
+
+
+def _db_key(db_path: str | Path) -> str:
+    """Clave del fichero `db_path` (su ruta resuelta) sin tocar el disco tras la primera vez.
+
+    La caché va por la ruta absoluta (`os.path.abspath` no abre nada), así que
+    una ruta relativa sigue valiendo si cambia el directorio de trabajo.
+    """
+    absolute = os.path.abspath(os.fspath(db_path))
+    key = _DB_KEYS.get(absolute)
+    if key is None:
+        key = _DB_KEYS[absolute] = str(Path(absolute).resolve())
+    return key
+
 #: Atributos propios del préstamo; el resto se delega en la conexión de debajo.
 _POOLED_SLOTS = frozenset({"_raw", "_key", "_pool", "_state", "_closed", "_cursors"})
 
@@ -379,7 +399,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     """
     if str(db_path) == ":memory:":
         return cast(sqlite3.Connection, _PooledConnection(_open_raw(db_path), "", None))
-    key = str(Path(db_path).resolve())
+    key = _db_key(db_path)
     raw: sqlite3.Connection | None = None
     discarded: list[sqlite3.Connection] = []
     with _POOL_LOCK:
@@ -452,8 +472,9 @@ def close_pool(db_path: str | Path | None = None) -> None:
             pools = list(_POOLS.values())
             _POOLS.clear()
     else:
+        key = _db_key(db_path)
         with _POOL_LOCK:
-            pools = [_POOLS.pop(str(Path(db_path).resolve()), [])]
+            pools = [_POOLS.pop(key, [])]
     for idle in pools:
         for raw in idle:
             raw.close()
@@ -475,7 +496,7 @@ def init_db(db_path: str | Path) -> None:
 
     La BD se abre en WAL: un lector no bloquea al escritor ni espera su commit.
     """
-    key = str(Path(db_path).resolve())
+    key = _db_key(db_path)
     if key in _INITIALIZED:
         return
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -499,7 +520,7 @@ def _read_conn(db_path: str | Path) -> sqlite3.Connection:
     que no espera el `timeout` de SQLite detrás de un escritor en curso
     (Sol R2, P2).
     """
-    if str(Path(db_path).resolve()) not in _INITIALIZED:
+    if _db_key(db_path) not in _INITIALIZED:
         init_db(db_path)  # primera vez en este proceso; luego es solo memoria
     return connect(db_path)
 

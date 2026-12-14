@@ -277,8 +277,13 @@ class _PooledConnection:
     El préstamo es exclusivo y **posee todo lo que entrega**: tras `close()`
     este objeto y los cursores que salieron de él lanzan
     `sqlite3.ProgrammingError`, como con una conexión cerrada, aunque la
-    conexión de debajo ya la esté usando otro. `with` confirma al salir bien,
-    deshace con excepción y devuelve la conexión al pool.
+    conexión de debajo ya la esté usando otro. `with` confirma al salir bien y
+    deshace con excepción, pero no devuelve la conexión al pool (como
+    `sqlite3.Connection`); hay que llamar a `close()` cuando se termina.
+    Una conexión `sqlite3` nativa no puede hacer `backup()` hacia un préstamo
+    del pool (lo comprueba `sqlite3` en C): para copiar a una BD del pool, se
+    llama a `backup` desde el lado del pool o se usa una conexión `sqlite3`
+    propia.
     """
 
     __slots__ = tuple(_POOLED_SLOTS)
@@ -358,6 +363,11 @@ class _PooledConnection:
     def rollback(self) -> None:
         self._live().rollback()
 
+    def backup(self, target: Any, *args: Any, **kwargs: Any) -> None:
+        raw = self._live()
+        dest = target._live() if isinstance(target, _PooledConnection) else target
+        raw.backup(dest, *args, **kwargs)
+
     def close(self) -> None:
         if self._closed:
             return
@@ -380,13 +390,10 @@ class _PooledConnection:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        try:
-            if exc_type is None:
-                self.commit()
-            else:
-                self.rollback()
-        finally:
-            self.close()
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
         return False
 
 

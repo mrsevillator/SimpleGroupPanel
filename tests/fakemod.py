@@ -38,6 +38,31 @@ EDIT_ACTIONS = (REMOVE_ACTION, ADD_ACTION)
 # §1.5: una pendiente de más de 30 días caduca (`expired`).
 PENDING_MAX_AGE_SECONDS = 30 * 86400
 
+# Cuánto espera el mod falso a que el panel suelte `outbox/<id>.json`. Solo
+# existe para que un test falle en vez de colgarse si el fichero nunca se
+# libera; en la práctica el panel lo suelta en milisegundos.
+REPLACE_DEADLINE_SECONDS = 5.0
+
+
+def _replace_when_free(source: Path, target: Path) -> None:
+    """`os.replace` que espera a que el panel suelte `target` (Windows).
+
+    En Windows el rename falla con `PermissionError` (WinError 5) mientras otro
+    hilo tiene `target` abierto (Python no abre con FILE_SHARE_DELETE) o lo ha
+    borrado y aún no ha cerrado el handle. Pasa cuando el mod reescribe el
+    resultado de una orden (`queued` → final) a la vez que el poller del panel
+    lee o consume el anterior. Se reintenta hasta que el fichero queda libre.
+    """
+    deadline = time.monotonic() + REPLACE_DEADLINE_SECONDS
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
+
 # Clases que el mod falso considera inventariables (§1.3). Configurable por
 # instancia con `classes=`, como el `CfgVehicles` real.
 DEFAULT_CLASSES = (
@@ -501,7 +526,7 @@ class FakeMod:
         target = outbox / f"{order_id}.json"
         temporary = outbox / f"{order_id}.tmp"
         temporary.write_text(json.dumps(doc), encoding="utf-8")
-        os.replace(temporary, target)
+        _replace_when_free(temporary, target)
         return target
 
     # -- hilo de sondeo (para probar el endpoint que espera) --------------

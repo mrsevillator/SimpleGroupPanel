@@ -1091,6 +1091,9 @@ def create_app(
                     await task
             if central is not None:
                 central.chatty_store.close()
+            # El pool de `audit.connect` guarda conexiones abiertas por fichero:
+            # se cierran de verdad al apagar (los tests también lo hacen).
+            audit.close_pool()
 
     app = FastAPI(
         docs_url=None,

@@ -11,13 +11,26 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from sgpanel import rcon
+from sgpanel import audit, rcon
 from sgpanel.app import create_app
 from sgpanel.auth import hash_password
 from sgpanel.config import AuthConfig, Config, DayzConfig, RconConfig, ResetConfig, ServerConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def _close_sqlite_pool():
+    """Cierra al acabar cada test las conexiones libres del pool de `audit`.
+
+    El pool guarda una conexión abierta por fichero de BD y Windows no deja
+    borrar un fichero con un descriptor abierto: sin esto, `tmp_path` (una BD
+    por test) se queda con ficheros `-wal`/`-shm` sin borrar.
+    """
+    yield
+    audit.close_pool()
+
 
 # Contraseña de pruebas: se genera al vuelo en cada sesión de pytest.
 PASSWORD = "sgpanel-test-only"

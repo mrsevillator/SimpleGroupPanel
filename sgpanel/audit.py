@@ -5,10 +5,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import threading
 import time
+import types
+import weakref
 import zlib
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sgpanel.auditmodel import AuditEntry
 
@@ -196,10 +200,263 @@ ADMIN_ORDER_MIGRATIONS: dict[str, str] = {
 }
 
 
-def connect(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+# -- pool de conexiones ------------------------------------------------------
+#
+# `connect()` devuelve una conexión de un pool por fichero de BD y su `close()`
+# la devuelve al pool en vez de cerrarla. Medido en el runner de Windows de CI:
+# cerrar una conexión SQLite mientras otra hace el checkpoint del WAL espera a
+# que ese checkpoint acabe (segundos en un disco lento); la consulta en sí no
+# espera. Con la conexión reutilizada, una lectura del panel no cierra nada
+# mientras corre una purga. Los que llaman no cambian: piden y cierran igual.
+
+#: Conexiones libres que se guardan por fichero (límite de memoria, no de
+#: producción: el panel usa un solo fichero).
+POOL_IDLE_MAX = 8
+
+#: Ficheros con conexiones guardadas a la vez; al pasar de aquí se cierran las
+#: libres del fichero menos usado recientemente (los tests crean miles de BDs).
+POOL_FILES_MAX = 32
+
+#: Conexiones libres por fichero (ruta resuelta), del menos al más usado.
+_POOLS: "OrderedDict[str, list[sqlite3.Connection]]" = OrderedDict()
+
+#: Serializa el acceso al pool: un préstamo nunca sale dos veces.
+_POOL_LOCK = threading.Lock()
+
+#: Atributos propios del préstamo; el resto se delega en la conexión de debajo.
+_POOLED_SLOTS = frozenset({"_raw", "_key", "_pool", "_state", "_closed", "_cursors"})
+
+#: Estado de la conexión que se repone al devolverla (si se puede reponer).
+_POOLED_STATE = ("isolation_level", "row_factory", "text_factory")
+
+#: Cursores apuntados por préstamo a partir de los cuales se limpian las
+#: referencias muertas (el préstamo del panel entrega pocos).
+_POOLED_CURSORS_PRUNE = 256
+
+
+def _open_raw(db_path: str | Path) -> sqlite3.Connection:
+    """Abre la conexión SQLite que el pool reutiliza.
+
+    `check_same_thread=False`: el panel llama desde `asyncio.to_thread` y la
+    misma conexión se presta a hilos distintos (una vez por vez).
+    """
+    conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _close_all(conns: "list[sqlite3.Connection]") -> None:
+    """Cierra conexiones ya retiradas del pool (siempre sin el lock global)."""
+    for raw in conns:
+        raw.close()
+
+
+class _PooledConnection:
+    """Conexión de `audit.connect`: `close()` la devuelve al pool.
+
+    El préstamo es exclusivo y **posee todo lo que entrega**: tras `close()`
+    este objeto y los cursores que salieron de él lanzan
+    `sqlite3.ProgrammingError`, como con una conexión cerrada, aunque la
+    conexión de debajo ya la esté usando otro. `with` confirma al salir bien,
+    deshace con excepción y devuelve la conexión al pool.
+    """
+
+    __slots__ = tuple(_POOLED_SLOTS)
+
+    def __init__(
+        self,
+        raw: sqlite3.Connection,
+        key: str,
+        pool: "list[sqlite3.Connection] | None",
+    ) -> None:
+        object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_key", key)
+        object.__setattr__(self, "_pool", pool)  # el pool del que salió (R1 P2-2)
+        object.__setattr__(
+            self, "_state", tuple((name, getattr(raw, name)) for name in _POOLED_STATE)
+        )
+        object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_cursors", [])
+
+    # -- préstamo ---------------------------------------------------------
+    def _live(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        return self._raw
+
+    def _track(self, cursor: sqlite3.Cursor) -> sqlite3.Cursor:
+        """Apunta un cursor entregado para cerrarlo al devolver (R1 P1-1).
+
+        Se guarda una referencia **débil**: si quien lo pidió lo suelta, el
+        cursor se libera y su sentencia se reinicia como siempre (si se
+        retuviera, un `commit()` posterior fallaría con «SQL statements in
+        progress», algo que `sqlite3` no hace cuando el cursor ya no existe).
+        """
+        if len(self._cursors) >= _POOLED_CURSORS_PRUNE:
+            live = [ref for ref in self._cursors if ref() is not None]
+            live.append(weakref.ref(cursor))
+            self._cursors = live
+        else:
+            self._cursors.append(weakref.ref(cursor))
+        return cursor
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        raw = self._live()
+        value = getattr(raw, name)
+        if not isinstance(value, (types.BuiltinFunctionType, types.MethodType)):
+            return value  # lectura suelta (`in_transaction`, `row_factory`, ...)
+        # Un método nativo recogido ahora no debe operar en un préstamo posterior.
+        def delegated(*args: Any, **kwargs: Any) -> Any:
+            self._live()
+            return value(*args, **kwargs)
+
+        return delegated
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _POOLED_SLOTS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._live(), name, value)  # p. ej. `c.row_factory = ...`
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self._track(self._live().execute(sql, parameters))
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        return self._track(self._live().executemany(sql, parameters))
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        return self._track(self._live().executescript(sql_script))
+
+    def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+        return self._track(self._live().cursor(*args, **kwargs))
+
+    def commit(self) -> None:
+        self._live().commit()
+
+    def rollback(self) -> None:
+        self._live().rollback()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        object.__setattr__(self, "_closed", True)
+        cursors, self._cursors = self._cursors, []
+        for ref in cursors:
+            cursor = ref()
+            if cursor is None:  # ya lo soltó quien lo pidió: su sentencia se reinició
+                continue
+            # Finaliza la sentencia pendiente; usar el cursor después da
+            # `ProgrammingError`, igual que al cerrar la conexión entera.
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                pass
+        _release(self._pool, self._key, self._raw, self._state)
+
+    def __enter__(self) -> "_PooledConnection":
+        self._live()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        try:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.rollback()
+        finally:
+            self.close()
+        return False
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    """Conexión de `db_path` tomada del pool; `close()` la devuelve al pool.
+
+    Cada préstamo sale limpio (el estado de apertura y sin transacción abierta)
+    y es exclusivo de quien lo tiene. `:memory:` no pasa por el pool: cada
+    llamada abre una BD en memoria nueva, como `sqlite3.connect`.
+    """
+    if str(db_path) == ":memory:":
+        return cast(sqlite3.Connection, _PooledConnection(_open_raw(db_path), "", None))
+    key = str(Path(db_path).resolve())
+    raw: sqlite3.Connection | None = None
+    discarded: list[sqlite3.Connection] = []
+    with _POOL_LOCK:
+        pool = _POOLS.get(key)
+        if pool is None:
+            pool = _POOLS[key] = []
+            discarded = _trim_pools_locked()
+        else:
+            if pool:
+                raw = pool.pop()
+            _POOLS.move_to_end(key)
+    _close_all(discarded)  # nunca se cierra nada con el lock tomado (R1 P2-3)
+    if raw is None:
+        raw = _open_raw(db_path)
+    elif raw.row_factory is not sqlite3.Row:
+        raw.row_factory = sqlite3.Row
+    return cast(sqlite3.Connection, _PooledConnection(raw, key, pool))
+
+
+def _release(
+    pool: "list[sqlite3.Connection] | None",
+    key: str,
+    raw: sqlite3.Connection,
+    state: "tuple[tuple[str, Any], ...]",
+) -> None:
+    """Devuelve `raw` al pool del que salió: deshace lo pendiente y repone el estado.
+
+    Si el pool desapareció (`close_pool`, expulsión por LRU) o el estado no se
+    puede reponer, la conexión se cierra de verdad en vez de reciclarse.
+    """
+    try:
+        if raw.in_transaction:
+            raw.rollback()  # como cerrarla: lo no confirmado se deshace
+        for name, value in state:  # R1 P1-2: el siguiente préstamo no lo hereda
+            setattr(raw, name, value)
+    except sqlite3.Error:
+        raw.close()  # rota, cerrada por su dueño o estado no reponible
+        return
+    if pool is not None:
+        with _POOL_LOCK:
+            if _POOLS.get(key) is pool and len(pool) < POOL_IDLE_MAX:
+                pool.append(raw)
+                _POOLS.move_to_end(key)
+                return
+    raw.close()
+
+
+def _trim_pools_locked() -> "list[sqlite3.Connection]":
+    """Saca del pool las libres de los ficheros menos usados.
+
+    Devuelve las conexiones para que el llamante las cierre ya sin el lock: un
+    `close()` puede esperar a un checkpoint del WAL y no debe frenar los
+    préstamos de otras BDs (R1 P2-3).
+    """
+    discarded: list[sqlite3.Connection] = []
+    while len(_POOLS) > POOL_FILES_MAX:
+        _unused, idle = _POOLS.popitem(last=False)
+        discarded.extend(idle)
+    return discarded
+
+
+def close_pool(db_path: str | Path | None = None) -> None:
+    """Cierra de verdad las conexiones libres del pool (apagado del panel y tests).
+
+    Con `db_path`, solo las de ese fichero; sin él, las de todos. Las prestadas
+    no se tocan aquí: su `close()` las cierra al devolverlas (ya no hay pool).
+    """
+    if db_path is None:
+        with _POOL_LOCK:
+            pools = list(_POOLS.values())
+            _POOLS.clear()
+    else:
+        with _POOL_LOCK:
+            pools = [_POOLS.pop(str(Path(db_path).resolve()), [])]
+    for idle in pools:
+        for raw in idle:
+            raw.close()
 
 
 #: BDs (ruta resuelta) ya inicializadas en este proceso. La migración se hace

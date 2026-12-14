@@ -151,6 +151,10 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/priority"),
     ("GET", "/api/servers/{server_id}/server-events"),
     ("GET", "/api/servers/{server_id}/state"),
+    # Kanban de tareas por servidor (Panel 2.0).
+    ("GET", "/api/servers/{server_id}/tasks"),
+    ("GET", "/api/servers/{server_id}/tasks/attachments/{attachment_id}"),
+    ("GET", "/api/servers/{server_id}/tasks/{task_id}"),
     ("GET", "/api/servers/{server_id}/whitelist"),
     ("GET", "/api/sessions"),
     ("GET", "/api/state"),
@@ -192,6 +196,13 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/servers/{server_id}/players/{steam64}/inventory/snapshot"),
     ("POST", "/api/servers/{server_id}/players/{steam64}/kick"),
     ("POST", "/api/servers/{server_id}/priority"),
+    # Kanban de tareas por servidor (Panel 2.0).
+    ("POST", "/api/servers/{server_id}/tasks"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments/{comment_id}/delete"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/delete"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/move"),
     ("POST", "/api/servers/{server_id}/whitelist"),
     ("POST", "/api/session/touch"),
     ("POST", "/api/sessions/{session_id}/close"),
@@ -235,7 +246,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 100
+    assert len(actual) == len(CENTRAL_ROUTES) == 109
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

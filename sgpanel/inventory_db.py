@@ -453,17 +453,15 @@ def build_doc(
     character = decoded.get("character") if isinstance(decoded, dict) else None
     character = character if isinstance(character, dict) else {}
     state = character.get("state")
-    unsupported = decoded.get("status") == "unsupported" if isinstance(decoded, dict) else True
-
-    if unsupported and state is None:
-        detail = "lector: extensión no soportada y estado del personaje ilegible"
-    elif unsupported:
-        detail = "lector: extensión no soportada en algún objeto; el resto se muestra"
+    # `status: unsupported` del lector solo marca datos nativos (munición de
+    # cargadores) que el panel no muestra; no hace parcial la lectura.
+    if not isinstance(decoded, dict):
+        detail = "lector: resultado ilegible"
     elif state is None:
         detail = "lector: estado del personaje ilegible; el resto se muestra"
     else:
         detail = ""
-    status = "partial" if unsupported or state is None else "ok"
+    status = "partial" if detail else "ok"
 
     doc = _document(
         steam64=steam64,

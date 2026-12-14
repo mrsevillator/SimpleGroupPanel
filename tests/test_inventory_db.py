@@ -168,10 +168,13 @@ def test_rotated_item_swaps_span():
     assert (case["size"], case["span"], case["fits"]) == ([3, 4], [4, 3], True)
 
 
-def test_status_partial_when_reader_is_unsupported():
+def test_native_only_unsupported_is_not_partial():
+    # Datos nativos (munición) que el lector no confirma: el panel no los
+    # muestra, así que la lectura no es parcial.
     data = ex.blob([ex.item(2, "CustomItem", "Body", ex.BASE, extra=b"\x80")])
     decoded = reader.decode_blob(data)
     assert decoded["status"] == "unsupported"
+    assert decoded["inventory"][0]["state"] is not None
     doc = inv.build_doc(
         decoded,
         lookup_from(catalog_entry()["classes"]),
@@ -180,7 +183,7 @@ def test_status_partial_when_reader_is_unsupported():
         saved={},
         catalog_meta={"state": "ready", "mods_source": "config"},
     )
-    assert doc["status"] == "partial" and doc["detail"]
+    assert doc["status"] == "ok" and doc["detail"] == ""
     assert inv.validate_doc(doc) == 1
     assert doc["nodes"][0]["known"] is False
     assert doc["catalog"]["unknown_classes"] == ["CustomItem"]

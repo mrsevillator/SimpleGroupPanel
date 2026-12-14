@@ -281,6 +281,23 @@ def test_cannot_delete_someone_elses_task_or_comment(tmp_path: Path) -> None:
         assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 200
 
 
+def test_own_comment_delete_needs_tasks_edit(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        task = _create(client).json()
+        comment = post(
+            client, f"/api/servers/nexo-1/tasks/{task['id']}/comments", {"text": "mío"}
+        ).json()
+
+    path = f"/api/servers/nexo-1/tasks/{task['id']}/comments/{comment['id']}/delete"
+    with central_client(cfg, principal("tasks.view", steam64=PLAYER)) as client:
+        assert post(client, path, {}).status_code == 403
+        assert len(client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["comments"]) == 1
+
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        assert post(client, path, {}).status_code == 200
+
+
 def test_post_requires_csrf(tmp_path: Path) -> None:
     cfg = make_central_config(tmp_path)
     with central_client(cfg, principal(owner=True)) as client:

@@ -23,7 +23,6 @@ from fastapi.responses import JSONResponse, Response
 from .. import audit
 from ..deps import (
     Principal,
-    current_principal,
     form_or_json,
     get_config,
     now,
@@ -388,9 +387,9 @@ async def api_task_comment_delete(
     task_id: int,
     comment_id: int,
     request: Request,
-    principal: Principal = Depends(current_principal),
+    principal: Principal = Depends(require_perm(EDIT_PERM)),
 ) -> JSONResponse:
-    """Borra un comentario (autor o dueño) y sus adjuntos."""
+    """Borra un comentario (autor o dueño, con `tasks.edit`) y sus adjuntos."""
     require_csrf(request)
     server = _server_or_404(request, server_id)
     store = _store(request)

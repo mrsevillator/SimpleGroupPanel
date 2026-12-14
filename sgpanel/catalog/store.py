@@ -1,15 +1,18 @@
 """Caché en disco del catálogo: configs parseados y catálogo resuelto.
 
-Dos capas:
+Tres capas:
 
 - `addon-<sha256 del config>.json`: árbol sin resolver de un PBO. Es inmutable
   (el nombre es el hash de su contenido).
+- `strings-<sha256 del stringtable.csv>.json`: tabla de textos de un
+  `stringtable.csv`. También inmutable.
 - `effective-<huella>.json`: catálogo resuelto. La huella es el sha256 de la
-  lista ordenada `(pbo, sha256 del config)` más la revisión del lector.
+  lista ordenada `(pbo, sha256 del config)` más la de los `stringtable.csv` y
+  la revisión del lector.
 
 La invalidación es barata: un `index.json` guarda `(ruta, tamaño, mtime_ns)` de
-cada PBO con su sha, así que un arranque en caliente solo hace `stat` y, como
-mucho, relee el PBO que cambió.
+cada PBO con su sha (y otro con el del `stringtable.csv`), así que un arranque
+en caliente solo hace `stat` y, como mucho, relee el PBO que cambió.
 
 Todas las escrituras son atómicas: `.tmp` en el mismo directorio y `os.replace`.
 """
@@ -20,19 +23,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from . import cfgtext, rap
 from .merge import READER_REVISION
 
 CACHE_SCHEMA = 1
 INDEX_NAME = "index.json"
+#: Sufijo del índice donde se recuerda el sha del `stringtable.csv` de un PBO.
+STRINGS_KEY = "#stringtable"
 
 
 def _read_json(path: Path) -> Any:
     try:
         text = path.read_text("utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         return json.loads(text)
@@ -114,6 +119,13 @@ class Store:
             self._index[key] = (signature[0], signature[1], digest)
             self._dirty = True
 
+    def remembered_strings(self, key: str, signature: tuple[int, int]) -> str | None:
+        """sha del `stringtable.csv` recordado para el PBO `key`, o None."""
+        return self.remembered(key + STRINGS_KEY, signature)
+
+    def remember_strings(self, key: str, signature: tuple[int, int], digest: str) -> None:
+        self.remember(key + STRINGS_KEY, signature, digest)
+
     def flush(self) -> None:
         if not self._dirty:
             return
@@ -143,6 +155,35 @@ class Store:
     def save_addon(self, digest: str, payload: dict[str, Any]) -> None:
         _write_json(self._addon_path(digest), payload)
 
+    # -- textos ---------------------------------------------------------
+    def _strings_path(self, digest: str) -> Path:
+        return self.cache_dir / f"strings-{digest}.json"
+
+    def load_strings(self, digest: str) -> dict[str, str] | None:
+        raw = _read_json(self._strings_path(digest))
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("schema") != CACHE_SCHEMA or raw.get("revision") != READER_REVISION:
+            return None
+        table = raw.get("strings")
+        if not isinstance(table, dict):
+            return None
+        return {
+            str(key): str(value)
+            for key, value in table.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
+
+    def save_strings(self, digest: str, table: dict[str, str]) -> None:
+        _write_json(
+            self._strings_path(digest),
+            {
+                "schema": CACHE_SCHEMA,
+                "revision": READER_REVISION,
+                "strings": table,
+            },
+        )
+
     # -- catálogo resuelto ----------------------------------------------
     def _effective_path(self, fingerprint: str) -> Path:
         return self.cache_dir / f"effective-{fingerprint}.json"
@@ -161,12 +202,24 @@ class Store:
         _write_json(self._effective_path(fingerprint), payload)
 
 
-def fingerprint(digests: list[tuple[str, str | None]]) -> str:
-    """Huella del catálogo: lista ordenada `(ruta, sha)` y revisión del lector."""
+def fingerprint(
+    digests: list[tuple[str, str | None]],
+    strings: Iterable[tuple[str, str | None]] = (),
+) -> str:
+    """Huella del catálogo: configs, `stringtable.csv` y revisión del lector.
+
+    Cambiar un `stringtable.csv` cambia la huella igual que cambiar un config,
+    así que el catálogo resuelto se reconstruye con los nombres nuevos.
+    """
     digest = hashlib.sha256()
     digest.update(READER_REVISION.encode("ascii"))
     for key, sha in digests:
         digest.update(b"\0")
+        digest.update(key.encode("utf-8"))
+        digest.update(b"=")
+        digest.update((sha or "-").encode("ascii"))
+    for key, sha in strings:
+        digest.update(b"\0string\0")
         digest.update(key.encode("utf-8"))
         digest.update(b"=")
         digest.update((sha or "-").encode("ascii"))

@@ -330,3 +330,19 @@ def test_extracted_fields() -> None:
         [_addon("Addons/y.pbo", [_root(_vehicle("Literal", displayName="Literal"))])]
     )
     assert literal["literal"]["display_name"] == "Literal"
+
+
+def test_display_name_reference_is_resolved_with_the_texts_table() -> None:
+    addons = [
+        _addon(
+            "Addons/x.pbo",
+            [_root(_vehicle("Fields", displayName="$STR_CfgVehicles_Fields0"))],
+        )
+    ]
+    entries, _warnings = merge.build_entries(addons, {"str_cfgvehicles_fields0": "Campos"})
+    assert entries["fields"]["display_name"] == "Campos"
+    # La tabla manda: sin la clave (o sin tabla) la clase se queda sin nombre.
+    entries, _warnings = merge.build_entries(addons, {"otra_clave": "Otra"})
+    assert entries["fields"]["display_name"] is None
+    entries, _warnings = merge.build_entries(addons)
+    assert entries["fields"]["display_name"] is None

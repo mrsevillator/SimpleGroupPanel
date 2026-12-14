@@ -29,6 +29,8 @@ METHOD_PACKED = 0x43707273  # b"Cprs"
 METHOD_VERS = 0x56657273  # b"sreV"
 
 CONFIG_SUFFIXES = (".bin", ".cpp")
+#: Textos de idioma del PBO.
+STRINGTABLE_NAME = "stringtable.csv"
 MAX_ENTRIES = 200_000
 MAX_NAME_LEN = 1024
 #: Tope de salida descomprimida: un `config.bin` real no pasa de unos MB.
@@ -60,6 +62,10 @@ class PboEntry:
     @property
     def is_config(self) -> bool:
         return self.base_name in ("config.bin", "config.cpp")
+
+    @property
+    def is_stringtable(self) -> bool:
+        return self.base_name == STRINGTABLE_NAME
 
 
 def lzss_expand(src: bytes, limit: int) -> bytes:
@@ -201,6 +207,10 @@ class Pbo:
 
     def read(self, entry: PboEntry) -> bytes:
         """Devuelve el contenido descomprimido de `entry`."""
+        if entry.method not in (METHOD_UNCOMPRESSED, METHOD_VERS, METHOD_PACKED):
+            raise PboError(f"método de compresión desconocido {entry.method:#x}")
+        if entry.method == METHOD_PACKED and (entry.original_size or 0) > MAX_EXPANDED:
+            raise PboError(f"miembro {entry.name} declara un tamaño excesivo")
         if entry.data_size == 0:
             return b""
         try:
@@ -212,12 +222,8 @@ class Pbo:
         if len(raw) != entry.data_size:
             raise PboError(f"miembro truncado en {self.path}: {entry.name}")
         if entry.method != METHOD_PACKED:
-            if entry.method not in (METHOD_UNCOMPRESSED, METHOD_VERS):
-                raise PboError(f"método de compresión desconocido {entry.method:#x}")
             return raw
         expected = entry.original_size or 0
-        if expected > MAX_EXPANDED:
-            raise PboError(f"miembro {entry.name} declara un tamaño excesivo")
         limit = expected or MAX_EXPANDED
         out = lzss_expand(raw, limit)
         if expected and len(out) < expected:
@@ -232,6 +238,16 @@ class Pbo:
                 continue
             members.append((entry.name, self.read(entry)))
         return members
+
+    def stringtable(self) -> PboEntry | None:
+        """Miembro `stringtable.csv` del PBO; si hay varios, el de la raíz."""
+        found = [entry for entry in self.entries if entry.is_stringtable]
+        if not found:
+            return None
+        for entry in found:
+            if "/" not in entry.name and "\\" not in entry.name:
+                return entry
+        return found[0]
 
 
 def config_digest(members: list[tuple[str, bytes]]) -> str:

@@ -299,12 +299,12 @@
       <div class="view-title">
         <h1>Tareas de <span id="tasks-server"></span></h1>
         <div class="task-row">
+          <span id="tasks-progress" class="meta" aria-live="polite" aria-atomic="true"></span>
           <div id="tasks-filter" class="entry-filters" role="group" aria-label="Filtrar por asignación" hidden>
             <button type="button" value="all" aria-pressed="true">Todas</button>
             <button type="button" value="me" aria-pressed="false">Mías</button>
             <button type="button" value="none" aria-pressed="false">Sin asignar</button>
           </div>
-          <span id="tasks-progress" class="meta"></span>
           <span id="tasks-readonly" class="badge" hidden>Solo lectura</span>
           <button id="task-new" class="button accent" aria-haspopup="dialog" hidden><span data-icon="plus"></span>Nueva tarea</button>
         </div>
@@ -592,14 +592,15 @@
   <div class="dialog-pad">
     <h2 id="task-title"></h2>
     <div id="task-by" class="meta"></div>
-    <div class="task-row task-state">
+    <div class="task-state">
       <label for="task-column">Columna</label><select id="task-column"></select>
       <span class="task-row" id="task-column-name" hidden></span>
     </div>
     <div class="task-assignment">
       <label for="task-assignee">Asignada a</label>
-      <button id="task-assignee" type="button" aria-haspopup="dialog"></button>
+      <button id="task-assignee" type="button"></button>
       <button type="button" class="button" hidden>Asignarme</button>
+      <span id="task-assignee-name" class="task-row" hidden></span>
     </div>
     <p id="task-body" class="task-copy"></p>
     <p id="task-detail-status" class="notice" role="status" hidden></p>
@@ -622,10 +623,10 @@
 
 <dialog id="task-picker" class="modal" aria-labelledby="task-picker-title">
   <div class="dialog-bar">
-    <h2 id="task-picker-title">Asignada a</h2>
+    <h2 id="task-picker-title">Asignar tarea</h2>
     <button class="icon-button" data-close aria-label="Cerrar selector"><span data-icon="close"></span></button>
   </div>
-  <div id="task-accounts" role="group" aria-labelledby="task-picker-title"></div>
+  <div id="task-accounts" role="listbox" aria-labelledby="task-picker-title"></div>
 </dialog>
 
 <dialog id="task-confirm" class="modal" aria-labelledby="task-confirm-title" aria-describedby="task-confirm-body">

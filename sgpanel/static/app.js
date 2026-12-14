@@ -5774,7 +5774,7 @@ const taskBoard = (() => {
   const noAccess = "Ya no tiene acceso a las tareas";
   const editable = () => has("tasks.edit");
   const visible = () => state.tab === "tasks" && !document.hidden;
-  const canLoad = () => visible() && !writing && !drag && !mover.open;
+  const canLoad = () => visible() && !writing && !drag && !mover.open && !picker.open;
   const inColumn = (id) => data.tasks.filter((task) => task.column === id && matchesFilter(task));
   const current = () => data.tasks.find((task) => task.id === selected);
   const columnName = (id) => data.columns.find((col) => col.id === id).label;
@@ -5933,19 +5933,23 @@ const taskBoard = (() => {
   function assigneeName(person) {
     return person ? person.name?.trim() || person.steam64 : "Sin asignar";
   }
-  function assigneeInfo(person) {
+  function assigneeInfo(person, compact = false) {
     const node = el("span", "task-person");
     const name = assigneeName(person);
     if (person) {
       const photo = avatar(name, person.avatar_url);
       if (person.assignable === false) {
-        photo.classList.add("inactive");
+        node.classList.add("inactive");
         node.title = photo.title = noAccess;
       }
       node.append(photo);
+    } else {
+      const marker = el("span", "task-avatar unassigned");
+      marker.setAttribute("aria-hidden", "true");
+      node.append(marker);
     }
     node.append(el("span", "task-person-name", name));
-    if (node.title) node.append(el("span", "sr-only", ", " + noAccess));
+    if (node.title && !compact) node.append(el("span", "badge warn", "Sin acceso"));
     return node;
   }
   function card(task) {
@@ -5960,7 +5964,7 @@ const taskBoard = (() => {
     const foot = el("span", "task-row task-foot");
     const description = ["Tarea #" + task.id + ": " + task.title, label.textContent];
     if (task.assignee) {
-      const person = assigneeInfo(task.assignee);
+      const person = assigneeInfo(task.assignee, true);
       foot.append(person);
       description.push("Asignada a " + assigneeName(task.assignee), person.title);
     }
@@ -6000,7 +6004,9 @@ const taskBoard = (() => {
     for (const button of $$("button", filters)) button.setAttribute("aria-pressed", button.value === filter);
     $("#task-new").hidden = !editable();
     $("#tasks-readonly").hidden = editable();
-    $("#tasks-progress").textContent = inColumn("hecho").length + " de " + total + " completadas";
+    const filterName = filters.querySelector('[aria-pressed="true"]').textContent;
+    $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" :
+      data.tasks.length ? "Sin tareas en «" + filterName + "»" : "";
     board.replaceChildren();
     for (const col of data.columns) {
       const section = el("section", "task-lane");
@@ -6019,7 +6025,7 @@ const taskBoard = (() => {
       const list = el("ol");
       list.append(...tasks.map(card));
       section.append(heading, list);
-      if (!tasks.length) section.append(el("p", "empty", "Sin tareas"));
+      if (!tasks.length) section.append(el("p", "empty", filter === "all" || !data.tasks.length ? "Sin tareas" : "Sin coincidencias"));
       section.ondragover = (event) => targetDrop(event, section);
       section.ondragleave = (event) => {
         if (section.classList.contains("drop-zone") && !section.contains(event.relatedTarget)) clearTarget();
@@ -6097,8 +6103,8 @@ const taskBoard = (() => {
     ordered.splice(index < 0 ? ordered.length : index, 0, { ...task, column });
     data.tasks = ordered;
     render();
-    write(task.id + "/move", { column, before_id: before }, () => {
-      const position = inColumn(column).findIndex((item) => item.id === task.id) + 1;
+    write(task.id + "/move", { column, before_id: before }, (saved) => {
+      const position = saved.position + 1;
       const status = detail.open ? detailStatus : $("#tasks-moved");
       message(status, "Tarea movida a «" + columnName(column) + "», posición " + position + ".", "moved");
       if (detail.open) status.scrollIntoView({ block: "nearest" });
@@ -6152,6 +6158,23 @@ const taskBoard = (() => {
     select.replaceChildren(...choices.map((choice) => new Option(choice.label, choice.id)));
     select.value = value;
   }
+  accounts.onkeydown = (event) => {
+    const option = event.target;
+    let next;
+    switch (event.key) {
+      case "ArrowUp": next = option.previousElementSibling; break;
+      case "ArrowDown": next = option.nextElementSibling; break;
+      case "Home": next = accounts.firstElementChild; break;
+      case "End": next = accounts.lastElementChild; break;
+      default: return;
+    }
+    event.preventDefault();
+    if (next) {
+      option.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    }
+  };
   function assignment(button, person, choose, original = null) {
     const self = button.nextElementSibling;
     const me = data.assignees?.find((item) => item.steam64 === state.me.steam64);
@@ -6177,13 +6200,15 @@ const taskBoard = (() => {
           picker.close();
           choose(item);
         });
-        option.setAttribute("aria-pressed", active);
+        option.setAttribute("role", "option");
+        option.setAttribute("aria-selected", active);
+        option.tabIndex = active ? 0 : -1;
         option.append(assigneeInfo(item));
         if (active) option.append(glyph("check"));
         return option;
       }));
       showDialog(picker, button);
-      accounts.querySelector('[aria-pressed="true"]').focus();
+      accounts.querySelector('[aria-selected="true"]').focus();
     };
   }
   function showDraftAssignee(person) {
@@ -6192,14 +6217,18 @@ const taskBoard = (() => {
       { ...person, assignable: false });
     assignment($("#task-form-assignee"), draftAssignee, showDraftAssignee, editing?.assignee);
   }
-  function assign(person) {
+  async function assign(person) {
     const task = current();
     if (!task || task.assignee?.steam64 === person?.steam64) return;
-    write(task.id + "/assign", { assignee: person?.steam64 || null }, (saved) => {
+    await write(task.id + "/assign", { assignee: person?.steam64 || null }, (saved) => {
       data.tasks = data.tasks.map((item) => item.id === saved.id ? saved : item);
       render();
       if (detail.open && selected === saved.id) showTask(saved);
     });
+    const focus = document.activeElement;
+    if (detail.open && selected === task.id && (focus === document.body || focus === detail.querySelector("[data-close]"))) {
+      recoverFocus($("#task-assignee"));
+    }
   }
   function edit(task, column, opener) {
     if (writing || !editable()) return;
@@ -6237,8 +6266,9 @@ const taskBoard = (() => {
       if (editing) data.tasks = data.tasks.map((item) => item.id === task.id ? task : item);
       else data.tasks.push(task);
       render();
-      if (!editing) editor.opener = $("#task-open-" + task.id) || $("#task-new");
+      if (!editing) editor.opener = $("#task-open-" + task.id) || editor.opener;
       editor.close();
+      if (!editing && !matchesFilter(task)) toast("Tarea #" + task.id + " creada. El filtro actual la oculta.");
       if (detail.open) showTask(task);
       else $("#task-open-" + task.id)?.focus();
     });
@@ -6279,8 +6309,18 @@ const taskBoard = (() => {
     $("#task-number").textContent = "Tarea #" + task.id;
     $("#task-tag").replaceChildren(tag(task.label));
     $("#task-title").textContent = task.title;
-    $("#task-by").replaceChildren(authorName(task.created_by), " · ", stamp(task.created_at));
-    assignment($("#task-assignee"), task.assignee, assign);
+    $("#task-by").replaceChildren("Creada por ", authorName(task.created_by), " · ", stamp(task.created_at));
+    const assignee = $("#task-assignee"), assigneeName = $("#task-assignee-name");
+    assignee.hidden = assignee.labels[0].hidden = !editable();
+    assigneeName.hidden = editable();
+    if (editable()) {
+      assignee.setAttribute("aria-haspopup", "dialog");
+      assignment(assignee, task.assignee, assign);
+    } else {
+      assignee.removeAttribute("aria-haspopup");
+      assignee.nextElementSibling.hidden = true;
+      assigneeName.replaceChildren("Asignada a", assigneeInfo(task.assignee));
+    }
     $("#task-body").textContent = task.body || "Sin descripción.";
     const column = $("#task-column");
     if (!column.length) options(column, data.columns, task.column);

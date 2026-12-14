@@ -445,9 +445,9 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
   // El POST puede contestar 202 solo con command_id, o 200 con el resultado del agente.
   if (response.ok && server && path.startsWith("/api/servers/") && payload?.command_id) return payload;
-  // Crear, editar, mover y comentar devuelven directamente la tarea o el comentario.
+  // Crear, editar, asignar, mover y comentar devuelven directamente la tarea o el comentario.
   const taskRoute = /^\/api\/servers\/[^/]+\/tasks(?:\/|$)/.test(path);
-  if (response.ok && method === "POST" && /^\/api\/servers\/[^/]+\/tasks(?:\/\d+(?:\/(?:move|comments))?)?$/.test(path) &&
+  if (response.ok && method === "POST" && /^\/api\/servers\/[^/]+\/tasks(?:\/\d+(?:\/(?:assign|move|comments))?)?$/.test(path) &&
       payload?.ok !== false && Number.isInteger(payload?.id)) return payload;
   // El envío de chat devuelve el mensaje guardado sin el indicador ok.
   if (response.ok && method === "POST" && path === "/api/chat/messages" && payload?.ok !== false && payload?.message?.id != null) return payload;
@@ -5769,14 +5769,29 @@ const taskBoard = (() => {
   const confirmation = $("#task-confirm"), detailBody = $("#task-detail > .dialog-pad");
   const boardError = $("#tasks-error"), detailStatus = $("#task-detail-status");
   const compose = $("#task-compose"), text = $("#task-text"), files = $("#task-files");
+  const filters = $("#tasks-filter"), picker = $("#task-picker"), accounts = $("#task-accounts");
+  const filterKey = () => "sgp-tasks-filter-" + server.id;
+  const noAccess = "Ya no tiene acceso a las tareas";
   const editable = () => has("tasks.edit");
   const visible = () => state.tab === "tasks" && !document.hidden;
   const canLoad = () => visible() && !writing && !drag && !mover.open;
-  const inColumn = (id) => data.tasks.filter((task) => task.column === id);
+  const inColumn = (id) => data.tasks.filter((task) => task.column === id && matchesFilter(task));
   const current = () => data.tasks.find((task) => task.id === selected);
   const columnName = (id) => data.columns.find((col) => col.id === id).label;
   let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
-  let missingControls = null;
+  let missingControls = null, filter = "all", draftAssignee;
+
+  function matchesFilter(task) {
+    if (filter === "none") return !task.assignee;
+    if (filter === "me") return !!task.assignee && task.assignee.steam64 === state.me.steam64;
+    return true;
+  }
+  filters.onclick = (event) => {
+    if (!data || !event.target.value || drag) return;
+    filter = event.target.value;
+    try { localStorage.setItem(filterKey(), filter); } catch { /* Solo esta página. */ }
+    render();
+  };
 
   function el(tag, className, value) {
     const node = document.createElement(tag);
@@ -5813,11 +5828,12 @@ const taskBoard = (() => {
   $("#tasks-error button").onclick = () => message(boardError);
   function closeDetail() {
     detailRequest++;
-    for (const dialog of [viewer, confirmation, editor, detail]) dialog.close();
+    for (const dialog of [picker, viewer, confirmation, editor, detail]) dialog.close();
   }
   function taskMissing(reason) {
     // Una vez avisado, solo el cierre manual descarta el borrador.
     if (missingControls) return;
+    picker.close();
     if (!text.value.trim() && !pending.length && !editor.open) {
       closeDetail();
       message(boardError, reason);
@@ -5825,7 +5841,7 @@ const taskBoard = (() => {
     }
     detailRequest++;
     missingControls = $$(
-      "#task-compose button[type=submit], #task-form button[type=submit], #task-attach, " +
+      "#task-compose button[type=submit], #task-form button[type=submit], #task-attach, .task-assignment button, " +
       "#task-column, #task-edit, #task-delete, #task-comments .task-remove, #task-confirm-delete");
     missingControls.forEach((node) => { node.disabled = true; });
     const warning = "Esta tarea ya no existe; copia tu texto antes de cerrar.";
@@ -5843,6 +5859,12 @@ const taskBoard = (() => {
     closeDetail();
     clearDraft();
     board.replaceChildren();
+    filters.hidden = true;
+    filter = "all";
+    try {
+      const saved = localStorage.getItem(filterKey());
+      if (saved === "me" || saved === "none") filter = saved;
+    } catch { /* Almacenamiento deshabilitado. */ }
     $("#tasks-server").textContent = server.name || server.id;
     $("#tasks-readonly").hidden = true;
     $("#task-new").hidden = $("#tasks-retry").hidden = true;
@@ -5871,6 +5893,7 @@ const taskBoard = (() => {
       if (changed) {
         data = result;
         render();
+        if (editor.open) showDraftAssignee(draftAssignee);
       }
       $("#tasks-retry").hidden = true;
       message(boardError);
@@ -5897,9 +5920,32 @@ const taskBoard = (() => {
   function authorName(author) {
     return author?.name?.trim() || "Sin nombre";
   }
-  function avatar(name) {
-    const node = el("span", "task-avatar", [...name][0].toUpperCase());
+  function avatar(name, url) {
+    const initial = [...name][0].toUpperCase();
+    const node = el("span", "task-avatar", initial);
     node.setAttribute("aria-hidden", "true");
+    if (url) {
+      put(node, steamAvatar(url));
+      node.querySelector("svg").replaceWith(el("span", "", initial));
+    }
+    return node;
+  }
+  function assigneeName(person) {
+    return person ? person.name?.trim() || person.steam64 : "Sin asignar";
+  }
+  function assigneeInfo(person) {
+    const node = el("span", "task-person");
+    const name = assigneeName(person);
+    if (person) {
+      const photo = avatar(name, person.avatar_url);
+      if (person.assignable === false) {
+        photo.classList.add("inactive");
+        node.title = photo.title = noAccess;
+      }
+      node.append(photo);
+    }
+    node.append(el("span", "task-person-name", name));
+    if (node.title) node.append(el("span", "sr-only", ", " + noAccess));
     return node;
   }
   function card(task) {
@@ -5912,9 +5958,12 @@ const taskBoard = (() => {
     const label = tag(task.label);
     top.append(label, el("span", "mono", "#" + task.id));
     const foot = el("span", "task-row task-foot");
-    const author = authorName(task.created_by);
-    const description = ["Tarea #" + task.id + ": " + task.title, label.textContent, "por " + author];
-    foot.append(avatar(author), el("span", "task-author", author));
+    const description = ["Tarea #" + task.id + ": " + task.title, label.textContent];
+    if (task.assignee) {
+      const person = assigneeInfo(task.assignee);
+      foot.append(person);
+      description.push("Asignada a " + assigneeName(task.assignee), person.title);
+    }
     for (const [symbol, count, unit] of [
       ["chat", task.comment_count, "comentario"], ["photo", task.attachment_count, "captura"],
     ]) {
@@ -5946,10 +5995,12 @@ const taskBoard = (() => {
   }
   function render() {
     const focus = board.contains(document.activeElement) && document.activeElement;
-    const total = data.tasks.length;
+    const total = data.tasks.filter(matchesFilter).length;
+    filters.hidden = false;
+    for (const button of $$("button", filters)) button.setAttribute("aria-pressed", button.value === filter);
     $("#task-new").hidden = !editable();
     $("#tasks-readonly").hidden = editable();
-    $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" : "";
+    $("#tasks-progress").textContent = inColumn("hecho").length + " de " + total + " completadas";
     board.replaceChildren();
     for (const col of data.columns) {
       const section = el("section", "task-lane");
@@ -5980,6 +6031,9 @@ const taskBoard = (() => {
         move(task, col.id, before);
       };
       board.append(section);
+    }
+    if (detail.open && current()) {
+      detail.opener = $("#task-open-" + selected) || filters.querySelector('[aria-pressed="true"]');
     }
     if (focus) recoverFocus(focus);
   }
@@ -6070,7 +6124,7 @@ const taskBoard = (() => {
     message(errorBox);
     const controls = token.controls = $$(
       "#task-form :is(input,textarea,select,button[type=submit]), #task-compose button, #task-text, " +
-      "#task-column, #task-edit, #task-delete, #task-new");
+      "#task-column, #task-edit, #task-delete, #task-new, .task-assignment button");
     controls.forEach((node) => { node.disabled = true; });
     let saved;
     try {
@@ -6098,6 +6152,55 @@ const taskBoard = (() => {
     select.replaceChildren(...choices.map((choice) => new Option(choice.label, choice.id)));
     select.value = value;
   }
+  function assignment(button, person, choose, original = null) {
+    const self = button.nextElementSibling;
+    const me = data.assignees?.find((item) => item.steam64 === state.me.steam64);
+    const info = assigneeInfo(person);
+    button.replaceChildren(info);
+    button.setAttribute("aria-label", "Asignada a: " + assigneeName(person) + (info.title ? ", " + info.title : ""));
+    button.disabled = !editable() || !!missingControls;
+    self.hidden = button.disabled || !me || me.steam64 === person?.steam64;
+    if (button.disabled) return;
+    button.append(glyph("chevron"));
+    self.onclick = () => { button.focus(); choose(me); };
+    button.onclick = () => {
+      const choices = [null, ...(data.assignees || [])];
+      // Al editar se puede volver al valor original aunque la cuenta haya perdido el acceso.
+      for (const extra of [original, person]) {
+        if (extra && !choices.some((item) => item?.steam64 === extra.steam64)) {
+          choices.push({ ...extra, assignable: false });
+        }
+      }
+      accounts.replaceChildren(...choices.map((item) => {
+        const active = item?.steam64 === person?.steam64;
+        const option = action("", "task-row", () => {
+          picker.close();
+          choose(item);
+        });
+        option.setAttribute("aria-pressed", active);
+        option.append(assigneeInfo(item));
+        if (active) option.append(glyph("check"));
+        return option;
+      }));
+      showDialog(picker, button);
+      accounts.querySelector('[aria-pressed="true"]').focus();
+    };
+  }
+  function showDraftAssignee(person) {
+    // El sondeo actualiza nombre y acceso, pero conserva la cuenta elegida en el borrador.
+    draftAssignee = person && (data.assignees?.find((item) => item.steam64 === person.steam64) ||
+      { ...person, assignable: false });
+    assignment($("#task-form-assignee"), draftAssignee, showDraftAssignee, editing?.assignee);
+  }
+  function assign(person) {
+    const task = current();
+    if (!task || task.assignee?.steam64 === person?.steam64) return;
+    write(task.id + "/assign", { assignee: person?.steam64 || null }, (saved) => {
+      data.tasks = data.tasks.map((item) => item.id === saved.id ? saved : item);
+      render();
+      if (detail.open && selected === saved.id) showTask(saved);
+    });
+  }
   function edit(task, column, opener) {
     if (writing || !editable()) return;
     editing = task;
@@ -6108,6 +6211,7 @@ const taskBoard = (() => {
     options($("#task-label"), [{ id: "", label: "Sin etiqueta" }, ...data.labels], task?.label || "");
     $("#task-initial").parentElement.hidden = !!task;
     options($("#task-initial"), data.columns, column);
+    showDraftAssignee(task?.assignee || null);
     message($("#task-editor-error"));
     showDialog(editor, opener);
   }
@@ -6126,11 +6230,14 @@ const taskBoard = (() => {
     }
     const body = { title, body: $("#task-description").value, label: $("#task-label").value || null };
     if (!editing) body.column = $("#task-initial").value;
+    if (!editing || draftAssignee?.steam64 !== editing.assignee?.steam64) {
+      body.assignee = draftAssignee?.steam64 || null;
+    }
     write(editing ? String(editing.id) : "", body, (task) => {
       if (editing) data.tasks = data.tasks.map((item) => item.id === task.id ? task : item);
       else data.tasks.push(task);
       render();
-      if (!editing) editor.opener = $("#task-open-" + task.id);
+      if (!editing) editor.opener = $("#task-open-" + task.id) || $("#task-new");
       editor.close();
       if (detail.open) showTask(task);
       else $("#task-open-" + task.id)?.focus();
@@ -6173,6 +6280,7 @@ const taskBoard = (() => {
     $("#task-tag").replaceChildren(tag(task.label));
     $("#task-title").textContent = task.title;
     $("#task-by").replaceChildren(authorName(task.created_by), " · ", stamp(task.created_at));
+    assignment($("#task-assignee"), task.assignee, assign);
     $("#task-body").textContent = task.body || "Sin descripción.";
     const column = $("#task-column");
     if (!column.length) options(column, data.columns, task.column);

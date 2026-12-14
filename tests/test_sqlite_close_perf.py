@@ -161,9 +161,23 @@ def _report(label: str, latencies: list[float], closes: list[float], elapsed: fl
     )
 
 
+def _assert_no_real_closes(closes: list[float], label: str) -> None:
+    """Ninguna conexión de debajo se cierra durante la carrera.
+
+    Si alguien quitara el pool, `close()` volvería a cerrar la conexión de cada
+    llamada: el disco rápido de un portátil no lo notaría (solo se vería en la
+    latencia), pero este conteo sí.
+    """
+    assert not closes, (
+        f"{label}: {len(closes)} close() reales de conexiones de debajo durante la carrera "
+        f"(peor {max(closes) * 1000:.0f} ms): la lectura está cerrando conexiones"
+    )
+
+
 def test_lectura_de_eventos_durante_la_purga_de_server_events(tmp_path: Path, timed_connect, capsys):
     store, _cfg = _store(tmp_path)
     _fill_server_events(store.db_path, ROWS, received_at=T0 - 40 * 86400)
+    before = len(timed_connect)
     latencies, elapsed = _race(
         lambda: store.events("nexo-1", limit=50),
         lambda: store.purge_events(T0),
@@ -173,12 +187,14 @@ def test_lectura_de_eventos_durante_la_purga_de_server_events(tmp_path: Path, ti
     with capsys.disabled():
         print(message)
     assert max(latencies) < READ_LIMIT_S, message
+    _assert_no_real_closes(timed_connect[before:], "purga de server_events")
 
 
 def test_lectura_de_auditoria_durante_su_purga(tmp_path: Path, timed_connect, capsys):
     _store_obj, cfg = _store(tmp_path)
     _fill_audit(cfg.db_path, ROWS, at=T0 - 400 * 86400)
     purged: list[int] = []
+    before = len(timed_connect)
     latencies, elapsed = _race(
         lambda: audit.recent(cfg.db_path, limit=50),
         lambda: purged.append(audit.purge_older_than(cfg.db_path, 90, T0)),
@@ -188,6 +204,7 @@ def test_lectura_de_auditoria_durante_su_purga(tmp_path: Path, timed_connect, ca
     with capsys.disabled():
         print(message)
     assert max(latencies) < READ_LIMIT_S, message
+    _assert_no_real_closes(timed_connect[before:], "purga de la auditoría")
 
 
 def test_lectura_de_eventos_durante_fotos_con_muchos_eventos(tmp_path: Path, timed_connect, capsys):
@@ -216,8 +233,10 @@ def test_lectura_de_eventos_durante_fotos_con_muchos_eventos(tmp_path: Path, tim
                 }
             )
 
+    before = len(timed_connect)
     latencies, elapsed = _race(lambda: store.events("nexo-1", limit=50), write)
     message = _report("fotos con 20 x 5000 eventos", latencies, timed_connect, elapsed)
     with capsys.disabled():
         print(message)
     assert max(latencies) < READ_LIMIT_S, message
+    _assert_no_real_closes(timed_connect[before:], "fotos con 20 x 5000 eventos")

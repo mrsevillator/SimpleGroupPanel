@@ -12,8 +12,10 @@ con `reopen=False` (un admin que la cierra no la ve resucitar ese día).
 
 Rendimiento (PLAN-FINAL §4.B): no es un producto cruzado. La igualdad
 normalizada se acepta directamente (score 1.0); para el resto se filtran
-candidatos por un índice invertido de bigramas contados **con multiplicidad**
-(cota `(t - 0,5)(la+lb) - 1`, que ningún par que alcance el umbral incumple),
+candidatos por índices invertidos de pares de caracteres contados **con
+multiplicidad**: bigramas (cota `(1,5t - 1)(la+lb) - 1`) y, donde esa cota no
+pasa de 0, pares a distancia 1 o 2 (cota `(t - 0,5)(la+lb) - 1`); ningún par
+que alcance el umbral las incumple (demostración en `_Matcher.best`),
 por ventana de longitudes (`2·min/(la+lb) >= t`) y por `quick_ratio` de
 `SequenceMatcher`; solo los que pasan llegan a `ratio()`.
 """
@@ -53,45 +55,94 @@ SOURCE_LABELS: dict[str, str] = {
 MAX_EVIDENCE_MATCHES = 10
 
 
+def _pair_keys(text: str, reach: int) -> list[str]:
+    """Pares `text[i] + text[j]` con `1 <= j - i <= reach`, uno por aparición.
+
+    Con `reach=1` son los bigramas; con `reach=2` se suman los pares que saltan
+    un carácter (`abc` da `ab`, `ac` y `bc`). La `k`-ésima repetición de un par
+    lleva sufijo (`ab`, `ab\\x001`, `ab\\x002`…): así dos textos comparten
+    exactamente `min(apariciones en uno, apariciones en otro)` claves por par, y
+    contar claves comunes distintas es contar pares comunes **con multiplicidad**
+    (un nick repetitivo como `lalalalala` comparte 9 bigramas consigo mismo
+    aunque solo tenga 2 distintos). El par ocupa siempre los dos primeros
+    caracteres, de modo que las claves no chocan entre sí.
+    """
+    seen: dict[str, int] = {}
+    keys: list[str] = []
+    size = len(text)
+    for start in range(size - 1):
+        for end in range(start + 1, min(start + reach, size - 1) + 1):
+            pair = text[start] + text[end]
+            repeat = seen.get(pair, 0)
+            seen[pair] = repeat + 1
+            keys.append(pair if not repeat else f"{pair}\x00{repeat}")
+    return keys
+
+
+class _PairIndex:
+    """Índice invertido de pares de caracteres (ver `_pair_keys`)."""
+
+    def __init__(self, reach: int) -> None:
+        self.reach = reach
+        self.index: dict[str, set[int]] = {}
+
+    def add(self, position: int, norm: str) -> None:
+        for key in _pair_keys(norm, self.reach):
+            self.index.setdefault(key, set()).add(position)
+
+    def candidates(self, needle: str, needs: dict[int, int], lengths: list[int]) -> list[int]:
+        """Posiciones cuyos pares comunes con `needle` llegan al mínimo de su longitud.
+
+        `needs` da el mínimo por longitud del nombre (todos >= 1); las longitudes
+        que no están se ignoran.
+        """
+        index = self.index
+        # Pares comunes con multiplicidad por posición (el recuento va en C).
+        shared = Counter(chain.from_iterable(index.get(key, ()) for key in _pair_keys(needle, self.reach)))
+        floor = min(needs.values())
+        out: list[int] = []
+        for position, count in shared.items():
+            if count < floor:
+                continue
+            need = needs.get(lengths[position])
+            # `None`: otra vía o la ventana de longitudes.
+            if need is not None and count >= need:
+                out.append(position)
+        return out
+
+
 class _Matcher:
-    """Índice de bigramas sobre los nombres de los jugadores, reutilizable."""
+    """Índices de pares de caracteres sobre los nombres de los jugadores, reutilizable."""
 
     def __init__(self, threshold: float) -> None:
         self.threshold = float(threshold)
         self.entries: list[tuple[str, str, str, str]] = []  # steam64, norm, name, source
-        self.index: dict[str, set[int]] = {}
         self.exact: dict[str, set[int]] = {}
         self.lengths: list[int] = []
         self.counters: list[dict[str, int]] = []
-        self.bigram_counts: list[dict[str, int]] = []
-        self.repeats: list[bool] = []
-        # Bigramas mínimos por longitud del nombre (None = la ventana de
-        # longitudes ya lo descarta), por longitud del needle. Solo dependen de
-        # las dos longitudes, así que se calculan una vez y no por candidato.
-        self._needs: dict[int, tuple[dict[int, int | None], int]] = {}
+        self.by_length: dict[int, list[int]] = {}
+        self.bigrams = _PairIndex(reach=1)
+        self.skips = _PairIndex(reach=2)
+        # Por longitud del needle, qué vía filtra cada longitud de nombre y con
+        # qué mínimo (ver `best`). Solo depende de las dos longitudes, así que
+        # se calcula una vez y no por candidato.
+        self._plans: dict[int, tuple[dict[int, int], dict[int, int], list[int]]] = {}
 
     def add(self, steam64: str, norm: str, name: str, source: str) -> None:
         if len(norm) < 2:
             return
         position = len(self.entries)
-        self._needs.clear()
+        self._plans.clear()
         self.entries.append((steam64, norm, name, source))
         self.lengths.append(len(norm))
+        self.by_length.setdefault(len(norm), []).append(position)
         counter: dict[str, int] = {}
         for char in norm:
             counter[char] = counter.get(char, 0) + 1
         self.counters.append(counter)
-        bigrams: dict[str, int] = {}
-        for index in range(len(norm) - 1):
-            bigram = norm[index : index + 2]
-            bigrams[bigram] = bigrams.get(bigram, 0) + 1
-        self.bigram_counts.append(bigrams)
-        # ¿Algún bigrama repetido? Solo entonces el conteo con multiplicidad
-        # puede superar al de bigramas distintos.
-        self.repeats.append(len(bigrams) != len(norm) - 1)
+        self.bigrams.add(position, norm)
+        self.skips.add(position, norm)
         self.exact.setdefault(norm, set()).add(position)
-        for bigram in bigrams:
-            self.index.setdefault(bigram, set()).add(position)
 
     def _window_ok(self, left: int, right: int) -> bool:
         total = left + right
@@ -99,24 +150,37 @@ class _Matcher:
             return False
         return 2.0 * min(left, right) / total >= self.threshold
 
-    def _needs_for(self, left: int) -> tuple[dict[int, int | None], int]:
-        """Bigramas comunes mínimos por longitud del nombre, para un needle de `left`.
+    def _plan_for(self, left: int) -> tuple[dict[int, int], dict[int, int], list[int]]:
+        """Para un needle de `left`, reparte las longitudes de nombre entre las vías.
 
-        `None` si la ventana de longitudes descarta el par. Devuelve también el
-        mínimo de los que no son `None` (prefiltro barato del bucle).
+        Devuelve `(bigramas, saltos, todas)`: las longitudes que filtra el
+        índice de bigramas y su mínimo, las que filtra el de pares con salto y
+        su mínimo, y las que no admiten ninguna cota positiva y se recorren
+        enteras. Las que la ventana de longitudes descarta no aparecen.
         """
-        cached = self._needs.get(left)
+        cached = self._plans.get(left)
         if cached is not None:
             return cached
-        needs: dict[int, int | None] = {}
-        for right in set(self.lengths):
+        bigram_needs: dict[int, int] = {}
+        skip_needs: dict[int, int] = {}
+        scan: list[int] = []
+        t = self.threshold
+        for right in sorted(set(self.lengths)):
             if not self._window_ok(left, right):
-                needs[right] = None
+                continue
+            total = left + right
+            # Los conteos son enteros: basta con el techo de la cota. El margen
+            # evita que un error de coma flotante la suba un entero.
+            bigram_need = math.ceil((1.5 * t - 1.0) * total - 1.0 - 1e-9)
+            skip_need = math.ceil((t - 0.5) * total - 1.0 - 1e-9)
+            if bigram_need >= 1:
+                bigram_needs[right] = bigram_need
+            elif skip_need >= 1:
+                skip_needs[right] = skip_need
             else:
-                needs[right] = max(1, math.floor((self.threshold - 0.5) * (left + right) - 1))
-        valid = [need for need in needs.values() if need is not None]
-        result = (needs, min(valid) if valid else 0)
-        self._needs[left] = result
+                scan.append(right)
+        result = (bigram_needs, skip_needs, scan)
+        self._plans[left] = result
         return result
 
     def _quick_bound(self, needle: str, needle_counter: dict[str, int], position: int) -> float:
@@ -138,68 +202,63 @@ class _Matcher:
         """Candidatos que llegan al umbral, con su puntuación (mejor primero).
 
         Orden: primero la **igualdad normalizada** (score 1.0, sin prefiltro),
-        después los candidatos del índice de bigramas con estos filtros, de más
-        barato a más caro: bigramas comunes con multiplicidad, ventana de
-        longitudes, cota de `quick_ratio` y por último `ratio()`.
+        después los candidatos de los índices de pares con estos filtros, de más
+        barato a más caro: pares comunes con multiplicidad (con la ventana de
+        longitudes ya aplicada), cota de `quick_ratio` y por último `ratio()`.
 
-        La cota de bigramas es demostrable: si `ratio >= t` con `M` caracteres
-        casados y `B` bloques, los bigramas comunes son `M - B`, y como los
-        bloques no son adyacentes (`la + lb - 2M >= 2(B - 1)`), queda
-        `M - B >= (t - 0,5)(la + lb) - 1`. Se cuenta **con multiplicidad**
-        (un nick repetitivo como `lalalalala` comparte 9 bigramas aunque solo
-        tenga 2 distintos) para que ningún par que alcance el umbral se caiga.
+        Las cotas son demostrables. Sea `T = la + lb`, `M` los caracteres casados
+        por `get_matching_blocks` y `B` sus bloques (`ratio = 2M/T >= t`, luego
+        `M >= tT/2`). Entre dos casados consecutivos hay `ga` caracteres sin
+        casar en una cadena y `gb` en la otra; en total `ga + gb` suma como mucho
+        `T - 2M`. `get_matching_blocks` fusiona los bloques adyacentes en las dos
+        cadenas a la vez, así que entre dos bloques `ga + gb >= 1`, pero puede
+        ser `0` en una de ellas (`aaab0` / `a0a0a0` puntúa 0,727 sin un solo
+        bigrama común).
+
+        - **Bigramas** (`ga = gb = 0`, dentro de un bloque): cada bloque de `n`
+          aporta `n - 1` bigramas iguales en posiciones distintas de las dos
+          cadenas, así que se comparten al menos `M - B`. Como `T - 2M >= B - 1`,
+          `M - B >= 3M - T - 1 >= (1,5t - 1)·T - 1`.
+        - **Pares con salto** (`s[i]s[i+1]` y `s[i]s[i+2]`): cada par de casados
+          consecutivos con `ga <= 1` y `gb <= 1` da el mismo par en las dos
+          cadenas; los demás gastan al menos 2 sin casar cada uno, y como mucho
+          hay `(T - 2M)/2`. Se comparten al menos `M - 1 - (T - 2M)/2 = 2M - 1 -
+          T/2 >= (t - 0,5)·T - 1`.
+
+        Las dos cotas son ajustadas (hay pares que las tocan). Se usa la de
+        bigramas, la más selectiva, donde es positiva; donde no (nombres cortos y
+        umbral bajo: con t=0,70, `T <= 20`) un par sin bigramas comunes puede
+        llegar al umbral y se usa la de pares con salto; si tampoco es positiva
+        (`T <= 5` con t=0,70) los nombres de esa longitud se recorren enteros.
+        Se cuenta **con multiplicidad** (un nick repetitivo como `lalalalala`
+        comparte 9 bigramas aunque solo tenga 2 distintos) para que ningún par
+        que alcance el umbral se caiga.
         """
         if len(needle) < 2:
             return []
         needle_counter: dict[str, int] = {}
         for char in needle:
             needle_counter[char] = needle_counter.get(char, 0) + 1
-        needle_bigrams: dict[str, int] = {}
-        for index in range(len(needle) - 1):
-            bigram = needle[index : index + 2]
-            needle_bigrams[bigram] = needle_bigrams.get(bigram, 0) + 1
-        # Bigramas distintos compartidos por posición (el recuento va en C).
-        shared = Counter(chain.from_iterable(self.index.get(bigram, ()) for bigram in needle_bigrams))
         scored: list[tuple[float, tuple[str, str, str, str]]] = []
         exact_positions = self.exact.get(needle, set())
         for position in exact_positions:
             scored.append((1.0, self.entries[position]))
-        # Con un needle sin bigramas repetidos el conteo con multiplicidad es
-        # igual al de bigramas distintos: no hace falta calcularlo.
-        needle_repeats = len(needle_bigrams) != len(needle) - 1
-        left = len(needle)
-        needs, min_need = self._needs_for(left)
+        bigram_needs, skip_needs, scan = self._plan_for(len(needle))
         lengths = self.lengths
-        if needle_repeats:
-            # Un candidato que también repite bigramas puede llegar con
-            # multiplicidad aunque los distintos no lleguen: no se prefiltra.
-            candidates: Iterable[tuple[int, int]] = shared.items()
-        else:
-            candidates = [item for item in shared.items() if item[1] >= min_need]
-        for position, shared_count in candidates:
-            need = needs[lengths[position]]
-            if need is None:  # la ventana de longitudes ya lo descarta
-                continue
+        candidates: list[int] = []
+        if bigram_needs:
+            candidates += self.bigrams.candidates(needle, bigram_needs, lengths)
+        if skip_needs:
+            candidates += self.skips.candidates(needle, skip_needs, lengths)
+        for right in scan:
+            candidates += self.by_length.get(right, ())
+        for position in candidates:
             if position in exact_positions:
                 continue
-            entry = self.entries[position]
-            other = entry[1]
-            if shared_count < need:
-                # Los bigramas distintos no llegan; con multiplicidad sí puede
-                # (nombres repetitivos como `lalalalala`), pero solo si ambos
-                # lados repiten bigramas.
-                if not (needle_repeats and self.repeats[position]):
-                    continue
-                common = 0
-                for bigram, count in needle_bigrams.items():
-                    found = self.bigram_counts[position].get(bigram, 0)
-                    if found:
-                        common += count if count < found else found
-                if common < need:
-                    continue
             if self._quick_bound(needle, needle_counter, position) < self.threshold:
                 continue
-            score = SequenceMatcher(None, needle, other, autojunk=False).ratio()
+            entry = self.entries[position]
+            score = SequenceMatcher(None, needle, entry[1], autojunk=False).ratio()
             if score >= self.threshold:
                 scored.append((float(score), entry))
         scored.sort(key=lambda item: (-item[0], item[1][0]))

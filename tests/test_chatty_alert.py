@@ -345,38 +345,42 @@ def test_el_prefiltro_no_descarta_ningun_par_que_alcance_el_umbral():
 def _reference_best(names: list[str], needle: str, threshold: float) -> list[tuple[float, str]]:
     """El filtro documentado de `_Matcher.best`, aplicado a todos los nombres sin índice.
 
-    Bigramas distintos comunes (o con multiplicidad si los dos repiten) contra
-    `max(1, floor((t - 0,5)(la + lb) - 1))`, ventana de longitudes y `ratio()`.
+    Ventana de longitudes; después, pares comunes con multiplicidad: bigramas
+    contra `ceil((1,5t - 1)(la + lb) - 1)` si esa cota es positiva; si no, pares
+    a distancia 1 o 2 contra `ceil((t - 0,5)(la + lb) - 1)` si esta lo es; si
+    tampoco, ninguno. Por último `ratio()`.
     """
     import math
 
-    def bigrams(text: str) -> dict[str, int]:
+    def pairs(text: str, reach: int) -> dict[str, int]:
         counts: dict[str, int] = {}
-        for index in range(len(text) - 1):
-            counts[text[index : index + 2]] = counts.get(text[index : index + 2], 0) + 1
+        for start in range(len(text)):
+            for end in range(start + 1, min(start + reach + 1, len(text))):
+                counts[text[start] + text[end]] = counts.get(text[start] + text[end], 0) + 1
         return counts
+
+    def common(left: str, right: str, reach: int) -> int:
+        mine, theirs = pairs(left, reach), pairs(right, reach)
+        return sum(min(count, theirs.get(pair, 0)) for pair, count in mine.items())
 
     if len(needle) < 2:
         return []
-    mine = bigrams(needle)
     out = []
     for other in names:
         if other == needle:
             out.append((1.0, other))
             continue
-        theirs = bigrams(other)
-        distinct = len(mine.keys() & theirs.keys())
-        if not distinct:
-            continue  # el índice solo devuelve nombres con algún bigrama común
         left, right = len(needle), len(other)
-        need = max(1, math.floor((threshold - 0.5) * (left + right) - 1))
-        if distinct < need:
-            repeats = len(mine) != left - 1 and len(theirs) != right - 1
-            multiset = sum(min(count, theirs.get(bigram, 0)) for bigram, count in mine.items())
-            if not repeats or multiset < need:
-                continue
         if 2.0 * min(left, right) / (left + right) < threshold:
             continue
+        bigram_need = math.ceil((1.5 * threshold - 1.0) * (left + right) - 1.0 - 1e-9)
+        skip_need = math.ceil((threshold - 0.5) * (left + right) - 1.0 - 1e-9)
+        if bigram_need >= 1:
+            if common(needle, other, 1) < bigram_need:
+                continue
+        elif skip_need >= 1:
+            if common(needle, other, 2) < skip_need:
+                continue
         score = name_score(needle, other)
         if score >= threshold:
             out.append((score, other))
@@ -414,6 +418,42 @@ def test_el_indice_con_muchas_longitudes_aplica_el_mismo_filtro_a_cada_nombre():
             got = sorted((score, entry[1]) for score, entry in matcher.best(needle))
             assert got == _reference_best(names, needle, threshold), (threshold, needle)
             assert all(name_score(needle, other) >= threshold for _score, other in got)
+
+
+def test_best_coincide_con_la_fuerza_bruta_en_alfabetos_pequenos():
+    """`best()` devuelve exactamente los nombres con `name_score >= t`.
+
+    Con alfabetos de 2-4 letras salen pares que alcanzan el umbral con bloques
+    casados adyacentes en una de las cadenas, e incluso sin ningún bigrama común
+    (`aaab0` / `a0a0a0` puntúa 0,727). La fuerza bruta compara el needle con
+    todos los nombres, sin índice ni cotas.
+    """
+    import random
+
+    rng = random.Random(20261215)
+    alphabets = ("ab", "a0", "ab0", "abl0")
+
+    def make() -> str:
+        alphabet = rng.choice(alphabets)
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(5, 14)))
+
+    names = sorted({make() for _ in range(300)} | {"a0a0a0", "aaab0"})
+    players = {f"7656119000000{index:04d}": [(name, name, "steam_current")] for index, name in enumerate(names)}
+    needles = [make() for _ in range(300)] + ["aaab0", "a0a0a0"]
+    for threshold in (0.70, 0.80, 0.85):
+        matcher = build_matcher(players, threshold=threshold, min_name_length=2)
+        missing: list[tuple[str, str, float]] = []
+        for needle in needles:
+            got = sorted((score, entry[1]) for score, entry in matcher.best(needle))
+            expected = sorted(
+                (name_score(needle, other), other)
+                for other in names
+                if name_score(needle, other) >= threshold
+            )
+            if got != expected:
+                missing += [(needle, other, score) for score, other in set(expected) - set(got)]
+                assert set(got) <= set(expected), (threshold, needle)
+        assert not missing, (threshold, len(missing), missing[:5])
 
 
 def test_anadir_un_jugador_despues_de_buscar_no_usa_cotas_viejas():

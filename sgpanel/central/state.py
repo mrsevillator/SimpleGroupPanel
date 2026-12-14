@@ -34,6 +34,7 @@ from .identities import CftoolsIdentities
 from .inventory import RefreshOrders
 from .nexobot import NexoBot
 from .store import Store
+from .tasks import TaskStore
 
 #: Misma clave que `app.PURGE_STATE_KEY`: la purga de auditoría es diaria.
 PURGE_STATE_KEY = "audit_purge_day"
@@ -98,6 +99,8 @@ class Central:
         # BRIEF v2.1 §2: última orden de foto por jugador y límite de 30 s.
         self.inventory = RefreshOrders(clock=self.clock)
         self.chat = ChatStore(cfg.db_path, clock=self.clock)
+        # Kanban de tareas por servidor (BRIEF 2.0): tablas propias en la BD del central.
+        self.tasks = TaskStore(cfg.db_path, clock=self.clock)
         self.nexobot = NexoBot(cfg, spec, self)
         # BRIEF v2.2: pareja `cftools_id` <-> Steam64 y nombres de CFTools, en la
         # BD del central para que sobrevivan al reinicio.

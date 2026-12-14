@@ -44,6 +44,7 @@ EXPECTED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/static/inventory-db.css"),
     ("GET", "/static/inventory-db.js"),
     ("GET", "/static/login.css"),
+    ("GET", "/static/tasks.css"),
     ("POST", "/api/bans/guid/{guid}/remove"),
     ("POST", "/api/groups/{group_id}/dissolve"),
     ("POST", "/api/groups/{group_id}/members/{steam64}/remove"),
@@ -151,6 +152,10 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/priority"),
     ("GET", "/api/servers/{server_id}/server-events"),
     ("GET", "/api/servers/{server_id}/state"),
+    # Kanban de tareas por servidor (Panel 2.0).
+    ("GET", "/api/servers/{server_id}/tasks"),
+    ("GET", "/api/servers/{server_id}/tasks/attachments/{attachment_id}"),
+    ("GET", "/api/servers/{server_id}/tasks/{task_id}"),
     ("GET", "/api/servers/{server_id}/whitelist"),
     ("GET", "/api/sessions"),
     ("GET", "/api/state"),
@@ -168,6 +173,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/static/inventory-db.css"),
     ("GET", "/static/inventory-db.js"),
     ("GET", "/static/login.css"),
+    ("GET", "/static/tasks.css"),
     ("POST", "/agent/v1/results"),
     ("POST", "/agent/v1/snapshot"),
     ("POST", "/api/bans/guid/{guid}/remove"),
@@ -192,6 +198,13 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/servers/{server_id}/players/{steam64}/inventory/snapshot"),
     ("POST", "/api/servers/{server_id}/players/{steam64}/kick"),
     ("POST", "/api/servers/{server_id}/priority"),
+    # Kanban de tareas por servidor (Panel 2.0).
+    ("POST", "/api/servers/{server_id}/tasks"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments/{comment_id}/delete"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/delete"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/move"),
     ("POST", "/api/servers/{server_id}/whitelist"),
     ("POST", "/api/session/touch"),
     ("POST", "/api/sessions/{session_id}/close"),
@@ -221,7 +234,7 @@ def test_app_registers_exactly_the_v2_and_v3_routes(tmp_path: Path):
 
     # Listas ordenadas, no conjuntos: una ruta repetida o una de más/de menos falla aquí.
     assert sorted(actual) == sorted(EXPECTED_ROUTES + V3_ROUTES)
-    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 33 + 21
+    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 34 + 21
 
 
 def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
@@ -235,7 +248,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 100
+    assert len(actual) == len(CENTRAL_ROUTES) == 110
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

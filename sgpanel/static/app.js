@@ -3,6 +3,7 @@
 const POLL_MS = 15000;
 const CF_POLL_MS = 60000;
 const CHAT_POLL_MS = 3000;
+const TASK_POLL_MS = 20000;
 const SERVER_POLL_MS = 5000;
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -128,7 +129,7 @@ function renderServerNote() {
     unknown: "Todavía no se ha recibido la primera foto de este servidor.",
   };
   const message = messages[server.status];
-  notice($("#server-note"), message && !["chat", "sessions", "audit"].includes(state.tab) ? (server.name || server.id) + " · " + message : "");
+  notice($("#server-note"), message && !["chat", "sessions", "audit", "tasks"].includes(state.tab) ? (server.name || server.id) + " · " + message : "");
 }
 function selectServer(id) {
   const selected = servers.find((item) => item.id === id);
@@ -136,7 +137,7 @@ function selectServer(id) {
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
-  for (const name of ["self", "map", "incidents", "bans", "ranking", "lists"]) {
+  for (const name of ["self", "map", "incidents", "bans", "ranking", "tasks", "lists"]) {
     viewRequests[name]++;
     $("#tab-" + name).removeAttribute("aria-busy");
   }
@@ -172,6 +173,7 @@ function selectServer(id) {
   renderHealth();
   if (has("players.view")) { renderPlayers(); renderGroups(); }
   renderIncidentCounts();
+  if (state.tab === "tasks") loadView("tasks");
   refresh();
 }
 const views = [
@@ -181,6 +183,7 @@ const views = [
   ["map", "Mapa", "map", "map.view", "Servidor"],
   ["events", "Eventos", "log", "map.view", "Servidor"],
   ["ranking", "Ranking", "ranking", "", "Servidor"],
+  ["tasks", "Tareas", "tasks", "tasks.view", "Servidor"],
   ["incidents", "Incidencias", "alert", "incidents.view", "Administración"],
   ["bans", "Bans", "ban", "players.ban", "Administración"],
   ["lists", "Whitelist y prioridad", "listCheck", "", "Administración"],
@@ -190,13 +193,14 @@ const views = [
   ["sessions", "Sesiones", "clock", "audit.view", "Administración"],
   ["audit", "Auditoría", "log", "audit.view", "Administración"],
 ];
-const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", incidents: "i", bans: "b", lists: "w", chat: "c", chatty: "t", access: "a", sessions: "s", audit: "u" };
+const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", tasks: "k", incidents: "i", bans: "b", lists: "w", chat: "c", chatty: "t", access: "a", sessions: "s", audit: "u" };
 const has = (perm) => state.me?.perms.includes(perm) === true;
 const isPassword = () => !state.me.steam64 && state.me.session.idle_minutes === 0;
 function allowedView(name) {
   const view = views.find(([id]) => id === name);
   if (!state.me || !view) return false;
   if (name === "ranking") return !!server;
+  if (name === "tasks") return !!server && has("tasks.view");
   if (name === "lists") return !!server && entryLists.some((list) => has(list.perm));
   if ((name === "chat" || name === "events" || name === "chatty") && !server) return false;
   if (name === "self") return !!state.me.steam64;
@@ -236,7 +240,7 @@ function configureAccount(me) {
   }
   const localActions = ["reset", "dissolve_group", "remove_member", "order_reconciled", "incident_seen", "incident_close"];
   put($("#audit-action-list"), Object.entries(auditActions)
-    .filter(([key]) => !server || (!key.startsWith("inventory_") && !localActions.includes(key)))
+    .filter(([key]) => server ? !key.startsWith("inventory_") && !localActions.includes(key) : !key.startsWith("task_"))
     .map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(""));
   let section = "";
   // En el central, Accesos es global: va al final, dentro de «Panel central».
@@ -279,6 +283,11 @@ function configureAccount(me) {
   }
 }
 const icons = {
+  tasks: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/>',
+  photo: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 5-6 5 5"/>',
+  move: '<circle cx="5" cy="12" r="1.25"/><circle cx="12" cy="12" r="1.25"/><circle cx="19" cy="12" r="1.25"/>',
+  clip: '<path d="m20 11-8.5 8.5a6 6 0 0 1-8.5-8.5l8-8A4 4 0 0 1 17 9l-8 8a2 2 0 0 1-3-3l8-8"/>',
+  remove: '<path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/>',
   ranking: '<path d="M3 21h18M4 17v-6h5v6M9 17V4h6v13m0-9h5v9"/>',
   listCheck: '<path d="m3 6 2 2 4-4M12 6h9M3 13l2 2 4-4m3 2h9M3 20h18"/>',
   chart: '<path d="M3 3v18h18M7 16l4-6 4 3 6-9"/>',
@@ -436,15 +445,19 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
   // El POST puede contestar 202 solo con command_id, o 200 con el resultado del agente.
   if (response.ok && server && path.startsWith("/api/servers/") && payload?.command_id) return payload;
+  // Crear, editar, mover y comentar devuelven directamente la tarea o el comentario.
+  const taskRoute = /^\/api\/servers\/[^/]+\/tasks(?:\/|$)/.test(path);
+  if (response.ok && method === "POST" && /^\/api\/servers\/[^/]+\/tasks(?:\/\d+(?:\/(?:move|comments))?)?$/.test(path) &&
+      payload?.ok !== false && Number.isInteger(payload?.id)) return payload;
   // El envío de chat devuelve el mensaje guardado sin el indicador ok.
   if (response.ok && method === "POST" && path === "/api/chat/messages" && payload?.ok !== false && payload?.message?.id != null) return payload;
   if (!response.ok || !payload || payload.ok === false || (method !== "GET" && payload.ok !== true)) {
     let detail = payload?.error || payload?.detail;
-    if (response.status === 429 && detail === "demasiadas subidas en curso") detail = "Ya hay cuatro subidas en curso desde tu IP (429).";
-    if (response.status === 429 && detail === "demasiadas peticiones") detail = "El panel ha recibido demasiadas peticiones (429).";
+    if (!taskRoute && response.status === 429 && detail === "demasiadas subidas en curso") detail = "Ya hay cuatro subidas en curso desde tu IP (429).";
+    if (!taskRoute && response.status === 429 && detail === "demasiadas peticiones") detail = "El panel ha recibido demasiadas peticiones (429).";
     if (response.status === 408) detail = "El panel agotó el tiempo de espera al recibir la petición (408).";
     const error = new Error(response.status === 403 ? permissionMessage(detail) : detail || `Respuesta inesperada del panel (HTTP ${response.status}).`);
-    if (response.status === 403 && !centralInventory && !optionalProfile) {
+    if (response.status === 403 && !centralInventory && !optionalProfile && !taskRoute) {
       lastDenial = { message: error.message, at: performance.now() };
       toast(error.message, true);
     }
@@ -866,6 +879,8 @@ Object.assign(auditActions, {
   session_start: "Inicio de sesión", session_end: "Fin de sesión", grant: "Conceder permiso", revoke: "Retirar permiso",
   disable: "Deshabilitar cuenta", enable: "Rehabilitar cuenta", card_view: "Consulta de ficha", map_view: "Consulta de mapa",
   emergency_link_created: "Enlace de emergencia", incident_seen: "Incidencia vista", incident_close: "Cierre de incidencia",
+  task_create: "Crear tarea", task_edit: "Editar tarea", task_move: "Mover tarea",
+  task_delete: "Borrar tarea", task_comment_delete: "Borrar comentario de tarea",
 });
 const endReasons = { logout: "Salió del panel", idle_timeout: "Inactividad", absolute_timeout: "Tope de duración", revoked: "Revocada", disabled: "Cuenta deshabilitada" };
 const steamLoginFailures = {
@@ -4581,14 +4596,18 @@ const permissionNames = {
   "whitelist.manage": "Gestionar la whitelist", "priority.manage": "Gestionar la cola de prioridad",
   "players.reset": "Resetear personajes", "groups.manage": "Gestionar grupos", "incidents.view": "Ver incidencias",
   "incidents.manage": "Resolver incidencias", "audit.view": "Ver sesiones y auditoría", "users.view": "Ver cuentas", "chat.use": "Usar el chat de administración",
-  "perms.grant": "Gestionar permisos",
+  "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "perms.grant": "Gestionar permisos",
 };
 function panelPermissions() {
-  return Object.keys(permissionNames).filter((perm) => server || !entryLists.some((list) => list.perm === perm));
+  return Object.keys(permissionNames).filter((perm) => server || (!perm.startsWith("tasks.") && !entryLists.some((list) => list.perm === perm)));
 }
 const roleTemplates = {
   User: [],
-  Moderador: ["players.view", "map.view", "inventory.view", "incidents.view", "players.kick"],
+  get Moderador() {
+    const perms = ["players.view", "map.view", "inventory.view", "incidents.view", "players.kick"];
+    if (server) perms.push("tasks.view", "tasks.edit");
+    return perms;
+  },
   get Admin() { return panelPermissions().filter((perm) => perm !== "perms.grant"); },
 };
 let accessRows = [];
@@ -4879,6 +4898,7 @@ async function loadGameClock(force) {
 const cfPolling = { lists: {}, ranking: {} };
 let currentRanking, killRanking, ownName;
 function resetServerViews() {
+  taskBoard.reset();
   gameInfo = currentRanking = killRanking = ownName = null;
   for (const poll of Object.values(cfPolling)) {
     poll.controller?.abort();
@@ -5145,12 +5165,13 @@ async function loadEntries(list, sequence, signal) {
   }
 }
 
-const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, lists: 0 };
+const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, tasks: 0, lists: 0 };
 async function loadView(name, force = false) {
   if (name === "chatty") return window.Chatty?.load(force);
   if (name === "events") return loadEventHistory();
   if (!allowedView(name) || !Object.hasOwn(viewRequests, name)) return;
   if (name === "self" && !server) return;
+  if (name === "tasks" && !taskBoard.canLoad()) return;
   const panel = $("#tab-" + name);
   if (server?.status === "unknown" && name === "map") return;
   if (name === "bans") loadMasterBans(force);
@@ -5173,6 +5194,7 @@ async function loadView(name, force = false) {
   panel.setAttribute("aria-busy", "true");
   const eventsLoad = name === "map" ? loadServerEvents(sequence) : null;
   try {
+    if (name === "tasks") return await taskBoard.load(sequence);
     if (name === "ranking") return await loadRanking(sequence, poll.controller.signal);
     if (name === "lists") return await Promise.all(entryLists.filter((list) => has(list.perm)).map((list) => loadEntries(list, sequence, poll.controller.signal)));
     let path = name === "audit" || name === "sessions" ? historyPath(name) : serverPath(name);
@@ -5304,7 +5326,8 @@ async function refresh(retryImage = false) {
       if (has("players.view")) { indexPlayers(); renderPlayers(); renderGroups(); }
       renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
-      const loading = loadView(state.tab, retryMissingImage);
+      // Tareas tiene su propio intervalo de 20 s.
+      const loading = state.tab === "tasks" && !retryMissingImage ? null : loadView(state.tab, retryMissingImage);
       if (!server || !["bans", "ranking", "lists", "events"].includes(state.tab)) await loading;
       if (!server) await loadCard(state.selected);
       if ($("#my-sessions-dialog").open) await loadMySessions();
@@ -5332,8 +5355,9 @@ function switchTab(name, load = true) {
     $("#detail").append($("#detail-body"));
   }
   state.tab = name;
+  taskBoard.schedule();
   syncEventLink();
-  const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : POLL_MS;
+  const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : name === "tasks" ? TASK_POLL_MS : POLL_MS;
   $("#poll-label").textContent = "Cada " + age(interval / 1000);
   renderServerNote();
   if (has("players.view")) renderHealth();
@@ -5736,4 +5760,662 @@ function setup() {
   setInterval(refresh, POLL_MS);
   setInterval(updateInventoryAge, 1000);
 }
+
+// Tareas del central. El tablero y la ficha tienen lecturas independientes.
+// Los sondeos nunca reemplazan el formulario ni los ficheros pendientes.
+const taskBoard = (() => {
+  const panel = $("#tab-tasks"), board = $("#tasks-board"), detail = $("#task-detail");
+  const editor = $("#task-editor"), mover = $("#task-move"), viewer = $("#task-image");
+  const confirmation = $("#task-confirm"), detailBody = $("#task-detail > .dialog-pad");
+  const boardError = $("#tasks-error"), detailStatus = $("#task-detail-status");
+  const compose = $("#task-compose"), text = $("#task-text"), files = $("#task-files");
+  const editable = () => has("tasks.edit");
+  const visible = () => state.tab === "tasks" && !document.hidden;
+  const canLoad = () => visible() && !writing && !drag && !mover.open;
+  const inColumn = (id) => data.tasks.filter((task) => task.column === id);
+  const current = () => data.tasks.find((task) => task.id === selected);
+  const columnName = (id) => data.columns.find((col) => col.id === id).label;
+  let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
+  let missingControls = null;
+
+  function el(tag, className, value) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (value != null) node.textContent = value;
+    return node;
+  }
+  function glyph(name) {
+    const node = el("span");
+    put(node, icon(name));
+    return node;
+  }
+  function action(label, className, handler, symbol) {
+    const button = el("button", className);
+    button.type = "button";
+    button.onclick = handler;
+    if (symbol) {
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.append(glyph(symbol));
+    } else button.textContent = label;
+    return button;
+  }
+  function message(node, value = "", kind = "") {
+    if (node === detailStatus) {
+      node.dataset.kind = kind;
+      node.classList.toggle("error", kind === "error");
+      node.setAttribute("role", kind === "error" ? "alert" : "status");
+    }
+    const content = node === boardError ? node.firstElementChild : node;
+    content.textContent = value;
+    node.hidden = !value;
+  }
+  $("#tasks-error button").onclick = () => message(boardError);
+  function closeDetail() {
+    detailRequest++;
+    for (const dialog of [viewer, confirmation, editor, detail]) dialog.close();
+  }
+  function taskMissing(reason) {
+    // Una vez avisado, solo el cierre manual descarta el borrador.
+    if (missingControls) return;
+    if (!text.value.trim() && !pending.length && !editor.open) {
+      closeDetail();
+      message(boardError, reason);
+      return;
+    }
+    detailRequest++;
+    missingControls = $$(
+      "#task-compose button[type=submit], #task-form button[type=submit], #task-attach, " +
+      "#task-column, #task-edit, #task-delete, #task-comments .task-remove, #task-confirm-delete");
+    missingControls.forEach((node) => { node.disabled = true; });
+    const warning = "Esta tarea ya no existe; copia tu texto antes de cerrar.";
+    message(detailStatus, warning, "error");
+    detailStatus.scrollIntoView({ block: "nearest" });
+    if (editor.open) {
+      message($("#task-editor-error"), warning);
+      $("#task-editor-error").scrollIntoView({ block: "nearest" });
+    }
+  }
+  function reset() {
+    if (writing) writing.controls.forEach((node) => { node.disabled = false; });
+    writing = drag = data = selected = null;
+    mover.close();
+    closeDetail();
+    clearDraft();
+    board.replaceChildren();
+    $("#tasks-server").textContent = server.name || server.id;
+    $("#tasks-readonly").hidden = true;
+    $("#task-new").hidden = $("#tasks-retry").hidden = true;
+    $("#tasks-progress").textContent = "";
+    message(boardError);
+    message($("#tasks-moved"));
+    message($("#tasks-status"));
+  }
+  function schedule() {
+    clearInterval(timer);
+    if (visible()) timer = setInterval(() => loadView("tasks"), TASK_POLL_MS);
+  }
+  document.addEventListener("visibilitychange", () => {
+    schedule();
+    if (visible()) loadView("tasks");
+  });
+
+  async function load(sequence) {
+    if (!data) message($("#tasks-status"), "Cargando tareas…");
+    try {
+      const result = await request(serverPath("tasks"));
+      if (sequence !== viewRequests.tasks || !canLoad()) return;
+      result.tasks.sort((a, b) => a.position - b.position);
+      const changed = JSON.stringify(result) !== JSON.stringify(data);
+      $("#tasks-server").textContent = server.name || server.id;
+      if (changed) {
+        data = result;
+        render();
+      }
+      $("#tasks-retry").hidden = true;
+      message(boardError);
+      message($("#tasks-status"));
+      if (detail.open && !current()) taskMissing("La tarea ya no está disponible.");
+      else if (detail.open) loadDetail();
+    } catch (error) {
+      if (sequence !== viewRequests.tasks || !canLoad()) return;
+      const unavailable = [403, 404].includes(error.status);
+      if (unavailable) reset();
+      message($("#tasks-status"));
+      message(boardError, error.message);
+      $("#tasks-retry").hidden = unavailable;
+    }
+  }
+  $("#tasks-retry").onclick = () => loadView("tasks");
+
+  function tag(label) {
+    const node = el("span", "task-tag", data.labels.find((item) => item.id === label)?.label);
+    node.dataset.label = label || "";
+    node.hidden = !label;
+    return node;
+  }
+  function authorName(author) {
+    return author?.name?.trim() || "Sin nombre";
+  }
+  function avatar(name) {
+    const node = el("span", "task-avatar", [...name][0].toUpperCase());
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+  function card(task) {
+    const item = el("li", "task-card");
+    item.dataset.id = task.id;
+    const open = action("", "task-open", () => openDetail(task, open));
+    open.id = "task-open-" + task.id;
+    open.setAttribute("aria-haspopup", "dialog");
+    const top = el("span", "task-row task-top");
+    const label = tag(task.label);
+    top.append(label, el("span", "mono", "#" + task.id));
+    const foot = el("span", "task-row task-foot");
+    const author = authorName(task.created_by);
+    const description = ["Tarea #" + task.id + ": " + task.title, label.textContent, "por " + author];
+    foot.append(avatar(author), el("span", "task-author", author));
+    for (const [symbol, count, unit] of [
+      ["chat", task.comment_count, "comentario"], ["photo", task.attachment_count, "captura"],
+    ]) {
+      const stat = el("span", count ? "task-stat" : "task-stat is-zero");
+      stat.append(glyph(symbol), String(count));
+      stat.title = count + " " + unit + (count === 1 ? "" : "s");
+      description.push(stat.title);
+      foot.append(stat);
+    }
+    open.setAttribute("aria-label", description.filter(Boolean).join(", "));
+    open.append(top, el("strong", "", task.title), foot);
+    item.append(open);
+    if (editable()) {
+      const moveButton = action("Mover «" + task.title + "»", "task-move-button", () => openMove(task, moveButton), "move");
+      moveButton.id = "task-move-" + task.id;
+      moveButton.setAttribute("aria-haspopup", "dialog");
+      item.append(moveButton);
+      item.draggable = true;
+      item.ondragstart = (event) => {
+        if (writing) return event.preventDefault();
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", String(task.id));
+        drag = task;
+        item.classList.add("dragging");
+      };
+      item.ondragend = endDrag;
+    }
+    return item;
+  }
+  function render() {
+    const focus = board.contains(document.activeElement) && document.activeElement;
+    const total = data.tasks.length;
+    $("#task-new").hidden = !editable();
+    $("#tasks-readonly").hidden = editable();
+    $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" : "";
+    board.replaceChildren();
+    if (!total) {
+      const empty = el("div", "task-empty");
+      empty.append(glyph("tasks"), el("h2", "", "Todavía no hay tareas"));
+      if (editable()) {
+        const first = action("Crear primera tarea", "button accent", newTask);
+        first.setAttribute("aria-haspopup", "dialog");
+        empty.append(first);
+      }
+      board.append(empty);
+      return;
+    }
+    for (const col of data.columns) {
+      const section = el("section", "task-lane");
+      section.dataset.column = col.id;
+      const tasks = inColumn(col.id);
+      const heading = el("h2", "task-row");
+      heading.id = "tasks-" + col.id;
+      section.setAttribute("aria-labelledby", heading.id);
+      heading.append(el("span", "task-dot"), col.label, el("span", "count", tasks.length));
+      if (editable()) {
+        const add = action("Nueva tarea en " + col.label, "task-add", () => edit(null, col.id, add), "plus");
+        add.id = "task-add-" + col.id;
+        add.setAttribute("aria-haspopup", "dialog");
+        heading.append(add);
+      }
+      const list = el("ol");
+      list.append(...tasks.map(card));
+      section.append(heading, list);
+      if (!tasks.length) section.append(el("p", "empty", "Sin tareas"));
+      section.ondragover = (event) => targetDrop(event, section);
+      section.ondragleave = (event) => {
+        if (section.classList.contains("drop-zone") && !section.contains(event.relatedTarget)) clearTarget();
+      };
+      section.ondrop = (event) => {
+        if (!drag) return;
+        const before = targetDrop(event, section), task = drag;
+        endDrag();
+        move(task, col.id, before);
+      };
+      board.append(section);
+    }
+    if (focus) recoverFocus(focus);
+  }
+
+  function clearTarget() {
+    board.querySelector(".drop-zone")?.classList.remove("drop-zone", "drop-last");
+    board.querySelector(".drop-before")?.classList.remove("drop-before");
+  }
+  function endDrag() {
+    clearTarget();
+    board.querySelector(".dragging")?.classList.remove("dragging");
+    drag = null;
+  }
+  function targetDrop(event, lane) {
+    if (!drag) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    clearTarget();
+    const before = $$(".task-card:not(.dragging)", lane).find((node) => {
+      const rect = node.getBoundingClientRect();
+      return event.clientY < rect.top + rect.height / 2;
+    });
+    lane.classList.add("drop-zone");
+    if (before) before.classList.add("drop-before");
+    else lane.classList.add("drop-last");
+    return before ? Number(before.dataset.id) : null;
+  }
+  function openMove(task, opener) {
+    if (writing) return;
+    const siblings = inColumn(task.column), index = siblings.findIndex((item) => item.id === task.id);
+    $("#task-move-name").textContent = task.title;
+    function send(column, before = null) {
+      mover.close();
+      move(task, column, before);
+      $("#task-move-" + task.id)?.focus();
+    }
+    $("#task-destinations").replaceChildren(...data.columns.map((col) => {
+      const button = action(col.label, "task-row", () => send(col.id));
+      button.dataset.column = col.id;
+      button.prepend(el("span", "task-dot"));
+      button.disabled = col.id === task.column;
+      if (button.disabled) button.append(el("span", "sr-only", " (columna actual)"));
+      button.append(glyph(button.disabled ? "check" : "arrow"));
+      return button;
+    }));
+    $("#task-up").disabled = index === 0;
+    $("#task-down").disabled = index === siblings.length - 1;
+    $("#task-up").onclick = () => send(task.column, siblings[index - 1].id);
+    $("#task-down").onclick = () => send(task.column, siblings[index + 2]?.id);
+    showDialog(mover, opener);
+    $("#task-destinations button:enabled").focus();
+  }
+
+  function move(task, column, before) {
+    if (writing || !editable()) return;
+    const previous = data.tasks, siblings = inColumn(column);
+    const ordered = previous.filter((item) => item.id !== task.id);
+    const index = ordered.findIndex((item) => item.column === column && item.id === before);
+    if (index < 0) before = null;
+    if (task.column === column && (siblings[siblings.findIndex((item) => item.id === task.id) + 1]?.id ?? null) === before) return;
+    ordered.splice(index < 0 ? ordered.length : index, 0, { ...task, column });
+    data.tasks = ordered;
+    render();
+    write(task.id + "/move", { column, before_id: before }, () => {
+      const position = inColumn(column).findIndex((item) => item.id === task.id) + 1;
+      const status = detail.open ? detailStatus : $("#tasks-moved");
+      message(status, "Tarea movida a «" + columnName(column) + "», posición " + position + ".", "moved");
+      if (detail.open) status.scrollIntoView({ block: "nearest" });
+    }, () => {
+      data.tasks = previous;
+      $("#task-column").value = task.column;
+      render();
+      return "Se ha recuperado la posición original de la tarea.";
+    });
+  }
+
+  // Una escritura invalida las lecturas anteriores. El cambio de servidor invalida
+  // también la escritura local, aunque se vuelva enseguida al mismo servidor.
+  async function write(path, body, success, rollback) {
+    if (!editable() || writing || missingControls) return;
+    const token = writing = {};
+    viewRequests.tasks++;
+    panel.removeAttribute("aria-busy");
+    detailRequest++;
+    const errorBox = editor.open ? $("#task-editor-error") :
+      path.endsWith("/comments") ? $("#task-compose-error") :
+      detail.open ? detailStatus : boardError;
+    message(errorBox);
+    const controls = token.controls = $$(
+      "#task-form :is(input,textarea,select,button[type=submit]), #task-compose button, #task-text, " +
+      "#task-column, #task-edit, #task-delete, #task-new");
+    controls.forEach((node) => { node.disabled = true; });
+    let saved;
+    try {
+      saved = await request(serverPath("tasks" + (path ? "/" + path : "")), body, "POST");
+      if (token !== writing) return;
+    } catch (error) {
+      if (token !== writing) return;
+      const recovery = rollback?.();
+      const target = errorBox.closest("dialog:not([open])") ? (detail.open ? detailStatus : boardError) : errorBox;
+      message(target, [error.message, recovery].filter(Boolean).join(" "), "error");
+      target.scrollIntoView({ block: "nearest" });
+    } finally {
+      if (token === writing) {
+        writing = null;
+        controls.forEach((node) => { node.disabled = false; });
+      }
+    }
+    if (!saved) return;
+    lastComments = null;
+    success(saved);
+    loadView("tasks");
+  }
+
+  function options(select, choices, value) {
+    select.replaceChildren(...choices.map((choice) => new Option(choice.label, choice.id)));
+    select.value = value;
+  }
+  function edit(task, column, opener) {
+    if (writing || !editable()) return;
+    editing = task;
+    $("#task-editor-title").textContent = task ? "Editar tarea" : "Nueva tarea";
+    $("#task-form button[type=submit]").textContent = task ? "Guardar cambios" : "Crear tarea";
+    $("#task-name").value = task?.title || "";
+    $("#task-description").value = task?.body || "";
+    options($("#task-label"), [{ id: "", label: "Sin etiqueta" }, ...data.labels], task?.label || "");
+    $("#task-initial").parentElement.hidden = !!task;
+    options($("#task-initial"), data.columns, column);
+    message($("#task-editor-error"));
+    showDialog(editor, opener);
+  }
+  function newTask(event) {
+    edit(null, "pendiente", event.currentTarget);
+  }
+  $("#task-new").onclick = newTask;
+  $("#task-edit").onclick = (event) => edit(current(), current().column, event.currentTarget);
+  $("#task-form").onsubmit = (event) => {
+    event.preventDefault();
+    const title = $("#task-name").value.trim();
+    if (!title) {
+      message($("#task-editor-error"), "Escribe un título.");
+      $("#task-name").focus();
+      return;
+    }
+    const body = { title, body: $("#task-description").value, label: $("#task-label").value || null };
+    if (!editing) body.column = $("#task-initial").value;
+    write(editing ? String(editing.id) : "", body, (task) => {
+      if (editing) data.tasks = data.tasks.map((item) => item.id === task.id ? task : item);
+      else data.tasks.push(task);
+      render();
+      if (!editing) editor.opener = $("#task-open-" + task.id);
+      editor.close();
+      if (detail.open) showTask(task);
+      else $("#task-open-" + task.id)?.focus();
+    });
+  };
+  function confirmDelete(opener, title, description, accept) {
+    if (writing || !editable()) return;
+    $("#task-confirm-title").textContent = $("#task-confirm-delete").textContent = title;
+    $("#task-confirm-body").textContent = description;
+    $("#task-confirm-delete").onclick = () => {
+      confirmation.close();
+      accept();
+    };
+    showDialog(confirmation, opener);
+  }
+  $("#task-delete").onclick = (event) => {
+    const task = current();
+    if (!task?.can_delete) return;
+    confirmDelete(event.currentTarget, "Borrar tarea", "Se borrará «" + task.title +
+      "» con todos sus comentarios y capturas. Esta acción no se puede deshacer.", () => {
+      if (!current()?.can_delete) return;
+      write(task.id + "/delete", undefined, () => {
+        detail.close();
+        data.tasks = data.tasks.filter((item) => item.id !== task.id);
+        render();
+        $("#task-new").focus();
+      });
+    });
+  };
+  $("#task-column").onchange = (event) => move(current(), event.target.value, null);
+
+  function stamp(seconds) {
+    const date = new Date(seconds * 1000);
+    const node = el("time", "meta", date.toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" }));
+    node.dateTime = date.toISOString();
+    return node;
+  }
+  function showTask(task) {
+    $("#task-number").textContent = "Tarea #" + task.id;
+    $("#task-tag").replaceChildren(tag(task.label));
+    $("#task-title").textContent = task.title;
+    $("#task-by").replaceChildren(authorName(task.created_by), " · ", stamp(task.created_at));
+    $("#task-body").textContent = task.body || "Sin descripción.";
+    const column = $("#task-column");
+    if (!column.length) options(column, data.columns, task.column);
+    column.value = task.column;
+    column.disabled = column.hidden = column.labels[0].hidden = !editable();
+    const name = $("#task-column-name");
+    name.hidden = editable();
+    name.dataset.column = task.column;
+    name.replaceChildren(el("span", "task-dot"), columnName(task.column));
+    $("#task-edit").hidden = compose.hidden = !editable();
+    $("#task-delete").hidden = !editable() || !task.can_delete;
+  }
+  function commentNode(comment) {
+    const node = el("article", "task-comment");
+    const header = el("div", "task-row");
+    const author = authorName(comment.author);
+    header.append(avatar(author), el("strong", "", author), stamp(comment.created_at));
+    if (editable() && comment.can_delete) {
+      const remove = action("Borrar comentario", "task-remove", () => {
+        confirmDelete(remove, "Borrar comentario", "Se borrarán este comentario y sus capturas. Esta acción no se puede deshacer.", () => {
+          write(selected + "/comments/" + comment.id + "/delete", undefined, () => {
+            node.remove();
+            text.focus();
+          });
+        });
+      }, "remove");
+      remove.setAttribute("aria-haspopup", "dialog");
+      remove.id = "task-remove-" + comment.id;
+      header.append(remove);
+    }
+    node.append(header);
+    if (comment.text) node.append(el("p", "task-copy", comment.text));
+    const images = el("div", "task-row task-thumbs");
+    for (const [index, attachment] of comment.attachments.entries()) {
+      const image = el("img");
+      image.alt = "Captura " + (index + 1) + " de " + author;
+      image.src = serverPath("tasks/attachments/" + attachment.id);
+      const button = action("", "task-thumb", () => {
+        $("#task-image-title").textContent = image.alt;
+        const enlarged = el("img");
+        enlarged.alt = "";
+        enlarged.src = image.src;
+        $("#task-image img").replaceWith(enlarged);
+        showDialog(viewer, button);
+      });
+      button.id = "task-img-" + attachment.id;
+      button.setAttribute("aria-haspopup", "dialog");
+      button.append(image);
+      images.append(button);
+    }
+    if (images.childElementCount) node.append(images);
+    return node;
+  }
+  viewer.addEventListener("close", () => {
+    if (!viewer.open) $("#task-image img").removeAttribute("src");
+  });
+  function openDetail(task, opener) {
+    if (writing) return;
+    selected = task.id;
+    lastComments = null;
+    clearDraft();
+    showTask(task);
+    $("#task-comments").replaceChildren();
+    $("#task-comment-count").textContent = task.comment_count;
+    message(detailStatus, "Cargando comentarios…");
+    showDialog(detail, opener);
+    detailBody.scrollTop = 0;
+    loadDetail();
+  }
+  detail.addEventListener("close", () => {
+    if (detail.open) return;
+    detailRequest++;
+    selected = null;
+    clearDraft();
+    $("#task-comments").replaceChildren();
+  });
+  async function loadDetail() {
+    const sequence = ++detailRequest;
+    try {
+      const { task, comments } = await request(serverPath("tasks/" + selected));
+      if (sequence !== detailRequest || !detail.open) return;
+      if (JSON.stringify(current()) !== JSON.stringify(task)) {
+        data.tasks = data.tasks.map((item) => item.id === task.id ? task : item).sort((a, b) => a.position - b.position);
+        render();
+      }
+      showTask(task);
+      $("#task-comment-count").textContent = comments.length;
+      // Conservar la confirmación durante la relectura inmediata tras el POST.
+      if (detailStatus.dataset.kind === "moved") delete detailStatus.dataset.kind;
+      else message(detailStatus);
+      const snapshot = JSON.stringify(comments);
+      if (lastComments === snapshot) return;
+      lastComments = snapshot;
+      const focus = document.activeElement;
+      const list = $("#task-comments");
+      list.replaceChildren(...comments.map(commentNode));
+      if (!comments.length) list.append(el("p", "muted", "Todavía no hay comentarios."));
+      if (!focus.isConnected) recoverFocus(focus);
+    } catch (error) {
+      if (sequence !== detailRequest || !detail.open) return;
+      if (error.status === 403 || error.status === 404) {
+        // Una lista en vuelo no debe restituir datos que la ficha acaba de retirar.
+        viewRequests.tasks++;
+        panel.removeAttribute("aria-busy");
+        if (error.status === 403) {
+          reset();
+          message(boardError, error.message);
+        } else {
+          data.tasks = data.tasks.filter((item) => item.id !== selected);
+          render();
+          taskMissing(error.message);
+        }
+      } else message(detailStatus, error.message, "error");
+    }
+  }
+
+  function clearDraft() {
+    missingControls?.forEach((node) => { node.disabled = false; });
+    missingControls = null;
+    pending = [];
+    compose.reset();
+    compose.classList.remove("drop-zone");
+    $("#task-pending").replaceChildren();
+    message($("#task-compose-error"));
+  }
+  function base64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.onerror = () => reject(new Error("No se pudo leer la captura."));
+      reader.readAsDataURL(file);
+    });
+  }
+  async function prepare(file, entry) {
+    // Comprobar la firma incluso cuando el portapapeles no indica el tipo.
+    const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    const magic = String.fromCharCode(...bytes);
+    if (!magic.startsWith("\x89PNG\r\n\x1a\n") && !magic.startsWith("\xff\xd8\xff") &&
+        !(magic.startsWith("RIFF") && magic.slice(8) === "WEBP")) {
+      throw new Error("Usa una imagen PNG, JPEG o WebP.");
+    }
+    entry.data = await base64(file);
+    // La CSP no admite imágenes data: ni blob:. El fichero se dibuja directamente.
+    if (!window.createImageBitmap) return;
+    const bitmap = await createImageBitmap(file);
+    const canvas = el("canvas");
+    canvas.width = 180;
+    canvas.height = 120;
+    const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
+    const w = bitmap.width * scale, h = bitmap.height * scale;
+    canvas.getContext("2d").drawImage(bitmap, (180 - w) / 2, (120 - h) / 2, w, h);
+    bitmap.close();
+    entry.node.prepend(canvas);
+  }
+  function attach(images) {
+    if (!editable() || writing || missingControls) return;
+    const warning = $("#task-compose-error");
+    message(warning);
+    for (const file of images) {
+      if (pending.length >= 4) {
+        message(warning, "Puedes adjuntar hasta 4 capturas por comentario.");
+        break;
+      }
+      if (file.size > 2 * 1024 * 1024) {
+        message(warning, "Cada captura puede ocupar como máximo 2 MiB.");
+        continue;
+      }
+      const node = el("div", "task-preview"), entry = { node, ready: false };
+      const name = file.name || "captura";
+      const label = name + " · " + Math.ceil(file.size / 1024) + " KiB";
+      node.title = label;
+      function remove() {
+        pending = pending.filter((item) => item !== entry);
+        node.remove();
+      }
+      node.append(el("small", "", label), action("Quitar " + name, "icon-button", () => {
+        remove();
+        message(warning);
+        $("#task-attach").focus();
+      }, "close"));
+      pending.push(entry);
+      $("#task-pending").append(node);
+      prepare(file, entry).then(() => { entry.ready = true; }).catch((error) => {
+        if (!pending.includes(entry)) return;
+        remove();
+        message(warning, error.name === "InvalidStateError" ? "No se pudo abrir la imagen." : error.message);
+      });
+    }
+  }
+  $("#task-attach").onclick = () => files.click();
+  files.onchange = () => { attach(files.files); files.value = ""; };
+  compose.onpaste = (event) => {
+    if (!event.clipboardData.files.length) return;
+    event.preventDefault();
+    attach(event.clipboardData.files);
+  };
+  compose.ondragover = (event) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    compose.classList.add("drop-zone");
+  };
+  compose.ondragleave = (event) => {
+    if (!compose.contains(event.relatedTarget)) compose.classList.remove("drop-zone");
+  };
+  compose.ondrop = (event) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    compose.classList.remove("drop-zone");
+    attach(event.dataTransfer.files);
+  };
+  compose.onsubmit = (event) => {
+    event.preventDefault();
+    const warning = $("#task-compose-error");
+    if (pending.some((entry) => !entry.ready)) return message(warning, "Espera a que se preparen las capturas.");
+    const body = { text: text.value.trim(), attachments: pending.map(({ data }) => ({ data })) };
+    if (!body.text && !pending.length) return message(warning, "Escribe un comentario o adjunta una captura.");
+    if (new TextEncoder().encode(JSON.stringify(body)).length > 4 * 1024 * 1024) {
+      return message(warning, "El envío supera los 4 MiB al codificar las capturas. Quita alguna o reduce su tamaño.");
+    }
+    write(selected + "/comments", body, (comment) => {
+      if (!detail.open) return;
+      clearDraft();
+      const list = $("#task-comments");
+      list.querySelector("p.muted")?.remove();
+      list.append(commentNode(comment));
+      $("#task-comment-count").textContent = list.childElementCount;
+      text.focus();
+      detailBody.scrollTop = detailBody.scrollHeight;
+    });
+  };
+
+  return { reset, load, schedule, canLoad };
+})();
+
 setup();

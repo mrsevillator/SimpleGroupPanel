@@ -6,12 +6,13 @@
 #tasks-error > span { flex: 1; }
 #tasks-error button { color: inherit; background: transparent; border-color: transparent; }
 #tasks-status:not(:empty), #tasks-error, #tasks-retry { margin-bottom: var(--s3); }
-#tasks-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s4); align-items: start; }
+#tasks-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s4); align-items: start; }
 .task-lane {
   background: var(--rail); min-height: 140px;
   border: 1px solid var(--line); border-radius: var(--radius); padding: 0 var(--s3) var(--s3);
 }
 [data-column="en_curso"] { --state-color: var(--blue); }
+[data-column="en_pruebas"] { --state-color: var(--amber); }
 [data-column="hecho"] { --state-color: var(--green); }
 .task-lane h2 {
   min-height: 48px; padding-left: var(--s1);
@@ -22,6 +23,7 @@
   border: 2px solid var(--state-color, var(--dim)); border-radius: 50%;
 }
 [data-column="en_curso"] .task-dot { background: linear-gradient(90deg, var(--blue) 50%, transparent 50%); }
+[data-column="en_pruebas"] .task-dot { background: conic-gradient(var(--amber) 0 75%, transparent 0); }
 [data-column="hecho"] .task-dot { background: var(--green); }
 [data-column="hecho"] .task-dot::after {
   content: ""; width: 5px; height: 8px; border: solid var(--surface);
@@ -64,10 +66,6 @@
 .task-stat { display: inline-flex; gap: var(--s1); align-items: center; margin-left: var(--s1); }
 .task-stat .icon { width: 15px; height: 15px; color: var(--dim); }
 .task-stat.is-zero { color: var(--dim); opacity: .7; }
-.task-empty { grid-column: 1/-1; text-align: center; padding: 40px 12px; }
-.task-empty .icon { color: var(--dim); width: 36px; height: 36px; margin: auto auto var(--s3); }
-.task-empty h2 { font-size: 17px; margin-bottom: var(--s1); }
-.task-empty .button { margin-top: var(--s3); }
 .dragging { opacity: .42; border-style: dashed; }
 .task-lane.drop-zone, #task-compose.drop-zone { background: var(--blue-bg); border-color: var(--blue); }
 .drop-before::before, .drop-last ol::after {
@@ -128,6 +126,10 @@
 #task-destinations button:disabled { color: var(--dim); }
 #task-destinations button > :last-child { margin-left: auto; }
 #task-up .icon { transform: rotate(180deg); }
+
+@media (max-width: 1180px) {
+  #tasks-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 @media (max-width: 800px) {
   #tasks-board { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }

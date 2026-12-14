@@ -340,3 +340,86 @@ def test_el_prefiltro_no_descarta_ningun_par_que_alcance_el_umbral():
         else:
             assert not found, f"se coló el par {left!r}/{right!r} (score {expected:.2f})"
 
+
+
+def _reference_best(names: list[str], needle: str, threshold: float) -> list[tuple[float, str]]:
+    """El filtro documentado de `_Matcher.best`, aplicado a todos los nombres sin índice.
+
+    Bigramas distintos comunes (o con multiplicidad si los dos repiten) contra
+    `max(1, floor((t - 0,5)(la + lb) - 1))`, ventana de longitudes y `ratio()`.
+    """
+    import math
+
+    def bigrams(text: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for index in range(len(text) - 1):
+            counts[text[index : index + 2]] = counts.get(text[index : index + 2], 0) + 1
+        return counts
+
+    if len(needle) < 2:
+        return []
+    mine = bigrams(needle)
+    out = []
+    for other in names:
+        if other == needle:
+            out.append((1.0, other))
+            continue
+        theirs = bigrams(other)
+        distinct = len(mine.keys() & theirs.keys())
+        if not distinct:
+            continue  # el índice solo devuelve nombres con algún bigrama común
+        left, right = len(needle), len(other)
+        need = max(1, math.floor((threshold - 0.5) * (left + right) - 1))
+        if distinct < need:
+            repeats = len(mine) != left - 1 and len(theirs) != right - 1
+            multiset = sum(min(count, theirs.get(bigram, 0)) for bigram, count in mine.items())
+            if not repeats or multiset < need:
+                continue
+        if 2.0 * min(left, right) / (left + right) < threshold:
+            continue
+        score = name_score(needle, other)
+        if score >= threshold:
+            out.append((score, other))
+    return sorted(out)
+
+
+def test_el_indice_con_muchas_longitudes_aplica_el_mismo_filtro_a_cada_nombre():
+    """Con jugadores de muchas longitudes, `best()` = el filtro nombre a nombre.
+
+    El bucle calcula una vez por longitud los bigramas mínimos y la ventana de
+    longitudes; aquí se comprueba que eso no pierde ni cuela ningún par frente a
+    aplicar el filtro a cada nombre por separado, y que todo lo que devuelve
+    alcanza el umbral de verdad.
+    """
+    import random
+
+    rng = random.Random(20261214)
+    alphabets = ("abcdefghijklmnopqrstuvwxyz0123456789", "abl")
+
+    def make(low: int, high: int) -> str:
+        alphabet = alphabets[rng.random() < 0.2]
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(low, high)))
+
+    names = sorted({make(2, 16) for _ in range(250)} | {"lalalalala", "abababab", "aaaa"})
+    players = {f"7656119000000{index:04d}": [(name, name, "steam_current")] for index, name in enumerate(names)}
+    needles = [make(2, 16) for _ in range(300)]
+    for name in rng.sample(names, 80):
+        chars = list(name)
+        chars[rng.randrange(len(chars))] = rng.choice("abl0")
+        needles += [name, "".join(chars), name + "x", name[1:]]
+    needles += ["lalalalal", "alalalala", "abababa", "aaa"]
+    for threshold in (0.70, 0.80, 0.90):
+        matcher = build_matcher(players, threshold=threshold, min_name_length=2)
+        for needle in needles:
+            got = sorted((score, entry[1]) for score, entry in matcher.best(needle))
+            assert got == _reference_best(names, needle, threshold), (threshold, needle)
+            assert all(name_score(needle, other) >= threshold for _score, other in got)
+
+
+def test_anadir_un_jugador_despues_de_buscar_no_usa_cotas_viejas():
+    """Las cotas por longitud se recalculan si el índice cambia."""
+    matcher = build_matcher(_players("abcdef"), threshold=0.80, min_name_length=3)
+    assert matcher.best("abcdefghijklmnop") == []
+    matcher.add("76561190000000999", "abcdefghijklmnoq", "abcdefghijklmnoq", "steam_current")
+    hits = matcher.best("abcdefghijklmnop")
+    assert [entry[1] for _score, entry in hits] == ["abcdefghijklmnoq"]

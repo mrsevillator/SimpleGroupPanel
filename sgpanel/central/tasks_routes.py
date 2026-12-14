@@ -70,8 +70,8 @@ def _author_name(principal: Principal, account: str) -> str:
     return (principal.name or "").strip() or account
 
 
-def _viewer(principal: Principal) -> tuple[str, bool]:
-    return (_account(principal), bool(principal.owner))
+def _viewer(principal: Principal) -> tuple[str, bool, bool]:
+    return (_account(principal), bool(principal.owner), principal.has(EDIT_PERM))
 
 
 def _unprocessable(exc: TaskValidationError) -> HTTPException:
@@ -286,6 +286,10 @@ async def api_task_move(
         isinstance(before_id, bool) or not isinstance(before_id, int) or before_id < 0
     ):
         raise HTTPException(422, "before_id inválido")
+    if before_id is not None:
+        before_task = store.get_task(server.id, before_id, _viewer(principal))
+        if before_task is None or before_task["column"] != column:
+            raise HTTPException(422, "before_id no está en esa columna")
     moment = now(request)
     _check_rate(request, principal, moment)
     try:
@@ -358,13 +362,19 @@ async def api_task_comment_create(
         raise HTTPException(404, "tarea no encontrada")
     try:
         text = validate_comment_text(body.get("text"))
-        attachments = validate_attachments(body.get("attachments"))
+    except TaskValidationError as exc:
+        raise _unprocessable(exc) from None
+    raw_attachments = body.get("attachments")
+    if not text and (raw_attachments is None or raw_attachments == []):
+        raise HTTPException(422, "el comentario está vacío")
+    moment = now(request)
+    _check_rate(request, principal, moment)
+    try:
+        attachments = validate_attachments(raw_attachments)
     except TaskValidationError as exc:
         raise _unprocessable(exc) from None
     if not text and not attachments:
         raise HTTPException(422, "el comentario está vacío")
-    moment = now(request)
-    _check_rate(request, principal, moment)
     account = _account(principal)
     comment = store.add_comment(
         server.id,

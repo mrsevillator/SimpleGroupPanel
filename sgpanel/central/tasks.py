@@ -53,6 +53,10 @@ MAX_BODY_CHARS = 4000
 MAX_COMMENT_CHARS = 2000
 MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 MAX_ATTACHMENTS = 4
+#: Longitud máxima en base64 de un adjunto de 2 MiB (`ceil(n / 3) * 4`).
+MAX_ATTACHMENT_B64_CHARS = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3)
+#: Mayor entero que SQLite guarda en una columna INTEGER (64 bits con signo).
+MAX_RECORD_ID = 2**63 - 1
 
 #: Límite de escrituras por minuto y usuario (crear, editar, mover, comentar).
 MAX_WRITES_PER_MINUTE = 20
@@ -199,8 +203,11 @@ def validate_attachments(raw: Any) -> list[tuple[bytes, str]]:
     for item in raw:
         if not isinstance(item, dict) or not isinstance(item.get("data"), str):
             raise TaskValidationError("adjunto inválido")
+        encoded = item["data"]
+        if len(encoded) > MAX_ATTACHMENT_B64_CHARS:
+            raise TaskValidationError("adjunto demasiado grande (máximo 2 MiB)")
         try:
-            data = base64.b64decode(item["data"], validate=True)
+            data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise TaskValidationError("adjunto no es base64 válido") from None
         if len(data) > MAX_ATTACHMENT_BYTES:
@@ -215,14 +222,25 @@ def validate_attachments(raw: Any) -> list[tuple[bytes, str]]:
 # -- filas -> contrato --------------------------------------------------------
 
 
-def _can_delete(owner: Any, viewer: tuple[str, bool] | None) -> bool:
+def _record_id(value: Any) -> int | None:
+    """Id de fila SQLite: entero en `1..MAX_RECORD_ID`; si no, `None`."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 1 or value > MAX_RECORD_ID:
+        return None
+    return value
+
+
+def _can_delete(owner: Any, viewer: tuple[str, bool, bool] | None) -> bool:
     if viewer is None:
         return False
-    account, is_owner = viewer
-    return bool(is_owner) or str(account) == str(owner)
+    account, is_owner, can_edit = viewer
+    if is_owner:
+        return True
+    return bool(can_edit) and str(account) == str(owner)
 
 
-def _task(row: Any, comment_count: int, attachment_count: int, viewer: tuple[str, bool] | None) -> dict[str, Any]:
+def _task(row: Any, comment_count: int, attachment_count: int, viewer: tuple[str, bool, bool] | None) -> dict[str, Any]:
     return {
         "id": int(row["id"]),
         "title": str(row["title"]),
@@ -251,7 +269,7 @@ def _attachment(row: Any, server_id: str) -> dict[str, Any]:
     }
 
 
-def _comment(row: Any, attachments: list[dict[str, Any]], viewer: tuple[str, bool] | None) -> dict[str, Any]:
+def _comment(row: Any, attachments: list[dict[str, Any]], viewer: tuple[str, bool, bool] | None) -> dict[str, Any]:
     return {
         "id": int(row["id"]),
         "author": {
@@ -301,7 +319,7 @@ class TaskStore:
     # -- lectura ----------------------------------------------------------
 
     def list_tasks(
-        self, server_id: str, viewer: tuple[str, bool] | None = None
+        self, server_id: str, viewer: tuple[str, bool, bool] | None = None
     ) -> list[dict[str, Any]]:
         """Todas las tareas del servidor, ordenadas por columna y `position`."""
         conn = audit.connect(self.db_path)
@@ -317,13 +335,16 @@ class TaskStore:
         ]
 
     def get_task(
-        self, server_id: str, task_id: int, viewer: tuple[str, bool] | None = None
+        self, server_id: str, task_id: int, viewer: tuple[str, bool, bool] | None = None
     ) -> dict[str, Any] | None:
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
             row = conn.execute(
                 _TASK_SELECT + " WHERE t.server_id = ? AND t.id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
         finally:
             conn.close()
@@ -332,14 +353,17 @@ class TaskStore:
         return _task(row, row["comment_count"], row["attachment_count"], viewer)
 
     def task_detail(
-        self, server_id: str, task_id: int, viewer: tuple[str, bool] | None = None
+        self, server_id: str, task_id: int, viewer: tuple[str, bool, bool] | None = None
     ) -> dict[str, Any] | None:
         """`{"task": Task, "comments": [Comment…]}` con comentarios por antigüedad."""
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
             row = conn.execute(
                 _TASK_SELECT + " WHERE t.server_id = ? AND t.id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
             if row is None:
                 return None
@@ -347,7 +371,7 @@ class TaskStore:
             comment_rows = conn.execute(
                 "SELECT id, author, author_name, text, created_at "
                 "FROM task_comments WHERE task_id = ? ORDER BY created_at ASC, id ASC",
-                (int(task_id),),
+                (rid,),
             ).fetchall()
             comments: list[dict[str, Any]] = []
             for comment_row in comment_rows:
@@ -369,13 +393,16 @@ class TaskStore:
 
     def get_attachment(self, server_id: str, attachment_id: int) -> dict[str, Any] | None:
         """Adjunto de ese servidor; uno de otro servidor es `None` (404)."""
+        aid = _record_id(attachment_id)
+        if aid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
             row = conn.execute(
                 "SELECT a.id, a.mime, a.size, a.data "
                 "FROM task_attachments a JOIN tasks t ON t.id = a.task_id "
                 "WHERE a.id = ? AND t.server_id = ?",
-                (int(attachment_id), str(server_id)),
+                (aid, str(server_id)),
             ).fetchone()
         finally:
             conn.close()
@@ -392,13 +419,17 @@ class TaskStore:
         self, server_id: str, task_id: int, comment_id: int
     ) -> dict[str, Any] | None:
         """Fila mínima del comentario (para comprobar autor y borrar)."""
+        tid = _record_id(task_id)
+        cid = _record_id(comment_id)
+        if tid is None or cid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
             row = conn.execute(
                 "SELECT c.id, c.task_id, c.author, c.author_name "
                 "FROM task_comments c JOIN tasks t ON t.id = c.task_id "
                 "WHERE c.id = ? AND c.task_id = ? AND t.server_id = ?",
-                (int(comment_id), int(task_id), str(server_id)),
+                (cid, tid, str(server_id)),
             ).fetchone()
         finally:
             conn.close()
@@ -421,7 +452,9 @@ class TaskStore:
         ).fetchall()
         for index, row in enumerate(rows):
             conn.execute(
-                "UPDATE tasks SET position = ? WHERE id = ?", (index, int(row["id"]))
+                "UPDATE tasks SET position = ? "
+                "WHERE id = ? AND server_id = ? AND column_id = ?",
+                (index, int(row["id"]), str(server_id), str(column)),
             )
 
     def create_task(
@@ -445,6 +478,7 @@ class TaskStore:
         stamp = self._stamp(at)
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT COALESCE(MAX(position), -1) + 1 AS next FROM tasks "
                 "WHERE server_id = ? AND column_id = ?",
@@ -470,6 +504,9 @@ class TaskStore:
             )
             task_id = int(cursor.lastrowid or 0)
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         created = self.get_task(server_id, task_id, viewer)
@@ -482,7 +519,7 @@ class TaskStore:
         task_id: int,
         *,
         changes: dict[str, Any],
-        viewer: tuple[str, bool] | None = None,
+        viewer: tuple[str, bool, bool] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
         """Edita título, descripción y/o etiqueta. `None` si la tarea no es de ahí."""
@@ -493,27 +530,35 @@ class TaskStore:
             clean["body"] = validate_body(changes.get("body"))
         if "label" in changes:
             clean["label"] = validate_label(changes.get("label"))
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id FROM tasks WHERE server_id = ? AND id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
             if row is None:
+                conn.rollback()
                 return None
             if clean:
                 assignments = ", ".join(f"{name} = ?" for name in clean)
                 params = [clean[name] for name in clean]
-                params.extend([self._stamp(at), int(task_id), str(server_id)])
+                params.extend([self._stamp(at), rid, str(server_id)])
                 conn.execute(
                     f"UPDATE tasks SET {assignments}, updated_at = ? "
                     "WHERE id = ? AND server_id = ?",
                     params,
                 )
-                conn.commit()
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
-        return self.get_task(server_id, task_id, viewer)
+        return self.get_task(server_id, rid, viewer)
 
     def move_task(
         self,
@@ -522,7 +567,7 @@ class TaskStore:
         *,
         column: Any,
         before_id: Any = None,
-        viewer: tuple[str, bool] | None = None,
+        viewer: tuple[str, bool, bool] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
         """Mueve la tarea a `column` antes de `before_id` (o al final si `None`)."""
@@ -532,13 +577,18 @@ class TaskStore:
                 raise TaskValidationError("before_id inválido")
             before_id = int(before_id)
         stamp = self._stamp(at)
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id, column_id, position FROM tasks WHERE server_id = ? AND id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
             if row is None:
+                conn.rollback()
                 return None
             old_column = str(row["column_id"])
             target_rows = conn.execute(
@@ -546,61 +596,73 @@ class TaskStore:
                 "ORDER BY position ASC, id ASC",
                 (str(server_id), clean_column),
             ).fetchall()
-            if before_id is not None:
-                target_ids = [int(item["id"]) for item in target_rows]
-                if before_id not in target_ids:
-                    raise TaskValidationError("before_id no está en esa columna")
-            if before_id == int(task_id):
+            target_ids = [int(item["id"]) for item in target_rows]
+            if before_id is not None and before_id not in target_ids:
+                raise TaskValidationError("before_id no está en esa columna")
+            if before_id == rid:
                 # Moverse antes de sí misma: la columna tiene que ser la propia.
-                ordered = [int(item["id"]) for item in target_rows]
+                ordered = target_ids
             else:
-                remaining = [
-                    int(item["id"]) for item in target_rows if int(item["id"]) != int(task_id)
-                ]
+                remaining = [item_id for item_id in target_ids if item_id != rid]
                 if before_id is None:
                     index = len(remaining)
                 else:
                     index = remaining.index(before_id)
-                remaining.insert(index, int(task_id))
+                remaining.insert(index, rid)
                 ordered = remaining
             conn.execute(
                 "UPDATE tasks SET column_id = ?, updated_at = ? WHERE id = ? AND server_id = ?",
-                (clean_column, stamp, int(task_id), str(server_id)),
+                (clean_column, stamp, rid, str(server_id)),
             )
             for index, item_id in enumerate(ordered):
-                conn.execute("UPDATE tasks SET position = ? WHERE id = ?", (index, item_id))
+                conn.execute(
+                    "UPDATE tasks SET position = ? "
+                    "WHERE id = ? AND server_id = ? AND column_id = ?",
+                    (index, item_id, str(server_id), clean_column),
+                )
             if old_column != clean_column:
                 self._renumber(conn, str(server_id), old_column)
                 self._renumber(conn, str(server_id), clean_column)
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
-        return self.get_task(server_id, task_id, viewer)
+        return self.get_task(server_id, rid, viewer)
 
     def delete_task(self, server_id: str, task_id: int) -> bool:
         """Borra la tarea, sus comentarios y sus adjuntos en una transacción."""
+        rid = _record_id(task_id)
+        if rid is None:
+            return False
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id, column_id FROM tasks WHERE server_id = ? AND id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
             if row is None:
+                conn.rollback()
                 return False
             column = str(row["column_id"])
-            conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (int(task_id),))
+            conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (rid,))
             conn.execute(
                 "DELETE FROM task_attachments WHERE comment_id IN "
                 "(SELECT id FROM task_comments WHERE task_id = ?)",
-                (int(task_id),),
+                (rid,),
             )
-            conn.execute("DELETE FROM task_comments WHERE task_id = ?", (int(task_id),))
+            conn.execute("DELETE FROM task_comments WHERE task_id = ?", (rid,))
             conn.execute(
                 "DELETE FROM tasks WHERE id = ? AND server_id = ?",
-                (int(task_id), str(server_id)),
+                (rid, str(server_id)),
             )
             self._renumber(conn, str(server_id), column)
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         return True
@@ -614,7 +676,7 @@ class TaskStore:
         author_name: str = "",
         text: Any = "",
         attachments: Any = None,
-        viewer: tuple[str, bool] | None = None,
+        viewer: tuple[str, bool, bool] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
         """Añade un comentario con sus adjuntos; `None` si la tarea no es de ahí."""
@@ -636,18 +698,23 @@ class TaskStore:
         if not clean_text and not clean_attachments:
             raise TaskValidationError("el comentario está vacío")
         stamp = self._stamp(at)
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id FROM tasks WHERE server_id = ? AND id = ?",
-                (str(server_id), int(task_id)),
+                (str(server_id), rid),
             ).fetchone()
             if row is None:
+                conn.rollback()
                 return None
             cursor = conn.execute(
                 "INSERT INTO task_comments (task_id, author, author_name, text, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (int(task_id), str(author), str(author_name or ""), clean_text, stamp),
+                (rid, str(author), str(author_name or ""), clean_text, stamp),
             )
             comment_id = int(cursor.lastrowid or 0)
             stored: list[dict[str, Any]] = []
@@ -655,7 +722,7 @@ class TaskStore:
                 attachment_cursor = conn.execute(
                     "INSERT INTO task_attachments (task_id, comment_id, mime, size, data) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (int(task_id), comment_id, mime, len(data), data),
+                    (rid, comment_id, mime, len(data), data),
                 )
                 attachment_id = int(attachment_cursor.lastrowid or 0)
                 stored.append(
@@ -667,6 +734,9 @@ class TaskStore:
                     }
                 )
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         return {
@@ -680,20 +750,27 @@ class TaskStore:
 
     def delete_comment(self, server_id: str, task_id: int, comment_id: int) -> bool:
         """Borra un comentario y sus adjuntos en una transacción."""
+        tid = _record_id(task_id)
+        cid = _record_id(comment_id)
+        if tid is None or cid is None:
+            return False
         conn = audit.connect(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT c.id FROM task_comments c JOIN tasks t ON t.id = c.task_id "
                 "WHERE c.id = ? AND c.task_id = ? AND t.server_id = ?",
-                (int(comment_id), int(task_id), str(server_id)),
+                (cid, tid, str(server_id)),
             ).fetchone()
             if row is None:
+                conn.rollback()
                 return False
-            conn.execute(
-                "DELETE FROM task_attachments WHERE comment_id = ?", (int(comment_id),)
-            )
-            conn.execute("DELETE FROM task_comments WHERE id = ?", (int(comment_id),))
+            conn.execute("DELETE FROM task_attachments WHERE comment_id = ?", (cid,))
+            conn.execute("DELETE FROM task_comments WHERE id = ?", (cid,))
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         return True

@@ -663,3 +663,237 @@ def test_audit_events_for_writes(tmp_path: Path) -> None:
 
     actions = {row["action"] for row in audit.query(cfg.db_path, limit=100)}
     assert {"task_create", "task_edit", "task_move", "task_delete", "task_comment_delete"} <= actions
+
+
+# -- P1-1: concurrencia del almacén ------------------------------------------
+
+
+def test_concurrent_moves_keep_positions_dense_and_unique(tmp_path: Path) -> None:
+    import threading
+
+    # Varias rondas para forzar el intercalado entre el SELECT de posiciones y
+    # su UPDATE (antes del BEGIN IMMEDIATE la corrupción era intermitente).
+    for round_no in range(5):
+        store = tasks_mod.TaskStore(tmp_path / f"move-{round_no}.db")
+        ids = [
+            store.create_task("nexo-1", title=f"T{i}", author=PLAYER)["id"]
+            for i in range(80)
+        ]
+        barrier = threading.Barrier(2)
+
+        def move_same_column() -> None:
+            barrier.wait()
+            for k in range(3):
+                store.move_task("nexo-1", ids[k], column="pendiente", before_id=None)
+
+        def move_to_hecho() -> None:
+            barrier.wait()
+            for k in range(40):
+                store.move_task("nexo-1", ids[79 - k], column="hecho", before_id=None)
+
+        threads = [
+            threading.Thread(target=move_same_column),
+            threading.Thread(target=move_to_hecho),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        tasks = store.list_tasks("nexo-1")
+        for column in ("pendiente", "en_curso", "hecho"):
+            positions = [item["position"] for item in tasks if item["column"] == column]
+            assert positions == list(range(len(positions))), (
+                round_no,
+                column,
+                positions,
+            )
+
+
+def test_concurrent_delete_and_comment_leave_no_orphans(tmp_path: Path) -> None:
+    import threading
+
+    store = tasks_mod.TaskStore(tmp_path / "orphans.db")
+    png = b"\x89PNG\r\n\x1a\n" + b"x" * 64
+    for _ in range(50):
+        task_id = store.create_task("nexo-1", title="v", author=PLAYER)["id"]
+        barrier = threading.Barrier(2)
+
+        def delete() -> None:
+            barrier.wait()
+            store.delete_task("nexo-1", task_id)
+
+        def comment() -> None:
+            barrier.wait()
+            store.add_comment(
+                "nexo-1",
+                task_id,
+                author=PLAYER,
+                text="hi",
+                attachments=[(png, "image/png")],
+            )
+
+        threads = [threading.Thread(target=delete), threading.Thread(target=comment)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    conn = audit.connect(store.db_path)
+    try:
+        comments = conn.execute(
+            "SELECT COUNT(*) FROM task_comments WHERE task_id NOT IN (SELECT id FROM tasks)"
+        ).fetchone()[0]
+        attachments = conn.execute(
+            "SELECT COUNT(*) FROM task_attachments WHERE task_id NOT IN (SELECT id FROM tasks)"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert (comments, attachments) == (0, 0)
+
+
+# -- P1-2: ids fuera de rango ------------------------------------------------
+
+
+def test_out_of_range_ids_are_404_not_500(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    huge = 2**63
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client).json()
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments",
+            {"text": "hola", "attachments": [_att(PNG)]},
+        ).json()
+        attachment_id = comment["attachments"][0]["id"]
+
+        assert client.get(f"/api/servers/nexo-1/tasks/{huge}").status_code == 404
+        assert client.get(f"/api/servers/nexo-1/tasks/attachments/{huge}").status_code == 404
+        assert post(client, f"/api/servers/nexo-1/tasks/{huge}", {"title": "x"}).status_code == 404
+        assert post(
+            client, f"/api/servers/nexo-1/tasks/{huge}/move", {"column": "hecho"}
+        ).status_code == 404
+        assert post(client, f"/api/servers/nexo-1/tasks/{huge}/delete", {}).status_code == 404
+        assert post(
+            client, f"/api/servers/nexo-1/tasks/{huge}/comments", {"text": "x"}
+        ).status_code == 404
+        assert post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments/{huge}/delete",
+            {},
+        ).status_code == 404
+        assert post(
+            client,
+            f"/api/servers/nexo-1/tasks/{huge}/comments/{comment['id']}/delete",
+            {},
+        ).status_code == 404
+        # Límites por abajo: 0 tampoco existe.
+        assert client.get("/api/servers/nexo-1/tasks/0").status_code == 404
+        assert client.get("/api/servers/nexo-1/tasks/attachments/0").status_code == 404
+        assert post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments/0/delete",
+            {},
+        ).status_code == 404
+
+
+# -- P2: can_delete exige tasks.edit -----------------------------------------
+
+
+def test_can_delete_false_without_tasks_edit(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        task = _create(client).json()
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments",
+            {"text": "mío"},
+        ).json()
+        assert task["can_delete"] is True
+        assert comment["can_delete"] is True
+
+    with central_client(cfg, principal("tasks.view", steam64=PLAYER)) as client:
+        listed = _tasks(client)["tasks"]
+        assert [item["can_delete"] for item in listed] == [False]
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"]["can_delete"] is False
+        assert [item["can_delete"] for item in detail["comments"]] == [False]
+
+    with central_client(cfg, principal(owner=True, steam64=OWNER)) as client:
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"]["can_delete"] is True
+        assert detail["comments"][0]["can_delete"] is True
+
+
+# -- P2: cota de base64 antes de decodificar y rate antes de decodificar -----
+
+
+def test_base64_length_is_bounded_before_decoding(monkeypatch) -> None:
+    max_encoded = 4 * ((tasks_mod.MAX_ATTACHMENT_BYTES + 2) // 3)
+    assert max_encoded == 2_796_204
+    called = []
+    original = tasks_mod.base64.b64decode
+
+    def spy(*args, **kwargs):
+        called.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tasks_mod.base64, "b64decode", spy)
+    too_long = "A" * (max_encoded + 1)
+    try:
+        tasks_mod.validate_attachments([{"data": too_long}])
+    except tasks_mod.TaskValidationError as exc:
+        assert "2 MiB" in str(exc)
+    else:
+        raise AssertionError("se esperaba TaskValidationError")
+    assert called == []
+
+
+def test_comment_rate_limit_checked_before_decoding_attachments(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
+        task_id = _create(client).json()["id"]
+        for index in range(19):
+            assert (
+                post(
+                    client,
+                    f"/api/servers/nexo-1/tasks/{task_id}/comments",
+                    {"text": str(index)},
+                ).status_code
+                == 201
+            )
+        response = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"attachments": [{"data": "no-es-base64!!"}]},
+        )
+        assert response.status_code == 429, response.text
+
+
+# -- P3: move valida before_id antes de gastar cuota -------------------------
+
+
+def test_move_validates_before_id_before_rate_limit(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
+        a = _create(client, title="A").json()
+        b = _create(client, title="B").json()
+        moved = post(
+            client, f"/api/servers/nexo-1/tasks/{b['id']}/move", {"column": "en_curso"}
+        )
+        assert moved.status_code == 200
+        for index in range(17):
+            assert (
+                post(
+                    client,
+                    f"/api/servers/nexo-1/tasks/{a['id']}",
+                    {"title": f"A{index}"},
+                ).status_code
+                == 200
+            )
+        response = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{a['id']}/move",
+            {"column": "pendiente", "before_id": b["id"]},
+        )
+        assert response.status_code == 422, response.text

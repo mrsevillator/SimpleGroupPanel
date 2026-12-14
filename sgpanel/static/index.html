@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/login.css">
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/chatty.css">
+  <link rel="stylesheet" href="/static/tasks.css">
   <link rel="stylesheet" href="/static/inventory-db.css">
   <script src="/static/inventory-db.js" defer></script>
   <script src="/static/app.js" defer></script>
@@ -294,6 +295,22 @@
       </article>
     </section>
 
+    <section id="tab-tasks" class="view" role="tabpanel" aria-labelledby="nav-tasks" hidden>
+      <div class="view-title">
+        <h1>Tareas de <span id="tasks-server"></span></h1>
+        <div class="task-row">
+          <span id="tasks-progress" class="meta"></span>
+          <span id="tasks-readonly" class="count" hidden>Solo lectura</span>
+          <button id="task-new" class="button accent" aria-haspopup="dialog" hidden><span data-icon="plus"></span>Nueva tarea</button>
+        </div>
+      </div>
+      <div id="tasks-status" role="status"></div>
+      <span class="sr-only" id="tasks-moved" role="status"></span>
+      <div id="tasks-error" class="notice error" role="alert" hidden></div>
+      <button id="tasks-retry" class="button" hidden><span data-icon="refresh"></span>Reintentar</button>
+      <div id="tasks-board"></div>
+    </section>
+
     <section id="tab-incidents" class="view" role="tabpanel" aria-labelledby="nav-incidents" hidden>
       <div class="view-title"><h1>Incidencias</h1><span id="incidents-evaluated" class="meta"></span></div>
       <article class="card">
@@ -554,6 +571,85 @@
   <span class="poll"><span data-icon="refresh"></span><span id="poll-label"></span></span>
   <span class="clock"><span data-icon="clock"></span><span class="server-time-label">Hora del servidor</span><span id="clock" title="Hora del servidor">—</span></span>
 </footer>
+
+<dialog id="task-detail" class="drawer" aria-labelledby="task-title">
+  <div class="dialog-bar">
+    <div class="task-row"><span id="task-number" class="meta mono"></span><span id="task-tag"></span></div>
+    <div class="task-row">
+      <button id="task-edit" class="button small" aria-haspopup="dialog" hidden>Editar</button>
+      <button id="task-delete" class="icon-button" aria-label="Borrar tarea" title="Borrar tarea" hidden><span data-icon="remove"></span></button>
+      <button class="icon-button" data-close aria-label="Cerrar tarea"><span data-icon="close"></span></button>
+    </div>
+  </div>
+  <div class="dialog-pad">
+    <h2 id="task-title"></h2>
+    <div id="task-by" class="meta"></div>
+    <div class="task-row task-state">
+      <label for="task-column">Columna</label><select id="task-column"></select>
+    </div>
+    <p id="task-body" class="task-copy"></p>
+    <p id="task-detail-status" class="notice" role="status" hidden></p>
+    <h3>Comentarios <span id="task-comment-count" class="count"></span></h3>
+    <div id="task-comments"></div>
+  </div>
+  <form id="task-compose" hidden>
+    <label class="field" for="task-text">Añadir comentario</label>
+    <textarea id="task-text" rows="3" maxlength="2000" placeholder="Escribe, pega o arrastra una captura…" aria-describedby="task-limits"></textarea>
+    <div id="task-pending" class="task-row"></div>
+    <p class="meta" id="task-limits">Hasta 4 capturas · PNG, JPEG o WebP · 2 MiB por imagen</p>
+    <p id="task-compose-error" class="notice error" role="alert" hidden></p>
+    <div class="task-row">
+      <input id="task-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+      <button id="task-attach" class="button" type="button"><span data-icon="clip"></span>Adjuntar</button>
+      <button class="button accent" type="submit"><span data-icon="send"></span>Comentar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="task-editor" class="modal" aria-labelledby="task-editor-title">
+  <form id="task-form">
+    <div class="dialog-bar">
+      <h2 id="task-editor-title"></h2>
+      <button class="icon-button" type="button" data-close aria-label="Cerrar formulario"><span data-icon="close"></span></button>
+    </div>
+    <div class="dialog-pad">
+      <label class="field">Título<input id="task-name" required maxlength="120" autofocus></label>
+      <label class="field">Descripción<textarea id="task-description" maxlength="4000" rows="5"></textarea></label>
+      <div class="task-row">
+        <label class="field">Etiqueta<select id="task-label"></select></label>
+        <label class="field">Columna<select id="task-initial"></select></label>
+      </div>
+      <p class="notice error" role="alert" id="task-editor-error" hidden></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="button" data-close>Cancelar</button>
+      <button type="submit" class="button accent">Guardar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="task-move" class="modal" aria-labelledby="task-move-title" aria-describedby="task-move-name">
+  <div class="dialog-bar">
+    <h2 id="task-move-title">Mover tarea</h2>
+    <button class="icon-button" data-close aria-label="Cerrar movimiento"><span data-icon="close"></span></button>
+  </div>
+  <div class="dialog-pad">
+    <strong id="task-move-name"></strong>
+    <div id="task-destinations"></div>
+    <div class="task-row">
+      <button id="task-up" class="button"><span data-icon="chevron"></span>Subir</button>
+      <button id="task-down" class="button"><span data-icon="chevron"></span>Bajar</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="task-image" class="modal" aria-labelledby="task-image-title">
+  <div class="dialog-bar">
+    <h2 id="task-image-title">Captura</h2>
+    <button class="icon-button" data-close aria-label="Cerrar captura"><span data-icon="close"></span></button>
+  </div>
+  <img alt="Captura ampliada">
+</dialog>
 
 <dialog id="shortcut-dialog" class="modal" aria-labelledby="shortcut-title">
   <div class="dialog-bar"><h2 id="shortcut-title">Atajos de teclado</h2><button class="icon-button" data-close aria-label="Cerrar atajos"><span data-icon="close"></span></button></div>

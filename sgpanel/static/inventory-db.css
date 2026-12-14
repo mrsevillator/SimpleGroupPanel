@@ -179,8 +179,30 @@
   }
 }
 .invdb-packs > .invdb-muted { padding: 10px 12px; background: var(--invdb-smoke); }
-.invdb-sockets { display: flex; flex-wrap: wrap; max-width: 416px; }
+.invdb-sockets { display: flex; flex-wrap: wrap; }
+.invdb-window .invdb-sockets { max-width: 416px; }
 .invdb-sockets .invdb-socket { flex: none; width: 52px; }
+.invdb-vacancies:not([hidden]) { display: contents; }
+.invdb-root .invdb-show-vacant {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: var(--invdb-bar);
+  padding: 6px 12px;
+  background: var(--invdb-tint);
+  font: 500 13px/1.3 var(--sans);
+}
+.invdb-show-vacant::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+.invdb-show-vacant[aria-expanded="true"]::before { transform: translateY(-2px) rotate(45deg); }
+.invdb-root .invdb-show-vacant:hover { background: var(--invdb-strip); }
 .invdb-socket { position: relative; aspect-ratio: 1; min-width: 0; }
 .invdb-vacant, .invdb-equipped {
   width: 100%;
@@ -452,6 +474,7 @@ button .invdb-dot { position: absolute; top: 3px; left: 3px; z-index: 1; }
   .invdb-tip-head { padding-inline: 9px; }
 }
 @media (max-width: 640px), (pointer: coarse) {
+  .invdb-root .invdb-show-vacant { min-height: 44px; }
   /* El área adicional queda por detrás de las baldosas contiguas. */
   .invdb-root .invdb-single { overflow: visible; }
   .invdb-single::after {

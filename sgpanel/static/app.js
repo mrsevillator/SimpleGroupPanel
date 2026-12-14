@@ -5951,17 +5951,6 @@ const taskBoard = (() => {
     $("#tasks-readonly").hidden = editable();
     $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" : "";
     board.replaceChildren();
-    if (!total) {
-      const empty = el("div", "task-empty");
-      empty.append(glyph("tasks"), el("h2", "", "Todavía no hay tareas"));
-      if (editable()) {
-        const first = action("Crear primera tarea", "button accent", newTask);
-        first.setAttribute("aria-haspopup", "dialog");
-        empty.append(first);
-      }
-      board.append(empty);
-      return;
-    }
     for (const col of data.columns) {
       const section = el("section", "task-lane");
       section.dataset.column = col.id;

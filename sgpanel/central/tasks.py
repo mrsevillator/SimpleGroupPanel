@@ -33,6 +33,7 @@ from .. import audit
 COLUMNS: tuple[tuple[str, str], ...] = (
     ("pendiente", "Pendiente"),
     ("en_curso", "En curso"),
+    ("en_pruebas", "En pruebas"),
     ("hecho", "Hecho"),
 )
 COLUMN_IDS: tuple[str, ...] = tuple(column_id for column_id, _label in COLUMNS)
@@ -295,8 +296,9 @@ _TASK_ORDER = """
 ORDER BY CASE t.column_id
              WHEN 'pendiente' THEN 0
              WHEN 'en_curso' THEN 1
-             WHEN 'hecho' THEN 2
-             ELSE 3
+             WHEN 'en_pruebas' THEN 2
+             WHEN 'hecho' THEN 3
+             ELSE 4
          END,
          t.position ASC,
          t.id ASC

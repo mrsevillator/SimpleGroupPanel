@@ -75,6 +75,7 @@ def test_list_returns_columns_labels_and_tasks(tmp_path: Path) -> None:
         assert payload["columns"] == [
             {"id": "pendiente", "label": "Pendiente"},
             {"id": "en_curso", "label": "En curso"},
+            {"id": "en_pruebas", "label": "En pruebas"},
             {"id": "hecho", "label": "Hecho"},
         ]
         assert payload["labels"] == [
@@ -701,7 +702,7 @@ def test_concurrent_moves_keep_positions_dense_and_unique(tmp_path: Path) -> Non
             thread.join()
 
         tasks = store.list_tasks("nexo-1")
-        for column in ("pendiente", "en_curso", "hecho"):
+        for column in ("pendiente", "en_curso", "en_pruebas", "hecho"):
             positions = [item["position"] for item in tasks if item["column"] == column]
             assert positions == list(range(len(positions))), (
                 round_no,

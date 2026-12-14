@@ -11,11 +11,12 @@ El agente no se cablea aquí: eso es B3. Este paquete solo habla de los PBO.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import cfgtext, merge, pbo, rap, store
+from . import cfgtext, merge, pbo, rap, store, strings
 
 
 class CatalogError(Exception):
@@ -96,6 +97,10 @@ def _vanilla_pbos(server_dir: Path) -> list[Path]:
         bin_pbo = dta / "bin.pbo"
         if bin_pbo.is_file():
             found.append(bin_pbo)
+        # Solo trae `stringtable.csv`, pero ahí están los textos de todo el juego.
+        language_pbo = dta / "languagecore.pbo"
+        if language_pbo.is_file():
+            found.append(language_pbo)
     addons = _child_dir(server_dir, "Addons")
     if addons is not None:
         found.extend(_pbos(addons))
@@ -137,6 +142,56 @@ def _prepare(
     digest = pbo.config_digest(members)
     cache.remember(key, signature, digest)
     return digest, members
+
+
+def _prepare_strings(
+    cache: store.Store, path: Path, key: str
+) -> tuple[str, dict[str, str] | None]:
+    """sha del `stringtable.csv` ("" si no lo trae) y su tabla si hubo que leer.
+
+    Igual que con los configs, la firma `(tamaño, mtime_ns)` del PBO decide si
+    hay que releerlo: un arranque en caliente no vuelve a tocar los 4,9 MB.
+    Un PBO con el CSV ilegible se queda sin textos y no tumba el catálogo.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return "", None
+    signature = (info.st_size, info.st_mtime_ns)
+    remembered = cache.remembered_strings(key, signature)
+    if remembered is not None:
+        return remembered, None
+    try:
+        bundle = pbo.Pbo(path)
+        member = bundle.stringtable()
+        if member is None:
+            cache.remember_strings(key, signature, "")
+            return "", None
+        data = bundle.read(member)
+    except pbo.PboError:
+        return "", None
+    digest = hashlib.sha256(data).hexdigest()
+    cache.remember_strings(key, signature, digest)
+    table = cache.load_strings(digest)
+    if table is None:
+        table = strings.parse_table(data)
+        if table is not None:
+            cache.save_strings(digest, table)
+    return digest, table
+
+
+def _texts(
+    cache: store.Store, sources: list[tuple[str, str, dict[str, str] | None]]
+) -> dict[str, str]:
+    """Tabla de textos del catálogo: gana el último PBO en orden de carga."""
+    table: dict[str, str] = {}
+    for _key, digest, parsed in sources:
+        if not digest:
+            continue
+        loaded = parsed if parsed is not None else cache.load_strings(digest)
+        if loaded:
+            table.update(loaded)
+    return table
 
 
 def _materialise(
@@ -206,6 +261,8 @@ def build_catalog(
 
         prepared: list[tuple[Path, str, str | None, int, str | None, list[tuple[str, bytes]] | None]] = []
         digests: list[tuple[str, str | None]] = []
+        text_digests: list[tuple[str, str | None]] = []
+        text_sources: list[tuple[str, str, dict[str, str] | None]] = []
         unreadable: list[str] = []
         for path, key, mod, order in candidates:
             digest, members = _prepare(cache, path, key)
@@ -213,8 +270,11 @@ def build_catalog(
             digests.append((key, digest))
             if digest is None:
                 unreadable.append(key)
+            string_digest, table = _prepare_strings(cache, path, key)
+            text_digests.append((key, string_digest))
+            text_sources.append((key, string_digest, table))
 
-        fingerprint = store.fingerprint(digests)
+        fingerprint = store.fingerprint(digests, text_digests)
         payload = cache.load_effective(fingerprint)
         if payload is None:
             addons: list[merge.Addon] = []
@@ -226,7 +286,7 @@ def build_catalog(
                     unreadable.append(key)
                     continue
                 addons.append(addon)
-            entries, warnings = merge.build_entries(addons)
+            entries, warnings = merge.build_entries(addons, _texts(cache, text_sources))
             payload = {
                 "schema": store.CACHE_SCHEMA,
                 "revision": merge.READER_REVISION,

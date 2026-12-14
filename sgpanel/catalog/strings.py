@@ -1,0 +1,75 @@
+"""Textos de idioma de los `stringtable.csv` de los PBO.
+
+El juego trae los textos en `dta/languagecore.pbo` y un mod puede traer el suyo
+para redefinir una clave. La primera columna del CSV es la clave, en minúsculas
+y con prefijo `str_` (p. ej. `str_cfgvehicles_tshirt_dyed1`); el config la
+referencia como `$STR_cfgvehicles_...`, que es la misma clave con un `$` delante
+y sin distinguir mayúsculas.
+
+De cada fila se queda un solo texto, el de la primera columna presente de
+`LANGUAGES` que no esté vacía. Un CSV que no se entiende (bytes que no son
+texto, cabecera sin ninguna de esas columnas) devuelve None y el catálogo lo
+ignora: un mod con los textos rotos no puede tumbar el catálogo.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+
+#: Columnas de texto, en orden de preferencia.
+LANGUAGES = ("spanish", "english", "original")
+
+#: Prefijo de las referencias del config, que no forma parte de la clave.
+REFERENCE = "$str_"
+
+
+def key_of(value: str) -> str:
+    """Clave de tabla de una celda o de una referencia `$STR_...` del config."""
+    return value.strip().lstrip("$").lower()
+
+
+def is_reference(value: str) -> bool:
+    """¿El `displayName` apunta a la tabla de textos en vez de ser literal?"""
+    return value.strip().lower().startswith(REFERENCE)
+
+
+def _decode(data: bytes) -> str | None:
+    """Texto del CSV: UTF-8 (con BOM si lo trae) y, si no, la página 1252."""
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def parse_table(data: bytes) -> dict[str, str] | None:
+    """Tabla `clave en minúsculas -> texto` de un `stringtable.csv`, o None."""
+    text = _decode(data)
+    if text is None:
+        return None
+    rows = csv.reader(io.StringIO(text, newline=""))
+    try:
+        header = next(rows, None)
+        if not header:
+            return None
+        columns = [column.strip().lower() for column in header]
+        wanted = [columns.index(language) for language in LANGUAGES if language in columns]
+        if not wanted:
+            return None
+        table: dict[str, str] = {}
+        for row in rows:
+            if not row:
+                continue
+            key = key_of(row[0])
+            if not key:
+                continue
+            for index in wanted:
+                cell = row[index].strip() if index < len(row) else ""
+                if cell:
+                    table[key] = cell
+                    break
+        return table
+    except csv.Error:
+        return None

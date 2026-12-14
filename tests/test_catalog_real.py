@@ -73,6 +73,17 @@ def test_lookup_is_case_insensitive(catalog) -> None:
     assert catalog.lookup("NoSuchClassAnywhere") is None
 
 
+def test_vanilla_class_has_a_spanish_name(catalog) -> None:
+    """El `displayName` del config es `$STR_...`: el nombre sale del stringtable."""
+    entry = catalog.lookup("TShirt_Beige")
+    assert entry is not None
+    assert entry["display_name"] == "Camiseta"
+
+    akm = catalog.lookup("AKM")
+    assert akm is not None
+    assert akm["display_name"] == "KA-M"
+
+
 def test_catalog_has_classes_and_no_mods(catalog) -> None:
     document = catalog.to_json()
     assert document["schema"] == 1

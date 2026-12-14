@@ -14,6 +14,9 @@ Pasos:
 5. Rejilla: `itemsCargoSize` directo o el de la subclase `Cargo` (que también
    se hereda), el más cercano en la cadena. Si ambos están en el mismo nivel,
    gana el directo y se marca `cargo_ambiguous`.
+6. `displayName`: un literal se queda tal cual; una referencia `$STR_...` se
+   resuelve contra la tabla del `stringtable.csv` (ver `strings.py`) y, si la
+   clave no está, queda sin nombre.
 """
 
 from __future__ import annotations
@@ -21,15 +24,16 @@ from __future__ import annotations
 import heapq
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
+from . import strings as stringtable
 from .rap import OP_APPEND, OP_DELETE, OP_SET, RapClass
 
 #: Raíces que entran en el catálogo, en orden de preferencia ante colisiones.
 ROOT_NAMES = ("cfgvehicles", "cfgweapons", "cfgmagazines")
 
 #: Se sube a la huella de caché: cambiar el lector invalida lo resuelto.
-READER_REVISION = "catalog-b1-1"
+READER_REVISION = "catalog-b1-2"
 
 
 @dataclass
@@ -257,15 +261,29 @@ class _Resolver:
         return self.props(node, lookup)
 
 
-def _entry(node: RapClass, props: dict[str, Any], chain: list[RapClass], resolver: _Resolver) -> dict[str, Any]:
+def _display_name(value: Any, texts: Mapping[str, str] | None) -> str | None:
+    """Nombre legible del objeto: el literal tal cual o la clave del `stringtable`."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if not stringtable.is_reference(value):
+        return value
+    if texts is None:
+        return None
+    return texts.get(stringtable.key_of(value)) or None
+
+
+def _entry(
+    node: RapClass,
+    props: dict[str, Any],
+    chain: list[RapClass],
+    resolver: _Resolver,
+    texts: Mapping[str, str] | None,
+) -> dict[str, Any]:
     size = _grid(props.get("itemsize"))
     cargo, ambiguous = _cargo(chain, resolver)
-    display_name = props.get("displayname")
-    if not isinstance(display_name, str) or not display_name or display_name.lower().startswith("$str_"):
-        display_name = None
     return {
         "name": node.name,
-        "display_name": display_name,
+        "display_name": _display_name(props.get("displayname"), texts),
         "size": size,
         "cargo": cargo,
         "cargo_ambiguous": ambiguous,
@@ -297,8 +315,14 @@ def _cargo(chain: list[RapClass], resolver: _Resolver) -> tuple[list[int] | None
     return None, False
 
 
-def build_entries(addons: list[Addon]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Mezcla los addons y devuelve ({clase en minúsculas: entrada}, avisos)."""
+def build_entries(
+    addons: list[Addon], texts: Mapping[str, str] | None = None
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Mezcla los addons y devuelve ({clase en minúsculas: entrada}, avisos).
+
+    `texts` es la tabla del `stringtable.csv` (clave en minúsculas) con la que
+    se resuelven los `displayName` que son referencias `$STR_...`.
+    """
     ordered, warnings = order_addons(addons)
     roots = build_roots(ordered)
     resolver = _Resolver(roots, warnings)
@@ -312,5 +336,5 @@ def build_entries(addons: list[Addon]) -> tuple[dict[str, dict[str, Any]], list[
                 continue
             chain = resolver.chain(root_key, node)
             props = resolver.props(node, resolver.root_lookup(root_key))
-            entries[key] = _entry(node, props, chain, resolver)
+            entries[key] = _entry(node, props, chain, resolver, texts)
     return entries, warnings

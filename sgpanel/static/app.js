@@ -240,7 +240,7 @@ function configureAccount(me) {
   }
   const localActions = ["reset", "dissolve_group", "remove_member", "order_reconciled", "incident_seen", "incident_close"];
   put($("#audit-action-list"), Object.entries(auditActions)
-    .filter(([key]) => !server || (!key.startsWith("inventory_") && !localActions.includes(key)))
+    .filter(([key]) => server ? !key.startsWith("inventory_") && !localActions.includes(key) : !key.startsWith("task_"))
     .map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(""));
   let section = "";
   // En el central, Accesos es global: va al final, dentro de «Panel central».
@@ -879,6 +879,8 @@ Object.assign(auditActions, {
   session_start: "Inicio de sesión", session_end: "Fin de sesión", grant: "Conceder permiso", revoke: "Retirar permiso",
   disable: "Deshabilitar cuenta", enable: "Rehabilitar cuenta", card_view: "Consulta de ficha", map_view: "Consulta de mapa",
   emergency_link_created: "Enlace de emergencia", incident_seen: "Incidencia vista", incident_close: "Cierre de incidencia",
+  task_create: "Crear tarea", task_edit: "Editar tarea", task_move: "Mover tarea",
+  task_delete: "Borrar tarea", task_comment_delete: "Borrar comentario de tarea",
 });
 const endReasons = { logout: "Salió del panel", idle_timeout: "Inactividad", absolute_timeout: "Tope de duración", revoked: "Revocada", disabled: "Cuenta deshabilitada" };
 const steamLoginFailures = {
@@ -4594,14 +4596,18 @@ const permissionNames = {
   "whitelist.manage": "Gestionar la whitelist", "priority.manage": "Gestionar la cola de prioridad",
   "players.reset": "Resetear personajes", "groups.manage": "Gestionar grupos", "incidents.view": "Ver incidencias",
   "incidents.manage": "Resolver incidencias", "audit.view": "Ver sesiones y auditoría", "users.view": "Ver cuentas", "chat.use": "Usar el chat de administración",
-  "perms.grant": "Gestionar permisos",
+  "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "perms.grant": "Gestionar permisos",
 };
 function panelPermissions() {
-  return Object.keys(permissionNames).filter((perm) => server || !entryLists.some((list) => list.perm === perm));
+  return Object.keys(permissionNames).filter((perm) => server || (!perm.startsWith("tasks.") && !entryLists.some((list) => list.perm === perm)));
 }
 const roleTemplates = {
   User: [],
-  Moderador: ["players.view", "map.view", "inventory.view", "incidents.view", "players.kick"],
+  get Moderador() {
+    const perms = ["players.view", "map.view", "inventory.view", "incidents.view", "players.kick"];
+    if (server) perms.push("tasks.view", "tasks.edit");
+    return perms;
+  },
   get Admin() { return panelPermissions().filter((perm) => perm !== "perms.grant"); },
 };
 let accessRows = [];
@@ -5770,6 +5776,7 @@ const taskBoard = (() => {
   const current = () => data.tasks.find((task) => task.id === selected);
   const columnName = (id) => data.columns.find((col) => col.id === id).label;
   let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
+  let missingControls = null;
 
   function el(tag, className, value) {
     const node = document.createElement(tag);
@@ -5807,6 +5814,27 @@ const taskBoard = (() => {
   function closeDetail() {
     detailRequest++;
     for (const dialog of [viewer, confirmation, editor, detail]) dialog.close();
+  }
+  function taskMissing(reason) {
+    // Una vez avisado, solo el cierre manual descarta el borrador.
+    if (missingControls) return;
+    if (!text.value.trim() && !pending.length && !editor.open) {
+      closeDetail();
+      message(boardError, reason);
+      return;
+    }
+    detailRequest++;
+    missingControls = $$(
+      "#task-compose button[type=submit], #task-form button[type=submit], #task-attach, " +
+      "#task-column, #task-edit, #task-delete, #task-comments .task-remove, #task-confirm-delete");
+    missingControls.forEach((node) => { node.disabled = true; });
+    const warning = "Esta tarea ya no existe; copia tu texto antes de cerrar.";
+    message(detailStatus, warning, "error");
+    detailStatus.scrollIntoView({ block: "nearest" });
+    if (editor.open) {
+      message($("#task-editor-error"), warning);
+      $("#task-editor-error").scrollIntoView({ block: "nearest" });
+    }
   }
   function reset() {
     if (writing) writing.controls.forEach((node) => { node.disabled = false; });
@@ -5847,10 +5875,8 @@ const taskBoard = (() => {
       $("#tasks-retry").hidden = true;
       message(boardError);
       message($("#tasks-status"));
-      if (detail.open && !current()) {
-        closeDetail();
-        message(boardError, "La tarea ya no está disponible.");
-      } else if (detail.open) loadDetail();
+      if (detail.open && !current()) taskMissing("La tarea ya no está disponible.");
+      else if (detail.open) loadDetail();
     } catch (error) {
       if (sequence !== viewRequests.tasks || !canLoad()) return;
       const unavailable = [403, 404].includes(error.status);
@@ -6044,7 +6070,7 @@ const taskBoard = (() => {
   // Una escritura invalida las lecturas anteriores. El cambio de servidor invalida
   // también la escritura local, aunque se vuelva enseguida al mismo servidor.
   async function write(path, body, success, rollback) {
-    if (!editable() || writing) return;
+    if (!editable() || writing || missingControls) return;
     const token = writing = {};
     viewRequests.tasks++;
     panel.removeAttribute("aria-busy");
@@ -6262,18 +6288,21 @@ const taskBoard = (() => {
         // Una lista en vuelo no debe restituir datos que la ficha acaba de retirar.
         viewRequests.tasks++;
         panel.removeAttribute("aria-busy");
-        if (error.status === 403) reset();
-        else {
-          closeDetail();
+        if (error.status === 403) {
+          reset();
+          message(boardError, error.message);
+        } else {
           data.tasks = data.tasks.filter((item) => item.id !== selected);
           render();
+          taskMissing(error.message);
         }
-        message(boardError, error.message);
       } else message(detailStatus, error.message, "error");
     }
   }
 
   function clearDraft() {
+    missingControls?.forEach((node) => { node.disabled = false; });
+    missingControls = null;
     pending = [];
     compose.reset();
     compose.classList.remove("drop-zone");
@@ -6310,7 +6339,7 @@ const taskBoard = (() => {
     entry.node.prepend(canvas);
   }
   function attach(images) {
-    if (!editable() || writing) return;
+    if (!editable() || writing || missingControls) return;
     const warning = $("#task-compose-error");
     message(warning);
     for (const file of images) {

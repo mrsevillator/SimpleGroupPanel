@@ -258,23 +258,31 @@ def test_varios_hilos_leen_y_escriben_a_la_vez(tmp_path: Path) -> None:
 # -- 6. context manager ------------------------------------------------------
 
 
-def test_el_context_manager_commitea_y_deshace(tmp_path: Path) -> None:
-    """`with audit.connect(p) as c:` como `sqlite3`: commit, o rollback."""
+def test_el_context_manager_commitea_y_deshace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`with audit.connect(p) as c:` como `sqlite3`: commit o rollback, sin cerrar."""
     db = _db(tmp_path)
+    opens, _closes = _instrument(monkeypatch)
+    audit.close_pool()
+
     with audit.connect(db) as conn:
         conn.row_factory = sqlite3.Row  # asignar atributos funciona
         conn.execute("INSERT INTO kv (key, value) VALUES ('a', '1')")
+    assert conn.execute("SELECT 1").fetchone()[0] == 1
+    conn.close()
     assert audit.get_state(db, "a") == "1"
 
     with pytest.raises(RuntimeError):
         with audit.connect(db) as conn:
             conn.execute("INSERT INTO kv (key, value) VALUES ('b', '2')")
             raise RuntimeError("boom")
+    # `with` no devuelve la conexión al pool: sigue abierta hasta `close()`.
+    assert conn.execute("SELECT 1").fetchone()[0] == 1
+    conn.close()
     assert audit.get_state(db, "b", "falta") == "falta"
-
-    # Y el `with` devuelve la conexión al pool: el objeto ya no sirve.
-    with pytest.raises(sqlite3.ProgrammingError):
-        conn.execute("SELECT 1")
+    # Tras `close()`, la conexión volvió al pool y se reutilizó.
+    assert len(opens) == 1
 
 
 # -- 7. límites --------------------------------------------------------------
@@ -723,3 +731,131 @@ def test_la_ruta_relativa_sigue_al_directorio_de_trabajo(
     assert audit.recent("panel.db", limit=5) == []
     monkeypatch.chdir(first)
     assert [row["target"] for row in audit.recent("panel.db", limit=5)] == ["76561190000000001"]
+
+
+# -- 16. `backup` y `with` como `sqlite3` ------------------------------------
+
+
+def test_backup_de_pool_a_pool_copia_las_filas(tmp_path: Path) -> None:
+    """`src.backup(dst)` con dos conexiones del pool copia la BD entera."""
+    src_path = _db(tmp_path, "src.db")
+    dst_path = _db(tmp_path, "dst.db")
+    audit.set_state(src_path, "uno", "1")
+    audit.set_state(src_path, "dos", "2")
+    progress_calls: list[tuple[int, int, int]] = []
+
+    src = audit.connect(src_path)
+    dst = audit.connect(dst_path)
+    try:
+        src.backup(
+            dst,
+            pages=1,
+            progress=lambda status, remaining, total: progress_calls.append(
+                (status, remaining, total)
+            ),
+        )
+    finally:
+        src.close()
+        dst.close()
+
+    assert progress_calls
+    with closing(sqlite3.connect(str(dst_path))) as observer:
+        rows = observer.execute("SELECT key, value FROM kv ORDER BY key").fetchall()
+    assert rows == [("dos", "2"), ("uno", "1")]
+
+
+def test_backup_de_pool_a_sqlite3_nativo(tmp_path: Path) -> None:
+    """`src.backup(native)` con destino `sqlite3.Connection` nativo funciona."""
+    src_path = _db(tmp_path, "src.db")
+    dst_path = tmp_path / "dst.db"
+    audit.set_state(src_path, "clave", "valor")
+
+    src = audit.connect(src_path)
+    try:
+        with closing(sqlite3.connect(str(dst_path))) as dst:
+            src.backup(dst)
+            rows = dst.execute("SELECT key, value FROM kv").fetchall()
+    finally:
+        src.close()
+    assert rows == [("clave", "valor")]
+
+
+def test_backup_con_prestamo_cerrado_lanza_programming_error(tmp_path: Path) -> None:
+    """Ni el origen ni el destino de `backup()` pueden estar cerrados."""
+    src_path = _db(tmp_path, "src.db")
+    dst_path = _db(tmp_path, "dst.db")
+
+    closed_src = audit.connect(src_path)
+    closed_src.close()
+    live_dst = audit.connect(dst_path)
+    try:
+        with pytest.raises(sqlite3.ProgrammingError):
+            closed_src.backup(live_dst)
+    finally:
+        live_dst.close()
+
+    live_src = audit.connect(src_path)
+    closed_dst = audit.connect(dst_path)
+    closed_dst.close()
+    try:
+        with pytest.raises(sqlite3.ProgrammingError):
+            live_src.backup(closed_dst)
+    finally:
+        live_src.close()
+
+
+def test_backup_de_sqlite3_nativo_a_pool_lanza_type_error(tmp_path: Path) -> None:
+    """`sqlite3` comprueba el destino en C: nativo -> pool sigue dando `TypeError`."""
+    src_path = _db(tmp_path, "src.db")
+    dst_path = _db(tmp_path, "dst.db")
+
+    dst = audit.connect(dst_path)
+    try:
+        with closing(sqlite3.connect(str(src_path))) as src:
+            with pytest.raises(TypeError):
+                src.backup(dst)
+    finally:
+        dst.close()
+
+
+def test_with_sin_excepcion_confirma_y_deja_la_conexion_abierta(tmp_path: Path) -> None:
+    """Salir de `with` sin error hace commit pero no cierra la conexión."""
+    db = _db(tmp_path)
+    conn = audit.connect(db)
+    try:
+        with conn:
+            conn.execute("INSERT INTO kv (key, value) VALUES ('k1', 'v1')")
+        assert conn.execute("SELECT value FROM kv WHERE key = 'k1'").fetchone()["value"] == "v1"
+        conn.execute("INSERT INTO kv (key, value) VALUES ('k2', 'v2')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert audit.get_state(db, "k1") == "v1"
+    assert audit.get_state(db, "k2") == "v2"
+
+
+def test_with_con_excepcion_deshace_propaga_y_deja_la_conexion_abierta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Con error, `with` deshace, propaga y no cierra; `close()` la devuelve al pool."""
+    db = _db(tmp_path)
+    opens, _closes = _instrument(monkeypatch)
+    audit.close_pool()
+
+    conn = audit.connect(db)
+    try:
+        with pytest.raises(RuntimeError, match="fallo-controlado"):
+            with conn:
+                conn.execute("INSERT INTO kv (key, value) VALUES ('mal', 'no')")
+                raise RuntimeError("fallo-controlado")
+        assert conn.execute("SELECT value FROM kv WHERE key = 'mal'").fetchone() is None
+        conn.execute("INSERT INTO kv (key, value) VALUES ('bien', 'si')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert len(opens) == 1
+    assert audit.get_state(db, "mal", "ausente") == "ausente"
+    assert audit.get_state(db, "bien") == "si"
+    assert len(opens) == 1

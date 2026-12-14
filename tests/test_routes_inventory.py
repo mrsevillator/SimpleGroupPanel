@@ -201,6 +201,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     # Kanban de tareas por servidor (Panel 2.0).
     ("POST", "/api/servers/{server_id}/tasks"),
     ("POST", "/api/servers/{server_id}/tasks/{task_id}"),
+    ("POST", "/api/servers/{server_id}/tasks/{task_id}/assign"),
     ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments"),
     ("POST", "/api/servers/{server_id}/tasks/{task_id}/comments/{comment_id}/delete"),
     ("POST", "/api/servers/{server_id}/tasks/{task_id}/delete"),
@@ -248,7 +249,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 110
+    assert len(actual) == len(CENTRAL_ROUTES) == 111
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

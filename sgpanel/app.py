@@ -1169,6 +1169,7 @@ def create_app(
         from .central import chat_routes
         from .central import chatty_routes
         from .central import routes as central_routes
+        from .central import tasks_routes
 
         application_routers = (
             routes.auth_pages_router,
@@ -1180,6 +1181,7 @@ def create_app(
             central_routes.router,
             chat_routes.router,
             chatty_routes.router,
+            tasks_routes.router,
             api_agent.router,
         )
         # Solo con `role == "central"`: las rutas del agente no usan cookie ni

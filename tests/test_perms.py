@@ -45,6 +45,9 @@ def test_catalog_is_the_spec_table_in_order():
         # PLAN-FINAL §4.E: Chatty (ver y gestionar).
         "chatty.view",
         "chatty.manage",
+        # Kanban de tareas por servidor (Panel 2.0).
+        "tasks.view",
+        "tasks.edit",
         "perms.grant",
     )
 
@@ -69,6 +72,8 @@ def test_moderador_template_matches_spec():
         "inventory.view",
         "incidents.view",
         "players.kick",
+        "tasks.view",
+        "tasks.edit",
     }
 
 

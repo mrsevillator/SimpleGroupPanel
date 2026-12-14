@@ -46,6 +46,9 @@ PERMISSIONS: tuple[str, ...] = (
     # (y descargarlos) y gestionar canales y cuentas de Twitch.
     "chatty.view",
     "chatty.manage",
+    # Kanban de tareas por servidor (Panel 2.0, solo en el central).
+    "tasks.view",
+    "tasks.edit",
     PERM_GRANT,
 )
 
@@ -60,6 +63,9 @@ ROLE_TEMPLATES: dict[str, tuple[str, ...]] = {
         "inventory.view",
         "incidents.view",
         "players.kick",
+        # Kanban de tareas por servidor (Panel 2.0).
+        "tasks.view",
+        "tasks.edit",
     ),
     "Admin": (
         "players.view",
@@ -84,6 +90,9 @@ ROLE_TEMPLATES: dict[str, tuple[str, ...]] = {
         # dueño puede concederlos sueltos.
         "chatty.view",
         "chatty.manage",
+        # Kanban de tareas por servidor (Panel 2.0).
+        "tasks.view",
+        "tasks.edit",
     ),
 }
 

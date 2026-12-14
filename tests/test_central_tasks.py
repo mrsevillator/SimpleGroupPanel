@@ -1,0 +1,648 @@
+"""Tareas por servidor (kanban) del central: rutas, permisos, límites y cascada.
+
+Todo se prueba por HTTP contra la app real con el `Principal` de test de
+`tests/central_helpers.py`:
+
+- cada ruta feliz; 403 sin permiso y al borrar algo ajeno; CSRF ausente;
+- 404 de tarea o adjunto de otro servidor;
+- validaciones 422 del contrato (título, etiqueta, columna, `before_id`,
+  adjuntos por bytes mágicos, tamaño, número y comentario vacío);
+- orden tras varios `move`, límite de 20 escrituras/minuto, cabeceras del
+  adjunto, borrado en cascada e `init_db` idempotente.
+"""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+from sgpanel import audit
+from sgpanel.central import tasks as tasks_mod
+
+from .central_helpers import (
+    OTHER,
+    OWNER,
+    PLAYER,
+    T0,
+    central_client,
+    make_central_config,
+    post,
+    principal,
+)
+
+# Bytes mínimos con la firma de cada formato: basta para la detección por
+# bytes mágicos (no se decodifica la imagen).
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"png-data"
+JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-data"
+WEBP = b"RIFF" + (10).to_bytes(4, "little") + b"WEBP" + b"webp-data"
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _att(data: bytes, mime: str | None = None) -> dict[str, str]:
+    item = {"data": _b64(data)}
+    if mime is not None:
+        item["mime"] = mime
+    return item
+
+
+def _create(client, *, server: str = "nexo-1", title: str = "Tarea", **extra):
+    return post(client, f"/api/servers/{server}/tasks", {"title": title, **extra})
+
+
+def _tasks(client, *, server: str = "nexo-1") -> dict:
+    response = client.get(f"/api/servers/{server}/tasks")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _titles(client, *, server: str = "nexo-1", column: str | None = None) -> list[str]:
+    items = _tasks(client, server=server)["tasks"]
+    if column is not None:
+        items = [item for item in items if item["column"] == column]
+    return [item["title"] for item in items]
+
+
+# -- rutas felices -----------------------------------------------------------
+
+
+def test_list_returns_columns_labels_and_tasks(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view")) as client:
+        payload = _tasks(client)
+        assert payload["columns"] == [
+            {"id": "pendiente", "label": "Pendiente"},
+            {"id": "en_curso", "label": "En curso"},
+            {"id": "hecho", "label": "Hecho"},
+        ]
+        assert payload["labels"] == [
+            {"id": "bug", "label": "Bug"},
+            {"id": "evento", "label": "Evento"},
+            {"id": "revision", "label": "Revisión"},
+            {"id": "config", "label": "Config"},
+            {"id": "otro", "label": "Otro"},
+        ]
+        assert payload["tasks"] == []
+
+
+def test_full_happy_path(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    clock = [T0]
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER), clock=lambda: clock[0]) as client:
+        created = _create(client, title="  Revisar script  ", body="  detalle  ", label="bug")
+        assert created.status_code == 201, created.text
+        task = created.json()
+        assert task["title"] == "Revisar script"
+        assert task["body"] == "detalle"
+        assert task["label"] == "bug"
+        assert task["column"] == "pendiente"
+        assert task["position"] == 0
+        assert task["created_by"] == {"steam64": PLAYER, "name": "Central"}
+        assert task["created_at"] == int(T0)
+        assert task["updated_at"] == int(T0)
+        assert task["comment_count"] == 0 and task["attachment_count"] == 0
+        assert task["can_delete"] is True
+        task_id = task["id"]
+
+        clock[0] = T0 + 60
+        edited = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}",
+            {"title": "Otro título", "body": "otra cosa", "label": "config"},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["title"] == "Otro título"
+        assert edited.json()["body"] == "otra cosa"
+        assert edited.json()["label"] == "config"
+        assert edited.json()["updated_at"] == int(T0 + 60)
+
+        moved = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/move",
+            {"column": "en_curso", "before_id": None},
+        )
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["column"] == "en_curso"
+
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"text": "  mirando  ", "attachments": [{"data": _b64(PNG), "mime": "image/png"}]},
+        )
+        assert comment.status_code == 201, comment.text
+        comment_body = comment.json()
+        assert comment_body["text"] == "mirando"
+        assert comment_body["author"] == {"steam64": PLAYER, "name": "Central"}
+        assert comment_body["created_at"] == int(T0 + 60)
+        assert comment_body["can_delete"] is True
+        assert len(comment_body["attachments"]) == 1
+        attachment = comment_body["attachments"][0]
+        assert attachment["mime"] == "image/png"
+        assert attachment["size"] == len(PNG)
+        assert attachment["url"] == f"/api/servers/nexo-1/tasks/attachments/{attachment['id']}"
+
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task_id}")
+        assert detail.status_code == 200, detail.text
+        body = detail.json()
+        assert body["task"]["comment_count"] == 1
+        assert body["task"]["attachment_count"] == 1
+        assert body["comments"] == [comment_body]
+
+        raw = client.get(attachment["url"])
+        assert raw.status_code == 200
+        assert raw.content == PNG
+
+        deleted_comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments/{comment_body['id']}/delete",
+            {},
+        )
+        assert deleted_comment.status_code == 200
+        assert deleted_comment.json() == {"ok": True}
+        assert client.get(attachment["url"]).status_code == 404
+
+        deleted = post(client, f"/api/servers/nexo-1/tasks/{task_id}/delete", {})
+        assert deleted.status_code == 200
+        assert deleted.json() == {"ok": True}
+        assert client.get(f"/api/servers/nexo-1/tasks/{task_id}").status_code == 404
+
+
+def test_comments_are_ordered_oldest_first_and_counts_follow(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        first = post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "uno"})
+        second = post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "dos"})
+        assert first.status_code == 201 and second.status_code == 201
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task_id}").json()
+        assert [item["text"] for item in detail["comments"]] == ["uno", "dos"]
+        assert detail["task"]["comment_count"] == 2
+
+
+def test_comment_with_only_attachment_is_valid(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        response = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"attachments": [_att(JPEG)]},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["text"] == ""
+        assert response.json()["attachments"][0]["mime"] == "image/jpeg"
+
+
+def test_attachment_headers_and_types(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    cases = [(PNG, "image/png"), (JPEG, "image/jpeg"), (WEBP, "image/webp")]
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        for data, expected_mime in cases:
+            comment = post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}/comments",
+                {"attachments": [_att(data, "application/octet-stream")]},
+            )
+            assert comment.status_code == 201, comment.text
+            attachment = comment.json()["attachments"][0]
+            response = client.get(attachment["url"])
+            assert response.status_code == 200
+            assert response.content == data
+            assert response.headers["content-type"] == expected_mime
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["content-disposition"] == "inline"
+            assert response.headers["cache-control"] == "private, max-age=86400"
+
+
+# -- permisos, CSRF y 404 de otro servidor -----------------------------------
+
+
+def test_without_permission_is_403(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("players.view")) as client:
+        assert client.get("/api/servers/nexo-1/tasks").status_code == 403
+        assert client.options("/api/servers/nexo-1/tasks").status_code in (403, 405)
+
+    with central_client(cfg, principal(owner=True)) as owner_client:
+        task_id = _create(owner_client).json()["id"]
+        attachment_id = post(
+            owner_client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"attachments": [_att(PNG)]},
+        ).json()["attachments"][0]["id"]
+
+    with central_client(cfg, principal("players.view")) as client:
+        assert client.get(f"/api/servers/nexo-1/tasks/{task_id}").status_code == 403
+        assert client.get(f"/api/servers/nexo-1/tasks/attachments/{attachment_id}").status_code == 403
+        assert _create(client).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "x"}).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/move", {"column": "hecho"}).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/delete", {}).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "x"}).status_code == 403
+
+    with central_client(cfg, principal("tasks.view")) as client:
+        assert client.get("/api/servers/nexo-1/tasks").status_code == 200
+        assert _create(client).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "x"}).status_code == 403
+
+
+def test_cannot_delete_someone_elses_task_or_comment(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        task = _create(client).json()
+        assert task["can_delete"] is True
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments",
+            {"text": "mío"},
+        ).json()
+
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=OTHER)) as client:
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"]["can_delete"] is False
+        assert detail["comments"][0]["can_delete"] is False
+        assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 403
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task['id']}/comments/{comment['id']}/delete",
+                {},
+            ).status_code
+            == 403
+        )
+        # Sigue existiendo.
+        assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").status_code == 200
+
+    with central_client(cfg, principal(owner=True, steam64=OWNER)) as client:
+        assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["task"]["can_delete"] is True
+        assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 200
+
+
+def test_post_requires_csrf(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client).json()
+        comment = post(
+            client, f"/api/servers/nexo-1/tasks/{task['id']}/comments", {"text": "hola"}
+        ).json()
+        requests = [
+            ("/api/servers/nexo-1/tasks", {"title": "sin csrf"}),
+            (f"/api/servers/nexo-1/tasks/{task['id']}", {"title": "sin csrf"}),
+            (f"/api/servers/nexo-1/tasks/{task['id']}/move", {"column": "hecho"}),
+            (f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}),
+            (f"/api/servers/nexo-1/tasks/{task['id']}/comments", {"text": "sin csrf"}),
+            (
+                f"/api/servers/nexo-1/tasks/{task['id']}/comments/{comment['id']}/delete",
+                {},
+            ),
+        ]
+        for path, payload in requests:
+            response = client.post(path, json=payload)
+            assert response.status_code == 403, (path, response.text)
+
+
+def test_other_server_is_404_for_task_and_attachment(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client, server="nexo-1").json()
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments",
+            {"attachments": [_att(PNG)]},
+        ).json()
+        attachment_id = comment["attachments"][0]["id"]
+
+        assert client.get(f"/api/servers/nexo-2/tasks/{task['id']}").status_code == 404
+        assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}", {"title": "x"}).status_code == 404
+        assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/move", {"column": "hecho"}).status_code == 404
+        assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/delete", {}).status_code == 404
+        assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/comments", {"text": "x"}).status_code == 404
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-2/tasks/{task['id']}/comments/{comment['id']}/delete",
+                {},
+            ).status_code
+            == 404
+        )
+        assert client.get(f"/api/servers/nexo-2/tasks/attachments/{attachment_id}").status_code == 404
+        # La de nexo-2 no aparece en el tablero de nexo-1 y viceversa.
+        assert _titles(client, server="nexo-2") == []
+        assert _titles(client, server="nexo-1") == ["Tarea"]
+        # Servidor desconocido.
+        assert client.get("/api/servers/no-existe/tasks").status_code == 404
+        assert _create(client, server="no-existe").status_code == 404
+
+
+# -- validaciones 422 ---------------------------------------------------------
+
+
+def test_task_validation_422(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        bad_bodies = [
+            {"title": ""},
+            {"title": "   "},
+            {"title": "x" * 121},
+            {"title": 123},
+            {"title": "ok", "label": "desconocida"},
+            {"title": "ok", "column": "archivado"},
+            {"title": "ok", "body": "x" * 4001},
+        ]
+        for payload in bad_bodies:
+            response = post(client, "/api/servers/nexo-1/tasks", payload)
+            assert response.status_code == 422, (payload, response.text)
+            assert isinstance(response.json().get("detail"), str)
+
+        # Título largo se mide tras quitar espacios: 120 vale, 121 no.
+        assert _create(client, title="x" * 120).status_code == 201
+        assert _create(client, title="x" * 121).status_code == 422
+
+        task_id = _tasks(client)["tasks"][0]["id"]
+        for payload in ({"title": ""}, {"label": "nope"}, {"body": "x" * 4001}):
+            assert post(client, f"/api/servers/nexo-1/tasks/{task_id}", payload).status_code == 422
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "válido"}).status_code == 200
+
+
+def test_move_validation_422(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        a = _create(client, title="A").json()
+        b = _create(client, title="B").json()
+        post(client, f"/api/servers/nexo-1/tasks/{b['id']}/move", {"column": "en_curso"})
+
+        assert (
+            post(client, f"/api/servers/nexo-1/tasks/{a['id']}/move", {"column": "nope"}).status_code
+            == 422
+        )
+        # `b` está en `en_curso`, no en `pendiente`.
+        response = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{a['id']}/move",
+            {"column": "pendiente", "before_id": b["id"]},
+        )
+        assert response.status_code == 422
+        assert isinstance(response.json()["detail"], str)
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{a['id']}/move",
+                {"column": "hecho", "before_id": 99999},
+            ).status_code
+            == 422
+        )
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{a['id']}/move",
+                {"column": "hecho", "before_id": "1"},
+            ).status_code
+            == 422
+        )
+
+
+def test_comment_validation_422(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        path = f"/api/servers/nexo-1/tasks/{task_id}/comments"
+        too_big = PNG + b"0" * (2 * 1024 * 1024)
+        assert len(too_big) > 2 * 1024 * 1024
+
+        bad = [
+            {},
+            {"text": "   "},
+            {"text": "x" * 2001},
+            {"text": "ok", "attachments": [_att(b"no es imagen", "image/png")]},
+            {"text": "ok", "attachments": [_att(b"GIF89a", "image/png")]},
+            {"text": "ok", "attachments": [_att(too_big)]},
+            {"text": "ok", "attachments": [{"data": "no-es-base64!!"}]},
+            {"text": "ok", "attachments": "no es lista"},
+            {"text": "ok", "attachments": [_att(PNG)] * 5},
+            {"text": "ok", "attachments": [{"data": 123}]},
+        ]
+        for payload in bad:
+            response = post(client, path, payload)
+            assert response.status_code == 422, (str(payload)[:80], response.text)
+            assert isinstance(response.json().get("detail"), str)
+
+        # Cuatro adjuntos sí valen.
+        ok = post(client, path, {"text": "ok", "attachments": [_att(PNG)] * 4})
+        assert ok.status_code == 201, ok.text
+        assert len(ok.json()["attachments"]) == 4
+
+
+# -- orden tras varios move ---------------------------------------------------
+
+
+def test_order_after_several_moves(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        a = _create(client, title="A").json()
+        b = _create(client, title="B").json()
+        c = _create(client, title="C").json()
+        assert _titles(client, column="pendiente") == ["A", "B", "C"]
+
+        def move(task_id: int, column: str, before_id: int | None = None):
+            response = post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}/move",
+                {"column": column, "before_id": before_id},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        move(c["id"], "pendiente", a["id"])
+        assert _titles(client, column="pendiente") == ["C", "A", "B"]
+
+        move(c["id"], "en_curso")
+        assert _titles(client, column="pendiente") == ["A", "B"]
+        assert _titles(client, column="en_curso") == ["C"]
+
+        move(a["id"], "en_curso", c["id"])
+        assert _titles(client, column="en_curso") == ["A", "C"]
+
+        move(b["id"], "en_curso", None)
+        assert _titles(client, column="en_curso") == ["A", "C", "B"]
+        assert _titles(client, column="pendiente") == []
+
+        # Dentro de la misma columna, antes de otro: la renumera.
+        move(b["id"], "en_curso", c["id"])
+        assert _titles(client, column="en_curso") == ["A", "B", "C"]
+
+        # A `hecho`: las columnas salen en el orden fijo del tablero.
+        move(a["id"], "hecho")
+        ordered = [(item["title"], item["column"]) for item in _tasks(client)["tasks"]]
+        assert ordered == [("B", "en_curso"), ("C", "en_curso"), ("A", "hecho")]
+
+        # Las posiciones guardadas ordenan de menor a mayor y sin huecos.
+        for column in ("en_curso", "hecho"):
+            positions = [
+                item["position"]
+                for item in _tasks(client)["tasks"]
+                if item["column"] == column
+            ]
+            assert positions == list(range(len(positions)))
+
+
+# -- límite de ritmo ----------------------------------------------------------
+
+
+def test_rate_limit_20_writes_per_minute_and_user(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
+        task_id = _create(client).json()["id"]
+        # Ya gastada 1 escritura: 19 más valen.
+        for index in range(19):
+            response = post(
+                client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": f"T{index}"}
+            )
+            assert response.status_code == 200, index
+        blocked = post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "bloqueada"})
+        assert blocked.status_code == 429
+        assert isinstance(blocked.json().get("detail"), str)
+        # Otra cuenta no está limitada.
+    with central_client(cfg, principal("tasks.edit", steam64=OTHER), clock=lambda: T0) as client:
+        assert _create(client).status_code == 201
+
+
+def test_rate_limit_covers_move_and_comment(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
+        task_id = _create(client).json()["id"]
+        for index in range(10):
+            assert (
+                post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": str(index)}).status_code
+                == 201
+            )
+        for index in range(9):
+            assert (
+                post(
+                    client,
+                    f"/api/servers/nexo-1/tasks/{task_id}/move",
+                    {"column": "en_curso" if index % 2 else "pendiente"},
+                ).status_code
+                == 200
+            )
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/move", {"column": "pendiente"}).status_code == 429
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "más"}).status_code == 429
+
+
+# -- borrado en cascada e idempotencia ---------------------------------------
+
+
+def test_deleting_task_cascades_comments_and_attachments(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"text": "con foto", "attachments": [_att(PNG), _att(JPEG)]},
+        ).json()
+        attachment_ids = [item["id"] for item in comment["attachments"]]
+        post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "sin foto"})
+
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/delete", {}).status_code == 200
+
+        for attachment_id in attachment_ids:
+            assert client.get(f"/api/servers/nexo-1/tasks/attachments/{attachment_id}").status_code == 404
+        assert client.get(f"/api/servers/nexo-1/tasks/{task_id}").status_code == 404
+
+    conn = audit.connect(cfg.db_path)
+    try:
+        comments = conn.execute("SELECT COUNT(*) AS n FROM task_comments").fetchone()["n"]
+        attachments = conn.execute("SELECT COUNT(*) AS n FROM task_attachments").fetchone()["n"]
+        tasks = conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+    finally:
+        conn.close()
+    assert (tasks, comments, attachments) == (0, 0, 0)
+
+
+def test_deleting_comment_cascades_its_attachments(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        comment = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task_id}/comments",
+            {"attachments": [_att(PNG)]},
+        ).json()
+        attachment_id = comment["attachments"][0]["id"]
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}/comments/{comment['id']}/delete",
+                {},
+            ).status_code
+            == 200
+        )
+        assert client.get(f"/api/servers/nexo-1/tasks/attachments/{attachment_id}").status_code == 404
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task_id}").json()
+        assert detail["comments"] == []
+        assert detail["task"]["comment_count"] == 0
+        assert detail["task"]["attachment_count"] == 0
+
+
+def test_init_db_twice_is_idempotent(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    tasks_mod.init_db(cfg.db_path)
+    tasks_mod.init_db(cfg.db_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        assert _create(client, title="tras init").status_code == 201
+        assert _titles(client) == ["tras init"]
+    tasks_mod.init_db(cfg.db_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        assert _titles(client) == ["tras init"]
+        assert _create(client, title="otra").status_code == 201
+
+
+def test_author_name_is_frozen(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client).json()
+        assert task["created_by"]["name"] == "Central"
+        post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments",
+            {"text": "hola"},
+        )
+    # Otro cliente con otro nombre de sesión: lo guardado no se reescribe.
+    from sgpanel import deps
+
+    another = deps.Principal(
+        steam64=OWNER,
+        session_id="sess-central",
+        kind="steam",
+        owner=True,
+        perms=frozenset(),
+        ip="10.0.0.7",
+        name="Nombre Nuevo",
+    )
+    with central_client(cfg, another) as client:
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"]["created_by"]["name"] == "Central"
+        assert detail["comments"][0]["author"]["name"] == "Central"
+
+
+def test_audit_events_for_writes(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client).json()
+        post(client, f"/api/servers/nexo-1/tasks/{task['id']}", {"title": "editada"})
+        post(client, f"/api/servers/nexo-1/tasks/{task['id']}/move", {"column": "hecho"})
+        comment = post(
+            client, f"/api/servers/nexo-1/tasks/{task['id']}/comments", {"text": "hola"}
+        ).json()
+        post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}/comments/{comment['id']}/delete",
+            {},
+        )
+        post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {})
+
+    actions = {row["action"] for row in audit.query(cfg.db_path, limit=100)}
+    assert {"task_create", "task_edit", "task_move", "task_delete", "task_comment_delete"} <= actions

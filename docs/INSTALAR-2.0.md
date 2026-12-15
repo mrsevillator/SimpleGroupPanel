@@ -133,6 +133,41 @@ ranking, información, whitelist y cola de prioridad). Los baneos necesitan adem
 él, `POST …/players/{steam64}/ban` va primero a CFTools y, si CFTools falla por red o 5xx, cae al
 agente con `fallback_reason`.
 
+### Iconos de objetos
+
+El inventario del panel dibuja siluetas SVG; si subes un PNG por clase de objeto (por ejemplo
+`AKM.png`), el central lo sirve en su lugar. Los PNG se guardan en disco en `data_dir/icons/`
+(nunca en el repo) y se puede subir o borrar con un token propio de subida:
+
+```toml
+[central.icons]
+upload_token_sha256 = "<sha256 del token de subida, hex minúsculas>"
+```
+
+Sin la tabla (o con `upload_token_sha256` vacío) la subida está desactivada y todo funciona igual:
+`GET /api/icons` y `GET /api/icons/{clase}.png` piden sesión; `PUT` y `DELETE /api/icons/{clase}`
+responden 404. `check-config` rechaza cualquier otra clave.
+
+Genera un token y su sha256 en la máquina del central (el token en claro **no** se escribe en
+`panel.toml`: va solo en la cabecera `Authorization` al subir):
+
+```powershell
+$token = python -c "import secrets; print(secrets.token_hex(32))"
+$token
+python -c "import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" $token
+```
+
+El segundo valor es el que va en `upload_token_sha256`; reinicia el central. Sube un PNG crudo
+(≤ 1 MiB, entre 1 y 1024 px de ancho y alto) así:
+
+```powershell
+Invoke-WebRequest -Method Put -Uri "https://panel.example.duckdns.org/api/icons/AKM" `
+  -Headers @{ Authorization = "Bearer $token" } -InFile "AKM.png"
+```
+
+Responde `{"class": "akm", "bytes": n}`; `DELETE /api/icons/AKM` con la misma cabecera lo borra
+(204, o 404 si no existe).
+
 En modo central no hace falta `[dayz]` ni `[rcon]`. Comprueba la configuración antes de arrancar:
 
 ```powershell

@@ -4,6 +4,7 @@
 
   const mounts = new WeakMap();
   const stack = [];
+  const iconsReady = loadIcons();
   const svgNS = "http://www.w3.org/2000/svg";
   const numbers = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 2 });
   // SurvivorBase.InventoryEquipment.playerSlots. HND pertenece a MANOS.
@@ -111,12 +112,55 @@
       "M7 6 19 2 26 7 13 11 7 50 1 50 6 33ZM20 8 18 55 23 57ZM25 20 31 50 26 51Z",
       "M13 10 13 30 9 52M19 17 16 49M24 29 25 46"],
   };
-  function picture(item) {
+  async function loadIcons() {
+    for (const delay of [0, 30000]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      try {
+        const response = await fetch("/api/icons", { credentials: "same-origin" });
+        if (!response.ok) continue;
+        const data = await response.json();
+        if (Array.isArray(data?.classes)) return new Set(data.classes);
+      } catch {
+        // Las siluetas siguen visibles durante el único reintento.
+      }
+    }
+    return new Set();
+  }
+
+  function picture(item, { compact = false } = {}) {
     const key = glyph(item);
+    if (compact) return silhouette(key, false);
+    // Solo gira la silueta. La casilla y el indicador ↻ ya muestran el giro del objeto.
+    const art = artwork[key];
+    const wide = !art || art[0] > art[1];
+    const turn = item.span && item.span[0] !== item.span[1] && (item.span[0] > item.span[1]) !== wide;
+    const fallback = silhouette(key, turn);
+    const name = item.class.toLowerCase();
+    iconsReady.then(classes => {
+      if (fallback.isConnected && classes.has(name)) loadPhoto(fallback, name);
+    });
+    return fallback;
+  }
+
+  function loadPhoto(fallback, name) {
+    const image = el("img", "photo");
+    image.alt = "";
+    image.setAttribute("aria-hidden", "true");
+    image.decoding = "async";
+    image.draggable = false;
+    const show = () => {
+      if (fallback.isConnected) fallback.replaceWith(image);
+    };
+    const canDecode = typeof image.decode === "function";
+    if (!canDecode) image.addEventListener("load", show, { once: true });
+    image.src = "/api/icons/" + encodeURIComponent(name) + ".png";
+    if (canDecode) image.decode().then(show, () => {});
+  }
+
+  function silhouette(key, turn) {
     const art = artwork[key];
     if (!art) return icon(key);
     const [w, h, face, shade, lines] = art;
-    const turn = item.span && item.span[0] !== item.span[1] && (item.span[0] > item.span[1]) !== (w > h);
     const image = svg("svg", { class: "invdb-art", "aria-hidden": true,
       viewBox: turn ? "0 0 " + h + " " + w : "0 0 " + w + " " + h });
     const ink = svg("g", turn ? { transform: "translate(" + h + " 0) rotate(90)" } : {});
@@ -436,7 +480,7 @@
       const title = packHeading(item);
       const dismiss = button("fold", "Plegar " + nameOf(item));
       dismiss.append(icon("close"));
-      head.append(picture(item), title, dismiss);
+      head.append(picture(item, { compact: true }), title, dismiss);
       section.append(head, contents(doc, item, title.querySelector(".invdb-capacity")));
       const control = controls.get(item.id);
       control.setAttribute("aria-description", "Mostrar esta sección en Equipo. Enter o espacio para ir a su contenido.");
@@ -692,7 +736,7 @@
       const names = pathTo(win.id).map(id => nameOf(byId.get(id)));
       const path = names.join(" › ");
       const head = packHeading(item, names.length > 1);
-      win.summary.replaceChildren(picture(item), head);
+      win.summary.replaceChildren(picture(item, { compact: true }), head);
       win.element.setAttribute("aria-label", path);
       win.summary.title = path;
       win.panel.replaceChildren(contents(doc, item, head.querySelector(".invdb-capacity")));

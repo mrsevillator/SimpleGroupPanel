@@ -172,6 +172,21 @@ class ChattyConfig:
 
 
 @dataclass(frozen=True)
+class IconsConfig:
+    """`[central.icons]` validado: solo el sha256 del token de subida.
+
+    Ausente o vacío = subida desactivada (las rutas de escritura dan 404). El
+    token en claro no se guarda aquí ni aparece en ningún `ConfigError`.
+    """
+
+    upload_token_sha256: str = ""
+
+    @property
+    def upload_enabled(self) -> bool:
+        return bool(self.upload_token_sha256)
+
+
+@dataclass(frozen=True)
 class CentralSpec:
     """Configuración validada del modo central."""
 
@@ -185,6 +200,7 @@ class CentralSpec:
     nexobot: NexoBotConfig = field(default_factory=NexoBotConfig)
     cftools: CftoolsConfig = field(default_factory=CftoolsConfig)
     chatty: ChattyConfig = field(default_factory=ChattyConfig)
+    icons: IconsConfig = field(default_factory=IconsConfig)
 
     def server(self, server_id: str) -> ServerSpec | None:
         """El servidor con ese id, o None."""
@@ -712,6 +728,33 @@ def _parse_chatty(raw: Any) -> ChattyConfig:
     )
 
 
+def _parse_icons(raw: Any) -> IconsConfig:
+    """`[central.icons]`: claves cerradas y sha256 sin eco de valores.
+
+    La tabla es opcional; sin ella (o con `upload_token_sha256` vacío) la
+    subida de iconos queda desactivada y todo funciona igual que antes.
+    """
+    table = _table(raw, "[central.icons]")
+    unknown = sorted(
+        str(key) for key in table if key not in {"upload_token_sha256"}
+    )
+    if unknown:
+        # Solo los nombres: una clave pegada por error puede llevar el token.
+        raise ConfigError(
+            "[central.icons] tiene claves desconocidas: "
+            f"{', '.join(unknown)} (solo se admite `upload_token_sha256`)"
+        )
+    token_hash = _text(
+        table.get("upload_token_sha256"), "central.icons.upload_token_sha256"
+    )
+    if token_hash and not TOKEN_HASH_RE.match(token_hash):
+        raise ConfigError(
+            "central.icons.upload_token_sha256 debe ser sha256 en hex minúsculas "
+            f"(64 caracteres); el valor recibido tiene longitud={len(token_hash)}"
+        )
+    return IconsConfig(upload_token_sha256=token_hash)
+
+
 def _parse_maps(raw: Any, base: Path) -> dict[str, Path]:
     table = _table(raw, "[central.maps]")
     maps: dict[str, Path] = {}
@@ -800,6 +843,12 @@ def load(cfg: Config) -> CentralSpec:
     except ConfigError as exc:
         problems.extend(str(exc).splitlines())
 
+    icons = IconsConfig()
+    try:
+        icons = _parse_icons(central.get("icons"))
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+
     if problems:
         raise ConfigError("\n".join(problems))
 
@@ -814,4 +863,5 @@ def load(cfg: Config) -> CentralSpec:
         nexobot=nexobot,
         cftools=cftools,
         chatty=chatty,
+        icons=icons,
     )

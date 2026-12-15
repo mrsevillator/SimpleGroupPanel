@@ -1137,6 +1137,11 @@ def create_app(
             and request.url.path != "/login"
             # Las rutas del agente no usan cookies ni CSRF (solo Bearer).
             and not request.url.path.startswith("/agent/")
+            # La subida/borrado de iconos tampoco: autentican con Bearer.
+            and not (
+                request.url.path.startswith("/api/icons/")
+                and request.method.upper() in ("PUT", "DELETE")
+            )
         ):
             response.set_cookie(
                 CSRF_COOKIE,
@@ -1184,9 +1189,13 @@ def create_app(
             tasks_routes.router,
             api_agent.router,
         )
-        # Solo con `role == "central"`: las rutas del agente no usan cookie ni
-        # CSRF; se protegen con el Bearer (ver `central/api_agent.py`).
-        whitelist = WHITELIST | frozenset(api_agent.UNPROTECTED)
+        # Solo con `role == "central"`: las rutas del agente y la subida de
+        # iconos no usan cookie ni CSRF; se protegen con el Bearer.
+        whitelist = (
+            WHITELIST
+            | frozenset(api_agent.UNPROTECTED)
+            | frozenset(central_routes.UNPROTECTED)
+        )
         whitelist_prefixes = WHITELIST_PREFIXES + ("/agent/v1/",)
         max_body_bytes = api_agent.MAX_BODY_BYTES
     else:

@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime as dt
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -41,6 +43,7 @@ from ..deps import (
 from ..routes.orders import actor_text
 from ..routes.state import me_payload, strip_positions
 from ..sources.serverlog import CATEGORIES
+from .api_agent import _bearer, token_digest
 from .cftools import BAN_ID_RE, CFTOOLS_ID_RE, BanList, CftoolsError, profile_url
 from .commands import (
     BOT_ONLY_KINDS,
@@ -50,6 +53,7 @@ from .commands import (
     command_perm,
 )
 from .identities import refresher_for as cftools_names_refresher
+from .icons import MAX_ICON_BYTES, IconInvalid, IconTooLarge
 # El mismo formato ISO 8601 UTC con `Z` que `last_snapshot_at` (una sola regla).
 from .store import _iso as snapshot_iso
 from .store import MAX_EVENT_QUERY, decode_before
@@ -65,6 +69,12 @@ LEGACY_DETAIL = "use /api/servers/{id}/…"
 #: Tipos de incidencia que la API acepta (`incidents.STATE_VALUES`).
 INCIDENT_STATES = ("open", "seen", "closed", "all")
 INCIDENT_SEVERITIES = ("critical", "warning")
+
+#: Rutas que no exigen sesión en modo central: se protegen con Bearer (iconos).
+UNPROTECTED: tuple[tuple[str, str], ...] = (
+    ("/api/icons/{classname}", "PUT"),
+    ("/api/icons/{classname}", "DELETE"),
+)
 
 
 def _central(request: Request) -> Any:
@@ -2221,3 +2231,91 @@ async def api_server_command(
         if target and target != own:
             command = _command_without_positions(command)
     return JSONResponse({"ok": True, "command": command})
+
+
+# -- iconos de objetos -------------------------------------------------------
+
+
+def _require_icon_upload(request: Request) -> None:
+    """Bearer de subida de iconos. Sin token configurado → 404; malo → 401."""
+    expected = _central(request).spec.icons.upload_token_sha256
+    if not expected:
+        raise HTTPException(404, "no encontrado")
+    token = _bearer(request)
+    if not token or not hmac.compare_digest(token_digest(token), expected):
+        raise HTTPException(401, "")
+
+
+async def _read_icon_body(request: Request) -> bytes:
+    """Lee el cuerpo del icono con tope `MAX_ICON_BYTES`; corta con 413."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_ICON_BYTES:
+        raise HTTPException(413, "icono demasiado grande")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_ICON_BYTES:
+            raise HTTPException(413, "icono demasiado grande")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.get("/api/icons")
+async def api_icons(
+    request: Request, principal: Principal = Depends(current_principal)
+) -> JSONResponse:
+    """Clases de objeto con icono disponible (sesión requerida)."""
+    return JSONResponse({"classes": _central(request).icons.names()})
+
+
+@router.get("/api/icons/{classname}.png")
+async def api_icon_png(
+    classname: str,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> Response:
+    """PNG del icono de esa clase; 404 si no existe o el nombre no es válido."""
+    try:
+        target = _central(request).icons.path(classname)
+    except ValueError:
+        target = None
+    if target is None:
+        raise HTTPException(404, "icono desconocido")
+    try:
+        content = target.read_bytes()
+    except OSError as exc:
+        raise HTTPException(404, "icono desconocido") from exc
+    return Response(
+        content=content,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@router.put("/api/icons/{classname}")
+async def api_icon_put(classname: str, request: Request) -> JSONResponse:
+    """Sube un PNG crudo por clase. Solo Bearer; sin CSRF ni sesión."""
+    _require_icon_upload(request)
+    data = await _read_icon_body(request)
+    store = _central(request).icons
+    try:
+        store.put(classname, data)
+    except IconTooLarge:
+        raise HTTPException(413, "icono demasiado grande") from None
+    except (IconInvalid, ValueError):
+        raise HTTPException(422, "icono inválido") from None
+    return JSONResponse({"class": classname.lower(), "bytes": len(data)})
+
+
+@router.delete("/api/icons/{classname}")
+async def api_icon_delete(classname: str, request: Request) -> Response:
+    """Borra el icono de una clase. Solo Bearer; 204 o 404."""
+    _require_icon_upload(request)
+    try:
+        removed = _central(request).icons.delete(classname)
+    except ValueError:
+        removed = False
+    if not removed:
+        raise HTTPException(404, "icono desconocido")
+    return Response(status_code=204)

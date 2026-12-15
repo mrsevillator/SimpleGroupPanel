@@ -125,6 +125,14 @@ download_max_rows = 200000
 client_id_env = "SGPANEL_TWITCH_CLIENT_ID"
 key_env = "SGPANEL_CHATTY_KEY"
 
+# [central.icons]
+# Iconos de objetos del inventario: PNG por clase (p. ej. AKM.png) guardados en
+# `data_dir/icons/` (nunca en el repo). Sin `upload_token_sha256` (o vacío) la
+# subida está desactivada (PUT/DELETE responden 404); la lectura pide sesión.
+# El valor es el sha256 en hex minúsculas del token de subida; el token en
+# claro no se escribe aquí y va solo en `Authorization: Bearer <token>`.
+# upload_token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
 # [[servers]] del central (varios servidores). Cada uno puede llevar el UUID que
 # CFTools le asigna; sin esa clave, ese servidor no tiene nada de CFTools y sus
 # rutas responden `configured: false`.

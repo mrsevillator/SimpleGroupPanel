@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .. import audit, incidents, names, sessions, tls, users
@@ -31,6 +32,7 @@ from .cftools import CftoolsClient
 from .commands import CommandQueue
 from .config import CentralSpec
 from .identities import CftoolsIdentities
+from .icons import IconStore
 from .inventory import RefreshOrders
 from .nexobot import NexoBot
 from .store import Store
@@ -98,6 +100,8 @@ class Central:
         self.commands = CommandQueue(spec, clock=self.clock)
         # BRIEF v2.1 §2: última orden de foto por jugador y límite de 30 s.
         self.inventory = RefreshOrders(clock=self.clock)
+        # Iconos de objetos: PNG por clase en `data_dir/icons/`, nunca en el repo.
+        self.icons = IconStore(Path(cfg.data_dir) / "icons")
         self.chat = ChatStore(cfg.db_path, clock=self.clock)
         # Kanban de tareas por servidor (BRIEF 2.0): tablas propias en la BD del central.
         self.tasks = TaskStore(cfg.db_path, clock=self.clock)

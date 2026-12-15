@@ -370,3 +370,26 @@ def online_uids(db: Path, generation: str) -> set[str]:
     finally:
         conn.close()
     return {str(row["uid"]) for row in rows}
+
+
+def online_since(db: Path, generation: str) -> dict[str, float]:
+    """`uid -> epoch` del `connected` que abrió la sesión en curso.
+
+    Solo los UIDs cuyo último evento de la generación es `connected` (los mismos
+    que `online_uids`); la hora es la de ese evento.
+    """
+    conn = _connect(db)
+    try:
+        if not _table_exists(conn):
+            return {}
+        rows = conn.execute(
+            "SELECT uid, at FROM ("
+            "  SELECT uid, kind, at, ROW_NUMBER() OVER"
+            "   (PARTITION BY uid ORDER BY at DESC, id DESC) AS position"
+            "  FROM adm_events WHERE generation = ?"
+            ") WHERE position = 1 AND kind = 'connected'",
+            (str(generation or ""),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {str(row["uid"]): float(row["at"]) for row in rows}

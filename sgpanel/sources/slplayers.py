@@ -57,6 +57,12 @@ class SlPlayer:
     connected_utc: str = ""
 
     @property
+    def connected_epoch(self) -> float | None:
+        """`connected_utc` como epoch; None si falta o no parsea."""
+        stamp = _timestamp(self.connected_utc)
+        return stamp.timestamp() if stamp is not None else None
+
+    @property
     def position_xz(self) -> tuple[float, float] | None:
         """`(x, z)` para el mapa (la altura es el segundo valor, como en el ADM)."""
         if self.pos is None:

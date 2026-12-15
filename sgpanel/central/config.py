@@ -54,8 +54,8 @@ DEFAULT_CFTOOLS_SECRET_ENV = "SGPANEL_CFTOOLS_SECRET"
 DEFAULT_CHATTY_CLIENT_ID_ENV = "SGPANEL_TWITCH_CLIENT_ID"
 DEFAULT_CHATTY_KEY_ENV = "SGPANEL_CHATTY_KEY"
 #: Client ID de la app pública del proyecto (no es secreto). Lo usan las cuentas
-#: de Chatty si la variable `client_id_env` está vacía; `""` = sin defecto.
-DEFAULT_TWITCH_CLIENT_ID = ""
+#: de Chatty si la variable `client_id_env` está vacía.
+DEFAULT_TWITCH_CLIENT_ID = "gppktafd3zll78pyflpph75lvvjs5e"
 #: Scopes del device flow (§4.A, `[EXACT]`), en este orden.
 CHATTY_SCOPES: tuple[str, ...] = (
     "moderator:read:chatters",

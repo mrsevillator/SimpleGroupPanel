@@ -274,12 +274,21 @@
       const count = vacant.length;
       const noun = count === 1 ? "hueco" : "huecos";
       const status = partial ? "sin confirmar" : (count === 1 ? "libre" : "libres");
-      const toggle = el("button", "show-vacant", `+${count} ${noun} ${status}`);
-      toggle.type = "button";
+      const label = `${count} ${noun} ${status}`;
+      const owner = " en " + nameOf(parent);
+      const toggle = button("show-vacant", "+" + label + owner);
+      const mark = svg("svg", { class: "invdb-icon", "aria-hidden": true, viewBox: "0 0 18 18" });
+      mark.append(svg("path", { d: "M7 4l5 5-5 5" }));
+      const text = el("span", null, "+" + label);
+      toggle.append(mark, text);
       const group = el("div", "vacancies");
       for (const key of vacant) group.append(socket(key, null, partial, parent));
       fold(group, toggle, true);
-      toggle.onclick = () => fold(group, toggle, !group.hidden);
+      toggle.onclick = () => {
+        fold(group, toggle, !group.hidden);
+        text.textContent = group.hidden ? "+" + label : label;
+        toggle.setAttribute("aria-label", text.textContent + owner);
+      };
       strip.append(toggle, group);
     }
     return strip;
@@ -695,13 +704,14 @@
       if (!control || !wrapper.contains(control)) return null;
       const owner = control.closest(".invdb-window");
       return { owner: owner?.dataset.window, id: control.dataset.id, cls: control.classList[0],
+        hands: !!control.closest(".invdb-hands"),
         pack: control.closest(".invdb-pack")?.dataset.pack, slot: control.closest(".invdb-socket")?.dataset.slot };
     }
     function restore(ref) {
       if (!ref) return;
       const scope = ref.owner ? windows.get(ref.owner)?.element : main;
       const candidates = scope?.querySelectorAll("." + CSS.escape(ref.cls)) || [];
-      let control = [...candidates].find(el => el.dataset.id === ref.id &&
+      let control = [...candidates].find(el => el.dataset.id === ref.id && !!el.closest(".invdb-hands") === ref.hands &&
         el.closest(".invdb-pack")?.dataset.pack === ref.pack && el.closest(".invdb-socket")?.dataset.slot === ref.slot);
       const hiddenGroup = control?.closest(".invdb-vacancies[hidden]");
       if (hiddenGroup) control = hiddenGroup.previousElementSibling;
@@ -767,6 +777,10 @@
     }
     function activate(event) {
       if (event.repeat) return;
+      if (event.type === "click" && event.target.closest(".invdb-show-vacant")) {
+        tips.hide();
+        return;
+      }
       const dismiss = event.target.closest(".invdb-fold");
       if (dismiss && event.type === "click") {
         const section = dismiss.closest(".invdb-pack");

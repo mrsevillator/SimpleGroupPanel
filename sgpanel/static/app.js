@@ -3439,27 +3439,171 @@ function setupServerEvents() {
   list.addEventListener("click", (event) => {
     const locate = event.target.closest("button.event-locate:enabled");
     if (!state.map || !locate) return;
-    locateEvent({ entry: locate.closest("li").eventEntry });
+    const item = locate.closest("li");
+    locateEvent({ entry: item.eventEntry, item });
   });
+}
+function markLocatedItem(item) {
+  for (const row of $$(":is(#event-list, #map-player-list) li.located")) {
+    if (row === item) continue;
+    row.classList.remove("located");
+    row.querySelector("button")?.removeAttribute("aria-current");
+  }
+  item?.classList.add("located");
+  item?.querySelector(":is(.event-locate, .map-player)")?.setAttribute("aria-current", "true");
 }
 function clearEventPin() {
   eventPin = pendingEventPin = null;
+  markLocatedItem(null);
   $("#event-context").hidden = true;
   $("#event-context span").textContent = "";
   scheduleMap();
 }
 function locateEvent(pin) {
-  const { entry, row } = pin;
+  const { entry, row, item } = pin;
+  if (pin.player) entry.pos = pinPosition(pin);
   [camera.x, camera.z] = entry.pos;
-  camera.zoom = Math.max(camera.zoom, 3);
+  // Con 3x seguía viéndose un tercio del mundo: 6x deja unos 2,5 km de Chernarus en pantalla.
+  camera.zoom = Math.max(camera.zoom, 6);
   eventPin = pin;
-  $("#event-context span").textContent = [eventDate(entry.t), entry.name || entry.steam64, entry.text,
+  markLocatedItem(item);
+  const marker = $("#event-pin");
+  let text = pin.label;
+  if (!text) {
+    const [, label] = eventCategories[eventCategory(entry.category)];
+    text = [label, eventClock.format(entry.t * 1000), entry.name || entry.steam64].filter(Boolean).join(" · ");
+  }
+  marker.querySelector(".pin-label").textContent = text;
+  marker.classList.toggle("is-player", Boolean(pin.player));
+  const halo = marker.querySelector(".pin-halo");
+  halo.style.animation = "none";
+  void halo.offsetWidth; // Reinicia el pulso al localizar otro evento.
+  halo.style.animation = "";
+  $("#event-context span").textContent = [pin.player ? "" : eventDate(entry.t), entry.name || entry.steam64, entry.text,
     `X ${Math.round(camera.x)}, Z ${Math.round(camera.z)}`].filter(Boolean).join(" · ");
   $("#event-return").hidden = !row;
   $("#event-context").hidden = false;
   scheduleMap();
   const stage = $("#map-stage"), bounds = stage.getBoundingClientRect();
   if (bounds.top < 0 || bounds.bottom > window.innerHeight) stage.scrollIntoView({ block: "center" });
+}
+// Un jugador localizado se sigue: cada refresco del mapa mueve el alfiler con su marcador.
+function pinPosition(pin) {
+  const item = pin.player && markers.get(pin.player)?.item;
+  return item ? [item.x, item.z] : pin.entry.pos;
+}
+function playerPinText(p) {
+  return { label: `Jugador · ${p.name || "Sin nombre"} · ${playerStatus(p)}`, name: p.name || "Sin nombre", text: playerStatus(p) };
+}
+// Al refrescar, la etiqueta y la barra de contexto del jugador seguido no se quedan atrás.
+function syncTrackedPin() {
+  const item = eventPin?.player && markers.get(eventPin.player)?.item;
+  if (!item) return;
+  const { label, name, text } = playerPinText(item);
+  eventPin.label = label;
+  Object.assign(eventPin.entry, { pos: [item.x, item.z], name, text });
+  $("#event-pin .pin-label").textContent = label;
+  $("#event-context span").textContent = [name, text, `X ${Math.round(item.x)}, Z ${Math.round(item.z)}`].join(" · ");
+}
+function playerStatus(p) {
+  return p.online == null ? "Sin confirmar" : p.online ? "En línea" : "Desconectado";
+}
+const mapPlayerRows = new Map();
+function renderMapPlayers() {
+  const list = $("#map-player-list"), players = state.map?.players || [];
+  const query = $("#map-player-query").value.trim().toLowerCase(), onlineOnly = $("#map-players-online").checked;
+  const online = players.filter((p) => p.online).length;
+  const count = $("#map-players-count");
+  count.textContent = state.map ? `${number.format(online)}/${number.format(players.length)}` : "—";
+  count.title = state.map ? `${online} en línea de ${players.length} con posición` : "";
+  // Con la pestaña cerrada basta el contador; al abrirla switchMapSide vuelve a pintar.
+  if ($("#map-side-players").hidden) return;
+  const rank = (p) => (p.online ? 0 : p.online == null ? 1 : 2);
+  const shown = players.filter((p) => (!onlineOnly || p.online) &&
+      (!query || (p.name || "").toLowerCase().includes(query) || String(p.uid ?? "").toLowerCase().includes(query)))
+    .sort((a, b) => rank(a) - rank(b) || (a.name || "").localeCompare(b.name || "", "es") || String(a.uid ?? "").localeCompare(String(b.uid ?? "")));
+  const seen = new Set();
+  const rows = shown.map((p) => {
+    const key = "player:" + p.uid;
+    seen.add(key);
+    let row = mapPlayerRows.get(key);
+    if (!row) {
+      row = document.createElement("li");
+      row.dataset.marker = key;
+      row.innerHTML = `<button type="button" class="map-player" aria-controls="map-stage"><span class="sr-only">Localizar en el mapa a </span><i aria-hidden="true"></i><span class="map-player-name"></span>${icon("map")}<span class="map-player-meta"></span></button>`;
+      mapPlayerRows.set(key, row);
+    }
+    row.player = p;
+    const layer = playerLayer(p), button = row.firstElementChild;
+    button.querySelector("i").className = "key " + layer;
+    button.querySelector(".map-player-name").textContent = p.name || "Sin nombre";
+    button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · hace ${age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
+    const located = eventPin?.player === key;
+    row.classList.toggle("located", located);
+    if (located) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
+    return row;
+  });
+  for (const key of mapPlayerRows.keys()) if (!seen.has(key)) mapPlayerRows.delete(key);
+  // Reordenar solo si cambia el orden: mover un nodo le quita el foco.
+  const current = Array.from(list.children);
+  if (current.length !== rows.length || rows.some((row, i) => current[i] !== row)) {
+    const focused = list.contains(document.activeElement) ? document.activeElement.closest("li")?.dataset.marker : null;
+    list.replaceChildren(...rows);
+    if (focused) mapPlayerRows.get(focused)?.firstElementChild.focus({ preventScroll: true });
+  }
+  list.hidden = !rows.length;
+  notice($("#map-players-status"), !state.map ? (mapError || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
+    !rows.length ? "Ningún jugador coincide con la búsqueda." :
+    query || onlineOnly ? `${number.format(rows.length)} de ${number.format(players.length)} jugadores` : "");
+}
+function locatePlayer(row) {
+  const p = row.player, key = row.dataset.marker;
+  // La capa del jugador puede estar apagada: se enciende para que se vea su marcador bajo el alfiler.
+  const layer = playerLayer(p);
+  if (!layers[layer]) {
+    layers[layer] = true;
+    const input = $(`#map-layers input[data-layer="${layer}"]`);
+    if (input) input.checked = true;
+  }
+  const { label, name, text } = playerPinText(p);
+  locateEvent({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
+}
+function switchMapSide(tab) {
+  for (const button of $$("#map-side-tabs [role=tab]")) {
+    const active = button === tab;
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+    $("#" + button.getAttribute("aria-controls")).hidden = !active;
+  }
+  // El título de la tarjeta sigue a la pestaña; el enlace a Eventos solo tiene sentido en la suya.
+  const players = tab.id === "map-side-tab-players";
+  $("#events-title > :not([data-icon], #players-title-label)").hidden = players;
+  $("#events-title-icon").hidden = players;
+  $("#players-title-icon").hidden = !players;
+  $("#players-title-label").hidden = !players;
+  $("#events-title-meta").hidden = players;
+  if (players) renderMapPlayers();
+}
+function setupMapPlayers() {
+  bindTabs($$("#map-side-tabs [role=tab]"), switchMapSide);
+  const query = $("#map-player-query");
+  query.addEventListener("input", renderMapPlayers);
+  $("#map-players-online").addEventListener("change", renderMapPlayers);
+  query.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      const first = $("#map-player-list li");
+      if (state.map && first) { event.preventDefault(); locatePlayer(first); }
+    } else if (event.key === "Escape" && query.value) {
+      event.preventDefault();
+      event.stopPropagation();
+      query.value = "";
+      renderMapPlayers();
+    }
+  });
+  $("#map-player-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button.map-player");
+    if (state.map && button) locatePlayer(button.closest("li"));
+  });
 }
 // El historial conserva sus filtros y su cursor al cambiar de pestaña, nunca de servidor.
 let eventHistory, eventSearchTimer, eventRetryTimer, eventRetryAt = 0;
@@ -4098,6 +4242,8 @@ function updateMap(data, error, retryImage) {
   }
   renderImageStatus();
   renderTierLayers();
+  syncTrackedPin();
+  renderMapPlayers();
   renderDetail();
   scheduleMap();
 }
@@ -4128,9 +4274,13 @@ function drawMap() {
     const view = mapView();
     drawGrid(ctx, view);
     if (eventPin) {
-      const pt = project(view, ...eventPin.entry.pos);
+      const pt = project(view, ...pinPosition(eventPin));
       pin.style.left = pt.x + "px";
       pin.style.top = pt.y + "px";
+      // La etiqueta cambia de lado cerca del borde para no salirse del lienzo.
+      const label = pin.querySelector(".pin-label");
+      pin.classList.toggle("flip-x", pt.x + 24 + label.offsetWidth > view.w && pt.x > view.w / 2);
+      pin.classList.toggle("flip-y", pt.y < 46);
     }
     for (const node of markers.values()) {
       const item = node.item;
@@ -4157,6 +4307,7 @@ function stagePoint(event) {
 function setupMap() {
   const stage = $("#map-stage");
   setupServerEvents();
+  setupMapPlayers();
   new ResizeObserver(scheduleMap).observe(stage);
   $("#zoom-in").addEventListener("click", () => zoomMap(1.5));
   $("#zoom-out").addEventListener("click", () => zoomMap(1 / 1.5));

@@ -185,7 +185,7 @@
           <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" tabindex="0">
             <canvas id="terrain" aria-hidden="true"></canvas>
             <div id="markers"></div>
-            <span id="event-pin" aria-hidden="true" hidden></span>
+            <div id="event-pin" aria-hidden="true" hidden><span class="pin-halo"></span><svg class="pin-mark" viewBox="0 0 24 32"><path d="M12 1C6.2 1 1.5 5.6 1.5 11.4 1.5 19.2 12 31 12 31s10.5-11.8 10.5-19.6C22.5 5.6 17.8 1 12 1Z"/><circle cx="12" cy="11.2" r="4"/></svg><span class="pin-dot"></span><span class="pin-label"></span></div>
             <span class="compass" aria-label="Norte arriba"><b>N</b><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1 18 21 10 16Z"/><path d="M10 1 2 21 10 16Z" fill="currentColor"/></svg></span>
             <div id="map-status" class="map-message" role="status">Cargando posiciones…</div>
             <div id="map-tip" class="map-tip" role="tooltip" hidden></div>
@@ -207,10 +207,21 @@
           <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
-          <div class="card-bar"><h2 id="events-title"><span data-icon="log"></span><span id="events-title-label">Eventos del servidor</span></h2><span class="meta">Hora local</span></div>
-          <fieldset id="event-filters"><legend class="sr-only">Filtrar eventos por categoría</legend></fieldset>
-          <p id="events-status" class="card-note" role="status">Cargando eventos…</p>
-          <ol id="event-list" tabindex="0" aria-label="Eventos del servidor, más recientes primero" hidden></ol>
+          <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta">Hora local</span></div>
+          <div id="map-side-tabs" class="detail-tabs map-side-tabs" role="tablist" aria-label="Lateral del mapa">
+            <button id="map-side-tab-events" type="button" role="tab" aria-controls="map-side-events" aria-selected="true"><span data-icon="log"></span>Eventos</button>
+            <button id="map-side-tab-players" type="button" role="tab" aria-controls="map-side-players" aria-selected="false" tabindex="-1"><span data-icon="users"></span>Jugadores <b id="map-players-count" class="count">—</b></button>
+          </div>
+          <div id="map-side-events" class="map-side-panel" role="tabpanel" aria-labelledby="map-side-tab-events">
+            <fieldset id="event-filters"><legend class="sr-only">Filtrar eventos por categoría</legend></fieldset>
+            <p id="events-status" class="card-note" role="status">Cargando eventos…</p>
+            <ol id="event-list" tabindex="0" aria-label="Eventos del servidor, más recientes primero" hidden></ol>
+          </div>
+          <div id="map-side-players" class="map-side-panel" role="tabpanel" aria-labelledby="map-side-tab-players" hidden>
+            <div class="map-player-search"><label class="search"><span data-icon="search"></span><span class="sr-only">Buscar jugador en el mapa</span><input id="map-player-query" type="search" placeholder="Buscar jugador" autocomplete="off" aria-describedby="map-players-hint"></label><label class="preset"><input id="map-players-online" type="checkbox" class="sr-only" aria-controls="map-player-list"><span>Solo en línea</span></label><span id="map-players-hint" class="sr-only">Intro localiza el primer jugador de la lista; Escape vacía la búsqueda.</span></div>
+            <p id="map-players-status" class="card-note" role="status">Cargando posiciones…</p>
+            <ol id="map-player-list" aria-label="Jugadores con posición, en línea primero" hidden></ol>
+          </div>
         </aside>
         <aside class="card layers">
           <div class="card-bar"><h2><span data-icon="layers"></span>Capas y leyenda</h2></div>

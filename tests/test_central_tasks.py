@@ -16,7 +16,8 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-from sgpanel import audit
+from sgpanel import audit, users
+from sgpanel.auditmodel import Actor, null_writer
 from sgpanel.central import tasks as tasks_mod
 
 from .central_helpers import (
@@ -63,6 +64,32 @@ def _titles(client, *, server: str = "nexo-1", column: str | None = None) -> lis
     if column is not None:
         items = [item for item in items if item["column"] == column]
     return [item["title"] for item in items]
+
+
+AVATAR = "https://avatars.akamai.steamstatic.com/abc.jpg"
+AVATAR_2 = "https://avatars.fastly.steamstatic.com/def.png"
+FOURTH = "76561190000000004"
+FIFTH = "76561190000000005"
+
+
+def _seed_user(cfg, steam64: str, name: str, *grants: str, avatar: str = "") -> None:
+    """Alta sintética con nombre y permisos, como haría el login y un dueño."""
+    users.init(cfg.db_path)
+    users.record_login(cfg.db_path, steam64, name, T0)
+    actor = Actor(steam64=OWNER, session_id="test", ip="10.0.0.7")
+    for perm in grants:
+        users.grant(cfg.db_path, steam64, perm, actor, T0, null_writer)
+    if avatar:
+        users.record_name_attempt(cfg.db_path, steam64, name, T0, avatar_url=avatar, ok=True)
+
+
+def _sql(cfg, statement: str, params: tuple = ()) -> None:
+    conn = audit.connect(cfg.db_path)
+    try:
+        conn.execute(statement, params)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # -- rutas felices -----------------------------------------------------------
@@ -241,6 +268,7 @@ def test_without_permission_is_403(tmp_path: Path) -> None:
         assert _create(client).status_code == 403
         assert post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "x"}).status_code == 403
         assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/move", {"column": "hecho"}).status_code == 403
+        assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": None}).status_code == 403
         assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/delete", {}).status_code == 403
         assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "x"}).status_code == 403
 
@@ -310,6 +338,7 @@ def test_post_requires_csrf(tmp_path: Path) -> None:
             ("/api/servers/nexo-1/tasks", {"title": "sin csrf"}),
             (f"/api/servers/nexo-1/tasks/{task['id']}", {"title": "sin csrf"}),
             (f"/api/servers/nexo-1/tasks/{task['id']}/move", {"column": "hecho"}),
+            (f"/api/servers/nexo-1/tasks/{task['id']}/assign", {"assignee": None}),
             (f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}),
             (f"/api/servers/nexo-1/tasks/{task['id']}/comments", {"text": "sin csrf"}),
             (
@@ -336,6 +365,7 @@ def test_other_server_is_404_for_task_and_attachment(tmp_path: Path) -> None:
         assert client.get(f"/api/servers/nexo-2/tasks/{task['id']}").status_code == 404
         assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}", {"title": "x"}).status_code == 404
         assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/move", {"column": "hecho"}).status_code == 404
+        assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/assign", {"assignee": None}).status_code == 404
         assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/delete", {}).status_code == 404
         assert post(client, f"/api/servers/nexo-2/tasks/{task['id']}/comments", {"text": "x"}).status_code == 404
         assert (
@@ -898,3 +928,363 @@ def test_move_validates_before_id_before_rate_limit(tmp_path: Path) -> None:
             {"column": "pendiente", "before_id": b["id"]},
         )
         assert response.status_code == 422, response.text
+
+
+# -- asignar tareas -----------------------------------------------------------
+
+
+def test_migration_adds_assignee_to_old_schema(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    cfg.ensure_dirs()
+    conn = audit.connect(cfg.db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE tasks ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "server_id TEXT NOT NULL, title TEXT NOT NULL, "
+            "body TEXT NOT NULL DEFAULT '', label TEXT, "
+            "column_id TEXT NOT NULL DEFAULT 'pendiente', "
+            "position INTEGER NOT NULL DEFAULT 0, "
+            "created_by TEXT NOT NULL, created_by_name TEXT NOT NULL DEFAULT '', "
+            "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+        )
+        conn.execute("CREATE INDEX idx_tasks_server ON tasks(server_id, column_id, position)")
+        conn.execute(
+            "INSERT INTO tasks (server_id, title, body, label, column_id, position, "
+            "created_by, created_by_name, created_at, updated_at) "
+            "VALUES ('nexo-1', 'Vieja', '', NULL, 'pendiente', 0, ?, 'Central', ?, ?)",
+            (PLAYER, int(T0), int(T0)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tasks_mod.init_db(cfg.db_path)
+    conn = audit.connect(cfg.db_path)
+    try:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(tasks)")}
+        row = conn.execute("SELECT title, assignee FROM tasks").fetchone()
+    finally:
+        conn.close()
+    assert "assignee" in columns
+    assert "idx_tasks_assignee" in indexes
+    assert (row["title"], row["assignee"]) == ("Vieja", "")
+
+    with central_client(cfg, principal(owner=True)) as client:
+        listed = _tasks(client)["tasks"]
+        assert [item["title"] for item in listed] == ["Vieja"]
+        assert listed[0]["assignee"] is None
+
+
+def test_assignees_lists_owners_and_tasks_view_only(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, OWNER, "Zoe")
+    _seed_user(cfg, PLAYER, "alba", "tasks.view", avatar=AVATAR)
+    _seed_user(cfg, OTHER, "Beto", "tasks.view")
+    _sql(cfg, "UPDATE users SET disabled = 1 WHERE steam64 = ?", (OTHER,))
+    _seed_user(cfg, FOURTH, "Carla", "players.view")
+    _seed_user(cfg, FIFTH, "dani", "chat.use")
+
+    with central_client(cfg, principal("tasks.view")) as client:
+        payload = _tasks(client)
+        assert payload["assignees"] == [
+            {"steam64": PLAYER, "name": "alba", "avatar_url": AVATAR},
+            {"steam64": OWNER, "name": "Zoe", "avatar_url": ""},
+        ]
+
+
+def test_assignee_name_and_avatar_resolve_on_read(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", avatar=AVATAR)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client, title="Asignada", assignee=PLAYER).json()
+        assert task["assignee"] == {
+            "steam64": PLAYER,
+            "name": "Ana",
+            "avatar_url": AVATAR,
+            "assignable": True,
+        }
+    users.record_name_attempt(cfg.db_path, PLAYER, "Ana Nueva", T0, avatar_url=AVATAR_2, ok=True)
+    with central_client(cfg, principal(owner=True)) as client:
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"]["assignee"]["name"] == "Ana Nueva"
+        assert detail["task"]["assignee"]["avatar_url"] == AVATAR_2
+        listed = _tasks(client)["tasks"][0]
+        assert listed["assignee"]["name"] == "Ana Nueva"
+        assert listed["assignee"]["avatar_url"] == AVATAR_2
+
+
+def test_create_edit_remove_and_short_assign_route(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", avatar=AVATAR)
+    with central_client(cfg, principal(owner=True)) as client:
+        created = _create(client, title="Asignada", assignee=PLAYER)
+        assert created.status_code == 201, created.text
+        task = created.json()
+        assert task["assignee"] == {
+            "steam64": PLAYER,
+            "name": "Ana",
+            "avatar_url": AVATAR,
+            "assignable": True,
+        }
+        task_id = task["id"]
+
+        edited = post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "Sigue"})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["assignee"]["steam64"] == PLAYER
+
+        editor_assigned = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}", {"assignee": OWNER}
+        )
+        assert editor_assigned.status_code == 200, editor_assigned.text
+        assert editor_assigned.json()["assignee"] == {
+            "steam64": OWNER,
+            "name": OWNER,
+            "avatar_url": "",
+            "assignable": True,
+        }
+
+        cleared = post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"assignee": None})
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["assignee"] is None
+
+        assigned = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": PLAYER}
+        )
+        assert assigned.status_code == 200, assigned.text
+        assert assigned.json()["assignee"]["steam64"] == PLAYER
+
+        unassigned = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": None}
+        )
+        assert unassigned.status_code == 200, unassigned.text
+        assert unassigned.json()["assignee"] is None
+
+        blank = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": ""}
+        )
+        assert blank.status_code == 200, blank.text
+        assert blank.json()["assignee"] is None
+
+
+def test_assigned_account_can_lose_access_and_be_kept(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", avatar=AVATAR)
+    _seed_user(cfg, OTHER, "Beto", "tasks.view")
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client, title="Asignada", assignee=PLAYER).json()
+
+    _sql(cfg, "DELETE FROM grants WHERE steam64 = ? AND perm = 'tasks.view'", (PLAYER,))
+
+    with central_client(cfg, principal(owner=True)) as client:
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["task"]
+        assert detail["assignee"] == {
+            "steam64": PLAYER,
+            "name": "Ana",
+            "avatar_url": AVATAR,
+            "assignable": False,
+        }
+        assert [item["steam64"] for item in _tasks(client)["assignees"]] == [OWNER, OTHER]
+
+        # Mantener el mismo asignado en editar siempre vale.
+        kept = post(
+            client,
+            f"/api/servers/nexo-1/tasks/{task['id']}",
+            {"title": "Sigue asignada", "assignee": PLAYER},
+        )
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["assignee"]["steam64"] == PLAYER
+        assert kept.json()["assignee"]["assignable"] is False
+
+        # Reasignar y quitar siguen funcionando.
+        reassigned = post(
+            client, f"/api/servers/nexo-1/tasks/{task['id']}/assign", {"assignee": OTHER}
+        )
+        assert reassigned.status_code == 200, reassigned.text
+        assert reassigned.json()["assignee"]["steam64"] == OTHER
+        assert reassigned.json()["assignee"]["assignable"] is True
+
+        removed = post(
+            client, f"/api/servers/nexo-1/tasks/{task['id']}/assign", {"assignee": None}
+        )
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["assignee"] is None
+
+
+def test_assignee_validation_422(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view")
+    _seed_user(cfg, OTHER, "Beto")  # activo, pero sin `tasks.view`
+
+    with central_client(cfg, principal(owner=True)) as client:
+        bad_values = [
+            "123",
+            "7656119000000000",
+            "765611900000000000",
+            "7656119000000000x",
+            "76561190000000002 ",
+            " 76561190000000002",
+            "7656119000000000\u0661",
+            12345,
+            True,
+        ]
+        for value in bad_values:
+            response = _create(client, title="x", assignee=value)
+            assert response.status_code == 422, (value, response.text)
+            assert isinstance(response.json().get("detail"), str)
+
+        not_assignable = _create(client, title="x", assignee=OTHER)
+        assert not_assignable.status_code == 422
+        assert not_assignable.json()["detail"] == "No se puede asignar a esa cuenta"
+
+        task = _create(client, title="válida").json()
+        path = f"/api/servers/nexo-1/tasks/{task['id']}"
+        assert post(client, path, {"assignee": OTHER}).status_code == 422
+        assert post(client, path, {"assignee": "bad"}).status_code == 422
+
+        for value in (OTHER, "bad"):
+            response = post(client, path + "/assign", {"assignee": value})
+            assert response.status_code == 422, (value, response.text)
+            assert isinstance(response.json().get("detail"), str)
+        wrong_account = post(client, path + "/assign", {"assignee": OTHER})
+        assert wrong_account.json()["detail"] == "No se puede asignar a esa cuenta"
+
+        assert _create(client, title="null", assignee=None).json()["assignee"] is None
+        assert _create(client, title="vacío", assignee="").json()["assignee"] is None
+
+
+def test_filter_by_assignee_me_none_and_invalid(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view")
+    with central_client(cfg, principal(owner=True)) as client:
+        _create(client, title="Mía de owner", assignee=OWNER)
+        _create(client, title="De Ana", assignee=PLAYER)
+        _create(client, title="Sin asignar")
+
+    with central_client(cfg, principal("tasks.view", steam64=PLAYER)) as client:
+        assert [item["title"] for item in _tasks(client)["tasks"]] == [
+            "Mía de owner",
+            "De Ana",
+            "Sin asignar",
+        ]
+        mine = client.get("/api/servers/nexo-1/tasks?assignee=me")
+        assert mine.status_code == 200, mine.text
+        assert [item["title"] for item in mine.json()["tasks"]] == ["De Ana"]
+        none = client.get("/api/servers/nexo-1/tasks?assignee=none")
+        assert none.status_code == 200, none.text
+        assert [item["title"] for item in none.json()["tasks"]] == ["Sin asignar"]
+        for value in ("otro", OWNER, ""):
+            response = client.get(f"/api/servers/nexo-1/tasks?assignee={value}")
+            assert response.status_code == 400, (value, response.text)
+            assert isinstance(response.json().get("detail"), str)
+
+
+def test_audit_task_assign_only_when_it_changes(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view")
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client, title="Sin asignar").json()
+        task_id = task["id"]
+        assert audit.query(cfg.db_path, action="task_assign", limit=100) == []
+
+        assigned = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": PLAYER}
+        )
+        assert assigned.status_code == 200
+        rows = audit.query(cfg.db_path, action="task_assign", limit=100)
+        assert len(rows) == 1
+        assert rows[0]["detail"] == f"task_id={task_id} assignee={PLAYER}"
+        assert rows[0]["target"] == str(task_id)
+
+        assert (
+            post(client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": PLAYER}).status_code
+            == 200
+        )
+        assert len(audit.query(cfg.db_path, action="task_assign", limit=100)) == 1
+
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}",
+                {"title": "Mismo asignado", "assignee": PLAYER},
+            ).status_code
+            == 200
+        )
+        assert len(audit.query(cfg.db_path, action="task_assign", limit=100)) == 1
+
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}",
+                {"assignee": None},
+            ).status_code
+            == 200
+        )
+        rows = audit.query(cfg.db_path, action="task_assign", limit=100)
+        assert len(rows) == 2
+        assert rows[0]["detail"] == f"task_id={task_id} assignee=none"
+
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}",
+                {"assignee": None},
+            ).status_code
+            == 200
+        )
+        assert len(audit.query(cfg.db_path, action="task_assign", limit=100)) == 2
+
+        assert (
+            post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}",
+                {"assignee": PLAYER},
+            ).status_code
+            == 200
+        )
+        rows = audit.query(cfg.db_path, action="task_assign", limit=100)
+        assert len(rows) == 3
+        assert rows[0]["detail"] == f"task_id={task_id} assignee={PLAYER}"
+
+        second = _create(client, title="Creada asignada", assignee=PLAYER)
+        assert second.status_code == 201, second.text
+        second_id = second.json()["id"]
+        assert len(audit.query(cfg.db_path, action="task_assign", limit=100)) == 3
+        creates = audit.query(cfg.db_path, action="task_create", limit=100)
+        by_target = {row["target"]: row["detail"] for row in creates}
+        assert f"assignee={PLAYER}" in by_target[str(second_id)]
+        assert "assignee=" not in by_target[str(task_id)]
+
+
+def test_rate_limit_covers_assign_route(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
+        task_id = _create(client).json()["id"]
+        for index in range(19):
+            response = post(
+                client,
+                f"/api/servers/nexo-1/tasks/{task_id}/assign",
+                {"assignee": OWNER},
+            )
+            assert response.status_code == 200, (index, response.text)
+        blocked = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": OWNER}
+        )
+        assert blocked.status_code == 429
+        assert isinstance(blocked.json().get("detail"), str)
+
+
+def test_assign_route_403_without_edit_and_404_without_task(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view")
+    with central_client(cfg, principal(owner=True)) as client:
+        task_id = _create(client).json()["id"]
+        assert post(client, "/api/servers/no-existe/tasks/1/assign", {"assignee": None}).status_code == 404
+        assert post(client, "/api/servers/nexo-1/tasks/99999/assign", {"assignee": None}).status_code == 404
+
+    with central_client(cfg, principal("tasks.view", steam64=PLAYER)) as client:
+        response = post(
+            client, f"/api/servers/nexo-1/tasks/{task_id}/assign", {"assignee": None}
+        )
+        assert response.status_code == 403

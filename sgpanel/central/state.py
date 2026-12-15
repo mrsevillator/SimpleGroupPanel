@@ -332,6 +332,57 @@ class Central:
             key=lambda item: (not bool(item["bot"]), str(item["name"]).lower(), str(item["id"])),
         )
 
+    # -- asignables del kanban ---------------------------------------------
+    def _task_assignee(
+        self, steam64: str, dayz: dict[str, str], profiles: dict[str, dict[str, str]]
+    ) -> dict[str, Any]:
+        profile = profiles.get(steam64) or {}
+        resolved = names.resolve(
+            dayz.get(steam64),
+            profile.get("name", ""),
+            profile.get("avatar_url", ""),
+        )
+        return {
+            "steam64": steam64,
+            "name": resolved["name"] or steam64,
+            "avatar_url": resolved["avatar_url"],
+        }
+
+    def task_assignees(self) -> list[dict[str, Any]]:
+        """Cuentas activas con `tasks.view`, más los dueños (sin NexoBot).
+
+        Misma regla que `chat_participants`; el nombre sale de `names.resolve`
+        y la foto del perfil guardado. Ordenadas por nombre sin distinguir
+        mayúsculas y luego por Steam64.
+        """
+        owners = {
+            str(item).strip() for item in self.cfg.auth.owner_steam64 if str(item).strip()
+        }
+        dayz = self.dayz_names()
+        profiles = self.steam_profiles()
+        entries: dict[str, dict[str, Any]] = {}
+        try:
+            records = users.list_users(self.cfg.db_path)
+        except sqlite3.OperationalError:
+            records = []
+        for record in records:
+            steam64 = str(record.get("steam64") or "")
+            if not steam64 or record.get("disabled"):
+                continue
+            try:
+                grants = users.grants_of(self.cfg.db_path, steam64)
+            except sqlite3.OperationalError:
+                grants = frozenset()
+            if "tasks.view" not in grants and steam64 not in owners:
+                continue
+            entries[steam64] = self._task_assignee(steam64, dayz, profiles)
+        for owner in owners:
+            entries.setdefault(owner, self._task_assignee(owner, dayz, profiles))
+        return sorted(
+            entries.values(),
+            key=lambda item: (str(item["name"]).lower(), str(item["steam64"])),
+        )
+
     # -- regla de conflicto (§10) ----------------------------------------
     def _perms_of(self, steam64: str) -> frozenset[str]:
         try:

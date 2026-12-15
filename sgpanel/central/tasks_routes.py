@@ -4,13 +4,13 @@ Solo existen en modo central: en standalone y en el agente no se montan.
 
 - Todas cuelgan de `/api/servers/{server_id}/` y resuelven el servidor con
   `_server_or_404`; una tarea o un adjunto de otro servidor es un 404.
-- Leer exige `tasks.view`; crear, editar, mover, comentar y adjuntar exigen
-  `tasks.edit`. Borrar una tarea o un comentario exige ser su autor o dueño
-  (la tarea además exige `tasks.edit`).
-- Todo `POST` exige CSRF y lo que crea, edita, mueve o borra deja su evento en
-  la auditoría `log_v3`.
+- Leer exige `tasks.view`; crear, editar, mover, asignar, comentar y adjuntar
+  exigen `tasks.edit`. Borrar una tarea o un comentario exige ser su autor o
+  dueño (la tarea además exige `tasks.edit`).
+- Todo `POST` exige CSRF y lo que crea, edita, asigna, mueve o borra deja su
+  evento en la auditoría `log_v3`.
 - El límite de 20 escrituras por minuto y usuario es sobre crear, editar,
-  mover y comentar; la respuesta es 429.
+  asignar, mover y comentar; la respuesta es 429.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from .. import audit
+from .. import audit, names
 from ..deps import (
     Principal,
     form_or_json,
@@ -36,6 +36,7 @@ from .tasks import (
     LABELS,
     TaskStore,
     TaskValidationError,
+    validate_assignee,
     validate_attachments,
     validate_body,
     validate_column,
@@ -78,6 +79,45 @@ def _unprocessable(exc: TaskValidationError) -> HTTPException:
     return HTTPException(422, str(exc))
 
 
+def _people(
+    request: Request,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+    """Lista de asignables, directorio de nombres/fotos y conjunto de Steam64.
+
+    El directorio incluye perfiles no asignables (p. ej. quien perdió el
+    acceso) para que su nombre y foto se sigan resolviendo al leer.
+    """
+    central = _central(request)
+    assignees = central.task_assignees()
+    dayz = central.dayz_names()
+    profiles = central.steam_profiles()
+    directory: dict[str, dict[str, Any]] = {}
+    for steam64, profile in profiles.items():
+        resolved = names.resolve(
+            dayz.get(steam64),
+            profile.get("name", ""),
+            profile.get("avatar_url", ""),
+        )
+        directory[steam64] = {
+            "steam64": steam64,
+            "name": resolved["name"] or steam64,
+            "avatar_url": resolved["avatar_url"],
+        }
+    for steam64 in dayz:
+        if steam64 in directory:
+            continue
+        resolved = names.resolve(dayz.get(steam64), "")
+        directory[steam64] = {
+            "steam64": steam64,
+            "name": resolved["name"] or steam64,
+            "avatar_url": resolved["avatar_url"],
+        }
+    for item in assignees:
+        directory[item["steam64"]] = dict(item)
+    assignables = {str(item["steam64"]) for item in assignees}
+    return assignees, directory, assignables
+
+
 def _check_rate(request: Request, principal: Principal, moment: float) -> None:
     if not _store(request).allow_write(_account(principal), moment):
         raise HTTPException(429, "demasiadas escrituras (20 por minuto)")
@@ -116,15 +156,33 @@ def _audit(
 async def api_tasks_list(
     server_id: str,
     request: Request,
+    assignee: str | None = None,
     principal: Principal = Depends(require_perm(VIEW_PERM)),
 ) -> JSONResponse:
-    """Tablero del servidor: columnas, etiquetas y todas sus tareas ordenadas."""
+    """Tablero del servidor: columnas, etiquetas, asignables y tareas ordenadas."""
     server = _server_or_404(request, server_id)
-    tasks = _store(request).list_tasks(server.id, _viewer(principal))
+    if assignee is not None:
+        if assignee == "none":
+            filter_value: str | None = "none"
+        elif assignee == "me":
+            filter_value = _account(principal)
+        else:
+            raise HTTPException(400, "filtro assignee inválido")
+    else:
+        filter_value = None
+    assignees, directory, assignables = _people(request)
+    tasks = _store(request).list_tasks(
+        server.id,
+        _viewer(principal),
+        assignee=filter_value,
+        directory=directory,
+        assignables=assignables,
+    )
     return JSONResponse(
         {
             "columns": [{"id": item_id, "label": label} for item_id, label in COLUMNS],
             "labels": [{"id": item_id, "label": label} for item_id, label in LABELS],
+            "assignees": assignees,
             "tasks": tasks,
         }
     )
@@ -164,7 +222,14 @@ async def api_task_detail(
 ) -> JSONResponse:
     """Tarea y sus comentarios, del más antiguo al más nuevo."""
     server = _server_or_404(request, server_id)
-    detail = _store(request).task_detail(server.id, task_id, _viewer(principal))
+    _, directory, assignables = _people(request)
+    detail = _store(request).task_detail(
+        server.id,
+        task_id,
+        _viewer(principal),
+        directory=directory,
+        assignables=assignables,
+    )
     if detail is None:
         raise HTTPException(404, "tarea no encontrada")
     return JSONResponse(detail)
@@ -183,11 +248,17 @@ async def api_task_create(
     require_csrf(request)
     server = _server_or_404(request, server_id)
     body = await form_or_json(request)
+    _, directory, assignables = _people(request)
     try:
         title = validate_title(body.get("title"))
         description = validate_body(body.get("body"))
         label = validate_label(body.get("label"))
         column = validate_column(body.get("column"), default="pendiente")
+        assignee = (
+            validate_assignee(body.get("assignee"), assignables=assignables)
+            if "assignee" in body
+            else ""
+        )
     except TaskValidationError as exc:
         raise _unprocessable(exc) from None
     moment = now(request)
@@ -199,18 +270,24 @@ async def api_task_create(
         body=description,
         label=label,
         column=column,
+        assignee=assignee,
+        assignables=assignables,
         author=account,
         author_name=_author_name(principal, account),
         viewer=_viewer(principal),
+        directory=directory,
         at=moment,
     )
+    detail = f"task_id={task['id']} column={task['column']}"
+    if task["assignee"] is not None:
+        detail += f" assignee={task['assignee']['steam64']}"
     _audit(
         request,
         principal,
         server.id,
         "task_create",
         target=str(task["id"]),
-        detail=f"task_id={task['id']} column={task['column']}",
+        detail=detail,
         moment=moment,
     )
     return JSONResponse(task, status_code=201)
@@ -223,13 +300,22 @@ async def api_task_update(
     request: Request,
     principal: Principal = Depends(require_perm(EDIT_PERM)),
 ) -> JSONResponse:
-    """Edita cualquiera de `title`, `body` o `label`."""
+    """Edita cualquiera de `title`, `body`, `label` o `assignee`."""
     require_csrf(request)
     server = _server_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
-    if store.get_task(server.id, task_id, _viewer(principal)) is None:
+    _, directory, assignables = _people(request)
+    existing = store.get_task(
+        server.id,
+        task_id,
+        _viewer(principal),
+        directory=directory,
+        assignables=assignables,
+    )
+    if existing is None:
         raise HTTPException(404, "tarea no encontrada")
+    old_assignee = existing["assignee"]["steam64"] if existing["assignee"] else ""
     changes: dict[str, Any] = {}
     try:
         if "title" in body:
@@ -238,17 +324,28 @@ async def api_task_update(
             changes["body"] = validate_body(body.get("body"))
         if "label" in body:
             changes["label"] = validate_label(body.get("label"))
+        if "assignee" in body:
+            changes["assignee"] = validate_assignee(
+                body.get("assignee"),
+                current=old_assignee,
+                assignables=assignables,
+            )
     except TaskValidationError as exc:
         raise _unprocessable(exc) from None
     moment = now(request)
     _check_rate(request, principal, moment)
-    task = store.update_task(
-        server.id,
-        task_id,
-        changes=changes,
-        viewer=_viewer(principal),
-        at=moment,
-    )
+    try:
+        task = store.update_task(
+            server.id,
+            task_id,
+            changes=changes,
+            assignables=assignables,
+            viewer=_viewer(principal),
+            directory=directory,
+            at=moment,
+        )
+    except TaskValidationError as exc:
+        raise _unprocessable(exc) from None
     if task is None:  # borrada entre la comprobación y la escritura
         raise HTTPException(404, "tarea no encontrada")
     _audit(
@@ -260,6 +357,79 @@ async def api_task_update(
         detail=f"task_id={task_id}",
         moment=moment,
     )
+    if "assignee" in body:
+        new_assignee = task["assignee"]["steam64"] if task["assignee"] else ""
+        if new_assignee != old_assignee:
+            _audit(
+                request,
+                principal,
+                server.id,
+                "task_assign",
+                target=str(task_id),
+                detail=f"task_id={task_id} assignee={new_assignee or 'none'}",
+                moment=moment,
+            )
+    return JSONResponse(task)
+
+
+@router.post(TASKS_BASE + "/{task_id}/assign")
+async def api_task_assign(
+    server_id: str,
+    task_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm(EDIT_PERM)),
+) -> JSONResponse:
+    """Asigna o desasigna la tarea (`assignee`: Steam64 o `null`)."""
+    require_csrf(request)
+    server = _server_or_404(request, server_id)
+    body = await form_or_json(request)
+    store = _store(request)
+    _, directory, assignables = _people(request)
+    existing = store.get_task(
+        server.id,
+        task_id,
+        _viewer(principal),
+        directory=directory,
+        assignables=assignables,
+    )
+    if existing is None:
+        raise HTTPException(404, "tarea no encontrada")
+    old_assignee = existing["assignee"]["steam64"] if existing["assignee"] else ""
+    try:
+        assignee = validate_assignee(
+            body.get("assignee"),
+            current=old_assignee,
+            assignables=assignables,
+        )
+    except TaskValidationError as exc:
+        raise _unprocessable(exc) from None
+    moment = now(request)
+    _check_rate(request, principal, moment)
+    try:
+        task = store.assign_task(
+            server.id,
+            task_id,
+            assignee=assignee,
+            assignables=assignables,
+            viewer=_viewer(principal),
+            directory=directory,
+            at=moment,
+        )
+    except TaskValidationError as exc:
+        raise _unprocessable(exc) from None
+    if task is None:
+        raise HTTPException(404, "tarea no encontrada")
+    new_assignee = task["assignee"]["steam64"] if task["assignee"] else ""
+    if new_assignee != old_assignee:
+        _audit(
+            request,
+            principal,
+            server.id,
+            "task_assign",
+            target=str(task_id),
+            detail=f"task_id={task_id} assignee={new_assignee or 'none'}",
+            moment=moment,
+        )
     return JSONResponse(task)
 
 
@@ -275,7 +445,17 @@ async def api_task_move(
     server = _server_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
-    if store.get_task(server.id, task_id, _viewer(principal)) is None:
+    _, directory, assignables = _people(request)
+    if (
+        store.get_task(
+            server.id,
+            task_id,
+            _viewer(principal),
+            directory=directory,
+            assignables=assignables,
+        )
+        is None
+    ):
         raise HTTPException(404, "tarea no encontrada")
     try:
         column = validate_column(body.get("column"))
@@ -287,7 +467,13 @@ async def api_task_move(
     ):
         raise HTTPException(422, "before_id inválido")
     if before_id is not None:
-        before_task = store.get_task(server.id, before_id, _viewer(principal))
+        before_task = store.get_task(
+            server.id,
+            before_id,
+            _viewer(principal),
+            directory=directory,
+            assignables=assignables,
+        )
         if before_task is None or before_task["column"] != column:
             raise HTTPException(422, "before_id no está en esa columna")
     moment = now(request)
@@ -299,6 +485,8 @@ async def api_task_move(
             column=column,
             before_id=before_id,
             viewer=_viewer(principal),
+            directory=directory,
+            assignables=assignables,
             at=moment,
         )
     except TaskValidationError as exc:

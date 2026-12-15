@@ -3,8 +3,9 @@
 Persistido en la base del central (`cfg.db_path`), con una tabla por concepto:
 
 - `tasks`: tareas de un servidor, con su columna fija, posición dentro de la
-  columna, etiqueta opcional y autor congelado al crear (`created_by` +
-  `created_by_name`, como en el chat);
+  columna, etiqueta opcional, asignado opcional (`assignee`, vacío = sin
+  asignar) y autor congelado al crear (`created_by` + `created_by_name`, como
+  en el chat);
 - `task_comments`: comentarios de cada tarea, con su autor congelado;
 - `task_attachments`: capturas (PNG, JPEG o WebP) como BLOB, colgando de un
   comentario y de su tarea para poder borrarlas en cascada.
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 import threading
 import time
 from collections import deque
@@ -74,11 +76,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     position        INTEGER NOT NULL DEFAULT 0,
     created_by      TEXT NOT NULL,
     created_by_name TEXT NOT NULL DEFAULT '',
+    assignee        TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_server
     ON tasks(server_id, column_id, position);
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee
+    ON tasks(server_id, assignee);
 
 CREATE TABLE IF NOT EXISTS task_comments (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,10 +115,19 @@ class TaskValidationError(ValueError):
 
 
 def init_db(db_path: str | Path) -> None:
-    """Crea las tablas de tareas. Idempotente (como `chat.init_db`)."""
+    """Crea las tablas de tareas. Idempotente (como `chat.init_db`).
+
+    En una base anterior a la asignación añade `tasks.assignee` antes de
+    ejecutar el esquema (que ya crea el índice sobre esa columna).
+    """
     audit.init_db(db_path)
     conn = audit.connect(db_path)
     try:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+        if columns and "assignee" not in columns:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT ''"
+            )
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
@@ -175,6 +189,32 @@ def validate_comment_text(value: Any) -> str:
     if len(text) > MAX_COMMENT_CHARS:
         raise TaskValidationError(f"el comentario supera {MAX_COMMENT_CHARS} caracteres")
     return text
+
+
+#: Steam64 de 17 dígitos ASCII (sin espacios ni dígitos de otros alfabetos).
+STEAM64_RE = re.compile(r"[0-9]{17}")
+
+
+def validate_assignee(
+    value: Any,
+    *,
+    current: str = "",
+    assignables: set[str] | frozenset[str] | None = None,
+) -> str:
+    """Asignado: `""`/`None` = sin asignar; si no, un Steam64 asignable.
+
+    Mantener el mismo asignado que ya tenía la tarea siempre vale, aunque esa
+    cuenta haya perdido el acceso.
+    """
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or STEAM64_RE.fullmatch(value) is None:
+        raise TaskValidationError("Steam64 inválido")
+    if current and value == current:
+        return current
+    if assignables is not None and value not in assignables:
+        raise TaskValidationError("No se puede asignar a esa cuenta")
+    return value
 
 
 def sniff_image(data: bytes) -> str | None:
@@ -241,7 +281,34 @@ def _can_delete(owner: Any, viewer: tuple[str, bool, bool] | None) -> bool:
     return bool(can_edit) and str(account) == str(owner)
 
 
-def _task(row: Any, comment_count: int, attachment_count: int, viewer: tuple[str, bool, bool] | None) -> dict[str, Any]:
+def _assignee(
+    raw: Any,
+    directory: dict[str, dict[str, Any]] | None,
+    assignables: set[str] | frozenset[str] | None,
+) -> dict[str, Any] | None:
+    steam64 = str(raw or "")
+    if not steam64:
+        return None
+    info = (directory or {}).get(steam64) or {}
+    assignable = assignables is None or steam64 in assignables
+    if assignables is None and directory is not None:
+        assignable = steam64 in directory
+    return {
+        "steam64": steam64,
+        "name": str(info.get("name") or steam64),
+        "avatar_url": str(info.get("avatar_url") or ""),
+        "assignable": bool(assignable),
+    }
+
+
+def _task(
+    row: Any,
+    comment_count: int,
+    attachment_count: int,
+    viewer: tuple[str, bool, bool] | None,
+    directory: dict[str, dict[str, Any]] | None = None,
+    assignables: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     return {
         "id": int(row["id"]),
         "title": str(row["title"]),
@@ -249,6 +316,7 @@ def _task(row: Any, comment_count: int, attachment_count: int, viewer: tuple[str
         "label": row["label"],
         "column": str(row["column_id"]),
         "position": int(row["position"]),
+        "assignee": _assignee(row["assignee"], directory, assignables),
         "created_by": {
             "steam64": str(row["created_by"]),
             "name": str(row["created_by_name"] or ""),
@@ -286,7 +354,7 @@ def _comment(row: Any, attachments: list[dict[str, Any]], viewer: tuple[str, boo
 
 _TASK_SELECT = """
 SELECT t.id, t.title, t.body, t.label, t.column_id, t.position,
-       t.created_by, t.created_by_name, t.created_at, t.updated_at,
+       t.assignee, t.created_by, t.created_by_name, t.created_at, t.updated_at,
        (SELECT COUNT(*) FROM task_comments c WHERE c.task_id = t.id) AS comment_count,
        (SELECT COUNT(*) FROM task_attachments a WHERE a.task_id = t.id) AS attachment_count
 FROM tasks t
@@ -321,23 +389,55 @@ class TaskStore:
     # -- lectura ----------------------------------------------------------
 
     def list_tasks(
-        self, server_id: str, viewer: tuple[str, bool, bool] | None = None
+        self,
+        server_id: str,
+        viewer: tuple[str, bool, bool] | None = None,
+        *,
+        assignee: str | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
+        assignables: set[str] | frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Todas las tareas del servidor, ordenadas por columna y `position`."""
+        """Tareas del servidor, ordenadas por columna y `position`.
+
+        `assignee="none"` filtra las sin asignar; cualquier otro valor filtra
+        por ese Steam64; `None` las devuelve todas.
+        """
+        clauses = ["t.server_id = ?"]
+        params: list[Any] = [str(server_id)]
+        if assignee is not None:
+            if assignee == "none":
+                clauses.append("t.assignee = ''")
+            else:
+                clauses.append("t.assignee = ?")
+                params.append(str(assignee))
         conn = audit.connect(self.db_path)
         try:
             rows = conn.execute(
-                _TASK_SELECT + " WHERE t.server_id = ? " + _TASK_ORDER, (str(server_id),)
+                _TASK_SELECT + " WHERE " + " AND ".join(clauses) + " " + _TASK_ORDER,
+                tuple(params),
             ).fetchall()
         finally:
             conn.close()
         return [
-            _task(row, row["comment_count"], row["attachment_count"], viewer)
+            _task(
+                row,
+                row["comment_count"],
+                row["attachment_count"],
+                viewer,
+                directory,
+                assignables,
+            )
             for row in rows
         ]
 
     def get_task(
-        self, server_id: str, task_id: int, viewer: tuple[str, bool, bool] | None = None
+        self,
+        server_id: str,
+        task_id: int,
+        viewer: tuple[str, bool, bool] | None = None,
+        *,
+        directory: dict[str, dict[str, Any]] | None = None,
+        assignables: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any] | None:
         rid = _record_id(task_id)
         if rid is None:
@@ -352,10 +452,23 @@ class TaskStore:
             conn.close()
         if row is None:
             return None
-        return _task(row, row["comment_count"], row["attachment_count"], viewer)
+        return _task(
+            row,
+            row["comment_count"],
+            row["attachment_count"],
+            viewer,
+            directory,
+            assignables,
+        )
 
     def task_detail(
-        self, server_id: str, task_id: int, viewer: tuple[str, bool, bool] | None = None
+        self,
+        server_id: str,
+        task_id: int,
+        viewer: tuple[str, bool, bool] | None = None,
+        *,
+        directory: dict[str, dict[str, Any]] | None = None,
+        assignables: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any] | None:
         """`{"task": Task, "comments": [Comment…]}` con comentarios por antigüedad."""
         rid = _record_id(task_id)
@@ -369,7 +482,14 @@ class TaskStore:
             ).fetchone()
             if row is None:
                 return None
-            task = _task(row, row["comment_count"], row["attachment_count"], viewer)
+            task = _task(
+                row,
+                row["comment_count"],
+                row["attachment_count"],
+                viewer,
+                directory,
+                assignables,
+            )
             comment_rows = conn.execute(
                 "SELECT id, author, author_name, text, created_at "
                 "FROM task_comments WHERE task_id = ? ORDER BY created_at ASC, id ASC",
@@ -467,9 +587,12 @@ class TaskStore:
         body: Any = "",
         label: Any = None,
         column: Any = None,
+        assignee: Any = "",
+        assignables: set[str] | frozenset[str] | None = None,
         author: str,
         author_name: str = "",
-        viewer: tuple[str, bool] | None = None,
+        viewer: tuple[str, bool, bool] | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
     ) -> dict[str, Any]:
         """Crea una tarea al final de su columna (por defecto `pendiente`)."""
@@ -477,6 +600,7 @@ class TaskStore:
         clean_body = validate_body(body)
         clean_label = validate_label(label)
         clean_column = validate_column(column, default="pendiente")
+        clean_assignee = validate_assignee(assignee, assignables=assignables)
         stamp = self._stamp(at)
         conn = audit.connect(self.db_path)
         try:
@@ -489,8 +613,8 @@ class TaskStore:
             position = int(row["next"] if row is not None else 0)
             cursor = conn.execute(
                 "INSERT INTO tasks (server_id, title, body, label, column_id, position, "
-                "created_by, created_by_name, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "assignee, created_by, created_by_name, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(server_id),
                     clean_title,
@@ -498,6 +622,7 @@ class TaskStore:
                     clean_label,
                     clean_column,
                     position,
+                    clean_assignee,
                     str(author),
                     str(author_name or ""),
                     stamp,
@@ -511,7 +636,13 @@ class TaskStore:
             raise
         finally:
             conn.close()
-        created = self.get_task(server_id, task_id, viewer)
+        created = self.get_task(
+            server_id,
+            task_id,
+            viewer,
+            directory=directory,
+            assignables=assignables,
+        )
         assert created is not None  # recién insertada
         return created
 
@@ -521,10 +652,12 @@ class TaskStore:
         task_id: int,
         *,
         changes: dict[str, Any],
+        assignables: set[str] | frozenset[str] | None = None,
         viewer: tuple[str, bool, bool] | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
-        """Edita título, descripción y/o etiqueta. `None` si la tarea no es de ahí."""
+        """Edita título, descripción, etiqueta y/o asignado; `None` si no es de ahí."""
         clean: dict[str, Any] = {}
         if "title" in changes:
             clean["title"] = validate_title(changes.get("title"))
@@ -532,6 +665,14 @@ class TaskStore:
             clean["body"] = validate_body(changes.get("body"))
         if "label" in changes:
             clean["label"] = validate_label(changes.get("label"))
+        if "assignee" in changes:
+            # El formato se valida antes de abrir la transacción; la regla de
+            # «mantener el actual» necesita leer la fila dentro de ella.
+            value = changes.get("assignee")
+            if value not in (None, "") and (
+                not isinstance(value, str) or STEAM64_RE.fullmatch(value) is None
+            ):
+                raise TaskValidationError("Steam64 inválido")
         rid = _record_id(task_id)
         if rid is None:
             return None
@@ -539,12 +680,18 @@ class TaskStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id FROM tasks WHERE server_id = ? AND id = ?",
+                "SELECT id, assignee FROM tasks WHERE server_id = ? AND id = ?",
                 (str(server_id), rid),
             ).fetchone()
             if row is None:
                 conn.rollback()
                 return None
+            if "assignee" in changes:
+                clean["assignee"] = validate_assignee(
+                    changes.get("assignee"),
+                    current=str(row["assignee"] or ""),
+                    assignables=assignables,
+                )
             if clean:
                 assignments = ", ".join(f"{name} = ?" for name in clean)
                 params = [clean[name] for name in clean]
@@ -560,7 +707,70 @@ class TaskStore:
             raise
         finally:
             conn.close()
-        return self.get_task(server_id, rid, viewer)
+        return self.get_task(
+            server_id,
+            rid,
+            viewer,
+            directory=directory,
+            assignables=assignables,
+        )
+
+    def assign_task(
+        self,
+        server_id: str,
+        task_id: int,
+        *,
+        assignee: Any,
+        assignables: set[str] | frozenset[str] | None = None,
+        viewer: tuple[str, bool, bool] | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
+        at: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Asigna o desasigna una tarea; `None` si la tarea no es del servidor."""
+        value = assignee
+        if value not in (None, "") and (
+            not isinstance(value, str) or STEAM64_RE.fullmatch(value) is None
+        ):
+            raise TaskValidationError("Steam64 inválido")
+        stamp = self._stamp(at)
+        rid = _record_id(task_id)
+        if rid is None:
+            return None
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, assignee FROM tasks WHERE server_id = ? AND id = ?",
+                (str(server_id), rid),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            current = str(row["assignee"] or "")
+            clean = validate_assignee(
+                value,
+                current=current,
+                assignables=assignables,
+            )
+            if clean != current:
+                conn.execute(
+                    "UPDATE tasks SET assignee = ?, updated_at = ? "
+                    "WHERE id = ? AND server_id = ?",
+                    (clean, stamp, rid, str(server_id)),
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_task(
+            server_id,
+            rid,
+            viewer,
+            directory=directory,
+            assignables=assignables,
+        )
 
     def move_task(
         self,
@@ -570,6 +780,8 @@ class TaskStore:
         column: Any,
         before_id: Any = None,
         viewer: tuple[str, bool, bool] | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
+        assignables: set[str] | frozenset[str] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
         """Mueve la tarea a `column` antes de `before_id` (o al final si `None`)."""
@@ -631,7 +843,13 @@ class TaskStore:
             raise
         finally:
             conn.close()
-        return self.get_task(server_id, rid, viewer)
+        return self.get_task(
+            server_id,
+            rid,
+            viewer,
+            directory=directory,
+            assignables=assignables,
+        )
 
     def delete_task(self, server_id: str, task_id: int) -> bool:
         """Borra la tarea, sus comentarios y sus adjuntos en una transacción."""

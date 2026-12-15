@@ -53,6 +53,9 @@ DEFAULT_CFTOOLS_SECRET_ENV = "SGPANEL_CFTOOLS_SECRET"
 #: `client_id` es de una app pública de Twitch y la clave es la de Fernet.
 DEFAULT_CHATTY_CLIENT_ID_ENV = "SGPANEL_TWITCH_CLIENT_ID"
 DEFAULT_CHATTY_KEY_ENV = "SGPANEL_CHATTY_KEY"
+#: Client ID de la app pública del proyecto (no es secreto). Lo usan las cuentas
+#: de Chatty si la variable `client_id_env` está vacía; `""` = sin defecto.
+DEFAULT_TWITCH_CLIENT_ID = ""
 #: Scopes del device flow (§4.A, `[EXACT]`), en este orden.
 CHATTY_SCOPES: tuple[str, ...] = (
     "moderator:read:chatters",
@@ -136,8 +139,10 @@ class ChattyConfig:
 
     Las credenciales **no** están aquí: solo el nombre de la variable del Client
     ID (app pública de Twitch) y el de la clave Fernet con la que se cifran los
-    tokens en la base. Sin las dos, las cuentas están desactivadas y todo
-    funciona en modo IRC anónimo.
+    tokens en la base. Si la variable del Client ID falta se usa
+    `DEFAULT_TWITCH_CLIENT_ID`; si falta la clave se genera en `chatty.key`
+    junto a la base. Sin Client ID (variable y defecto vacíos) las cuentas
+    están desactivadas y todo funciona en modo IRC anónimo.
     """
 
     enabled: bool = False

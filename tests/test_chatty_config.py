@@ -79,7 +79,8 @@ def _accounts(tmp_path: Path, env: dict[str, str]) -> ChattyAccounts:
 
 
 def test_sin_variables_las_cuentas_estan_apagadas(tmp_path: Path):
-    accounts = _accounts(tmp_path, {})
+    cfg, spec = _spec(tmp_path, {"enabled": True})
+    accounts = ChattyAccounts(cfg.db_path, spec.chatty, env={}, default_client_id="")
     assert accounts.enabled is False
     assert accounts.capabilities() == {
         "accounts": False,
@@ -87,13 +88,17 @@ def test_sin_variables_las_cuentas_estan_apagadas(tmp_path: Path):
         "helix_chatters": False,
         "live": False,
     }
+    # Sin Client ID (variable y defecto vacíos) no se genera clave: faltan las dos.
     assert accounts.missing_env() == ["SGPANEL_TWITCH_CLIENT_ID", "SGPANEL_CHATTY_KEY"]
+    assert not (cfg.db_path.parent / "chatty.key").exists()
 
 
 def test_solo_client_id_no_basta(tmp_path: Path):
     accounts = _accounts(tmp_path, {"SGPANEL_TWITCH_CLIENT_ID": "abc"})
-    assert accounts.enabled is False
-    assert accounts.missing_env() == ["SGPANEL_CHATTY_KEY"]
+    # Con Client ID y la clave generada en `chatty.key`, las cuentas se activan.
+    assert accounts.enabled is True
+    assert accounts.missing_env() == []
+    assert (tmp_path / "data" / "chatty.key").is_file()
 
 
 def test_clave_fernet_invalida_apaga_las_cuentas_sin_echar_el_valor(tmp_path: Path):

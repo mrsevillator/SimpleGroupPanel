@@ -409,10 +409,13 @@ def test_el_refresco_guarda_los_scopes_aunque_lleguen_en_array(tmp_path: Path):
 def test_ruta_device_sin_clave_da_503_y_solo_nombra_la_variable(tmp_path: Path):
     cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
     with central_client(cfg, principal(owner=True)) as client:
-        client.app.state.central.chatty_accounts.reconfigure(env={})
+        client.app.state.central.chatty_accounts.reconfigure(
+            env={"SGPANEL_TWITCH_CLIENT_ID": "cid", "SGPANEL_CHATTY_KEY": "no-es-una-clave"}
+        )
         response = post(client, "/api/chatty/accounts/device", {})
         assert response.status_code == 503
         assert "SGPANEL_CHATTY_KEY" in response.json()["error"]
+        assert "no-es-una-clave" not in response.text
         accounts = client.get("/api/chatty/accounts").json()
         assert accounts["accounts"] == []
         assert accounts["capabilities"]["accounts"] is False

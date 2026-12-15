@@ -1,11 +1,13 @@
 """Cuentas de Twitch del panel: device flow desde la web y tokens cifrados.
 
-PLAN-FINAL §4.A. El dueño registra **una vez** una app **pública** de Twitch
-(sin client secret) y pone su Client ID en la variable de entorno que nombra
-`[central.chatty] client_id_env` (`SGPANEL_TWITCH_CLIENT_ID`). Los tokens se
-guardan cifrados con `cryptography.fernet.Fernet` y la clave de `key_env`
-(`SGPANEL_CHATTY_KEY`). Si falta cualquiera de las dos, las cuentas están
-desactivadas (`capabilities.accounts = false`) y Chatty sigue en IRC anónimo.
+PLAN-FINAL §4.A. El Client ID de la app **pública** de Twitch (sin client
+secret) sale de la variable de entorno que nombra `[central.chatty]
+client_id_env` (`SGPANEL_TWITCH_CLIENT_ID`) o, si está vacía, de
+`DEFAULT_TWITCH_CLIENT_ID`. Los tokens se guardan cifrados con
+`cryptography.fernet.Fernet` y la clave de `key_env` (`SGPANEL_CHATTY_KEY`) o,
+si falta, la de `chatty.key` junto a la base (se genera si no existe). Si no hay
+Client ID, las cuentas están desactivadas (`capabilities.accounts = false`) y
+Chatty sigue en IRC anónimo.
 
 Flujo (Device Code Grant Flow, sin URL de retorno pública):
 
@@ -47,7 +49,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .. import audit
 from .chatty import ChattyStore
-from .config import CHATTY_SCOPES, ChattyConfig
+from .config import CHATTY_SCOPES, DEFAULT_TWITCH_CLIENT_ID, ChattyConfig
 
 logger = logging.getLogger("sgpanel.chatty")
 
@@ -225,12 +227,103 @@ class SecretBox:
             ) from exc
 
 
-def load_secret_box(config: ChattyConfig, env: Mapping[str, str]) -> SecretBox | None:
-    """El `SecretBox` del proceso, o None si no hay clave (cuentas desactivadas)."""
-    key = str(env.get(config.key_env, "") or "").strip()
+#: Fichero donde se genera la clave Fernet si no hay variable de entorno.
+CHATTY_KEY_FILE = "chatty.key"
+
+
+def _read_key_file(path: Path) -> str:
+    """Contenido de `chatty.key`, sin contenido vacío; nunca refleja el valor."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SecretKeyError(
+            f"no se pudo leer el fichero de clave de Chatty {path} ({type(exc).__name__})"
+        ) from None
+    try:
+        key = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        key = ""
     if not key:
+        raise SecretKeyError(
+            f"el fichero de clave de Chatty {path} no contiene una clave Fernet válida"
+        )
+    return key
+
+
+def _write_key_file(path: Path, key: str) -> bool:
+    """Crea `chatty.key` completo de una vez (modo 0600) sin pisar nunca uno existente.
+
+    Se escribe en un `.tmp` y se publica con `os.link`, que falla si el destino
+    ya existe: si otro proceso lo creó entre medias, gana el suyo (devuelve
+    False) y sus tokens siguen descifrándose. `os.replace` lo habría pisado.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write((key + "\n").encode("ascii"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return False
+            return True
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError as exc:
+        raise SecretKeyError(
+            f"no se pudo crear el fichero de clave de Chatty {path} ({type(exc).__name__})"
+        ) from None
+
+
+def load_secret_box(
+    config: ChattyConfig,
+    env: Mapping[str, str],
+    db_path: str | Path | None = None,
+    *,
+    generate: bool = True,
+) -> SecretBox | None:
+    """El `SecretBox` del proceso, o None si no hay clave (cuentas desactivadas).
+
+    La variable de `key_env` manda si tiene valor; una variable con valor
+    inválido es `SecretKeyError` y **nunca** cae al fichero. Sin variable se usa
+    `chatty.key` junto a la base: si existe se lee (inválido = error sin
+    sobrescribir); si no existe y `generate`, se genera sin pisar nunca otro.
+    """
+    raw = env.get(config.key_env, "")
+    key = str(raw or "").strip()
+    if key:
+        return SecretBox(key)
+    if db_path is None:
         return None
-    return SecretBox(key)
+    path = Path(db_path).parent / CHATTY_KEY_FILE
+    if path.exists():
+        file_key = _read_key_file(path)
+        try:
+            return SecretBox(file_key)
+        except SecretKeyError:
+            raise SecretKeyError(
+                f"el fichero de clave de Chatty {path} no contiene una clave Fernet válida"
+            ) from None
+    if not generate:
+        return None
+    from cryptography.fernet import Fernet
+
+    generated = Fernet.generate_key().decode("ascii")
+    if not _write_key_file(path, generated):
+        # Otro proceso lo creó a la vez: se usa el suyo.
+        return SecretBox(_read_key_file(path))
+    logger.warning(
+        "Chatty: generada clave de Chatty en %s; guárdala en copia de seguridad junto a la base",
+        path,
+    )
+    return SecretBox(generated)
 
 
 # -- cliente de Twitch ------------------------------------------------------
@@ -440,6 +533,7 @@ class ChattyAccounts:
         env: Mapping[str, str] | None = None,
         http: Any | None = None,
         clock: Callable[[], float] | None = None,
+        default_client_id: str | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.config = config
@@ -447,6 +541,9 @@ class ChattyAccounts:
         self._env = env
         self._http = http
         self._clock = clock if clock is not None else time.time
+        self._default_client_id = (
+            DEFAULT_TWITCH_CLIENT_ID if default_client_id is None else str(default_client_id)
+        )
         self._lock = threading.RLock()
         self._flows: dict[str, dict[str, Any]] = {}
         # Un lock por cuenta: el refresco y el borrado de la misma fila no
@@ -471,14 +568,25 @@ class ChattyAccounts:
     def _env_map(self) -> Mapping[str, str]:
         return self._env if self._env is not None else os.environ
 
+    def _resolve_client_id(self, env: Mapping[str, str]) -> str:
+        """Variable de `client_id_env` si tiene valor; si no, el defecto inyectable."""
+        value = str(env.get(self.config.client_id_env, "") or "").strip()
+        if value:
+            return value
+        return str(self._default_client_id or "").strip()
+
     def _build(self) -> None:
         env = self._env_map()
-        client_id = str(env.get(self.config.client_id_env, "") or "").strip()
+        client_id = self._resolve_client_id(env)
+        self._client = None
         try:
-            self._box = load_secret_box(self.config, env)
+            # La clave solo se genera si va a servir: Chatty activado y con Client ID.
+            self._box = load_secret_box(
+                self.config, env, self.db_path, generate=bool(self.config.enabled and client_id)
+            )
             self._box_error = ""
         except SecretKeyError as exc:
-            # Nunca el valor: solo que la variable no sirve.
+            # Nunca el valor: solo que la variable o el fichero no sirven.
             self._box = None
             self._box_error = str(exc)
         if client_id and self._box is not None:
@@ -558,7 +666,7 @@ class ChattyAccounts:
         """Qué variable falta (solo nombres; la UI lo explica, nunca el valor)."""
         env = self._env_map()
         missing: list[str] = []
-        if not str(env.get(self.config.client_id_env, "") or "").strip():
+        if not self._resolve_client_id(env):
             missing.append(self.config.client_id_env)
         if self._box is None:
             missing.append(self.config.key_env)

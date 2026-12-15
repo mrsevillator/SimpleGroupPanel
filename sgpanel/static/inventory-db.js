@@ -259,12 +259,38 @@
     const strip = el("div", parent ? "sockets" : "board");
     strip.setAttribute("role", "group");
     strip.setAttribute("aria-label", parent ? "Accesorios de " + nameOf(parent) : "Ranuras de equipo");
+    const vacant = [];
     for (const key of keys) {
       const item = items.find(obj => slotOf(obj) === key.toLowerCase() && remaining.has(obj));
+      if (parent && !item) {
+        vacant.push(key);
+        continue;
+      }
       remaining.delete(item);
       strip.append(socket(key, item, partial, parent));
     }
     for (const item of remaining) strip.append(socket(item.at.slot || "Sin ranura", item, partial, parent));
+    if (vacant.length) {
+      const count = vacant.length;
+      const noun = count === 1 ? "hueco" : "huecos";
+      const status = partial ? "sin confirmar" : (count === 1 ? "libre" : "libres");
+      const label = `${count} ${noun} ${status}`;
+      const owner = " en " + nameOf(parent);
+      const toggle = button("show-vacant", "+" + label + owner);
+      const mark = svg("svg", { class: "invdb-icon", "aria-hidden": true, viewBox: "0 0 18 18" });
+      mark.append(svg("path", { d: "M7 4l5 5-5 5" }));
+      const text = el("span", null, "+" + label);
+      toggle.append(mark, text);
+      const group = el("div", "vacancies");
+      for (const key of vacant) group.append(socket(key, null, partial, parent));
+      fold(group, toggle, true);
+      toggle.onclick = () => {
+        fold(group, toggle, !group.hidden);
+        text.textContent = group.hidden ? "+" + label : label;
+        toggle.setAttribute("aria-label", text.textContent + owner);
+      };
+      strip.append(toggle, group);
+    }
     return strip;
   }
 
@@ -511,6 +537,10 @@
     dialog.append(bar, win.panel);
     dialog.addEventListener("focusin", () => bringForward(win));
     dialog.addEventListener("pointerdown", () => bringForward(win));
+    dialog.addEventListener("click", event => {
+      // Al desplegar los huecos puede crecer tanto el ancho como el alto.
+      if (event.target.closest(".invdb-show-vacant")) position(win);
+    });
     let offset;
     bar.onpointerdown = event => {
       if (mobile.matches || event.button !== 0 || event.target.closest("button")) return;
@@ -674,14 +704,17 @@
       if (!control || !wrapper.contains(control)) return null;
       const owner = control.closest(".invdb-window");
       return { owner: owner?.dataset.window, id: control.dataset.id, cls: control.classList[0],
+        hands: !!control.closest(".invdb-hands"),
         pack: control.closest(".invdb-pack")?.dataset.pack, slot: control.closest(".invdb-socket")?.dataset.slot };
     }
     function restore(ref) {
       if (!ref) return;
       const scope = ref.owner ? windows.get(ref.owner)?.element : main;
       const candidates = scope?.querySelectorAll("." + CSS.escape(ref.cls)) || [];
-      let control = [...candidates].find(el => el.dataset.id === ref.id &&
+      let control = [...candidates].find(el => el.dataset.id === ref.id && !!el.closest(".invdb-hands") === ref.hands &&
         el.closest(".invdb-pack")?.dataset.pack === ref.pack && el.closest(".invdb-socket")?.dataset.slot === ref.slot);
+      const hiddenGroup = control?.closest(".invdb-vacancies[hidden]");
+      if (hiddenGroup) control = hiddenGroup.previousElementSibling;
       if (ref.pack && (!control || control.closest(".invdb-pack[hidden]"))) {
         control = body.querySelector('.invdb-board [data-id="' + CSS.escape(ref.pack) + '"]');
       }
@@ -723,7 +756,7 @@
       win.opener = target(control);
       bringForward(win);
       main.inert = mobile.matches;
-      const first = win.panel.querySelector(".invdb-tile, .invdb-equipped, .invdb-entry");
+      const first = win.panel.querySelector(".invdb-tile, .invdb-equipped, .invdb-entry, .invdb-show-vacant");
       (first || win.element).focus({ preventScroll: true });
     }
 
@@ -737,13 +770,17 @@
       section.scrollIntoView({ block: "nearest" });
       inlineOrigin = keyboard ? id : null;
       if (keyboard) {
-        const first = section.querySelector("button[data-id], .invdb-vacant") || section.querySelector(".invdb-fold");
+        const first = section.querySelector("button[data-id], .invdb-show-vacant") || section.querySelector(".invdb-fold");
         first.focus({ preventScroll: true });
         first.scrollIntoView({ block: "nearest" });
       }
     }
     function activate(event) {
       if (event.repeat) return;
+      if (event.type === "click" && event.target.closest(".invdb-show-vacant")) {
+        tips.hide();
+        return;
+      }
       const dismiss = event.target.closest(".invdb-fold");
       if (dismiss && event.type === "click") {
         const section = dismiss.closest(".invdb-pack");

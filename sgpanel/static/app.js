@@ -144,6 +144,7 @@ function selectServer(id) {
   state.data = state.health = state.bans = state.bansRcon = state.selected = null;
   clearProfiles(document);
   resetServerViews();
+  clearOwnPicker();
   put($("#self-updated"), "");
   put($("#self-mount"), "");
   syncGroupsTab();
@@ -1746,38 +1747,97 @@ function emptyProfile(account) {
     ${steamProfileLink(account.steam64, "card-steam:" + account.steam64)}${shortcut}</div><div class="cf-status" role="status"></div>` +
     (shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : "");
 }
+const ownSelections = new Map();
+let pendingOwnChange = null;
+function cancelOwnChange() {
+  clearTimeout(pendingOwnChange?.timer);
+  pendingOwnChange = null;
+}
+function clearOwnPicker() {
+  cancelOwnChange();
+  $("#self-picker").hidden = true;
+  const select = $("#self-select");
+  select.onchange = null;
+  put(select, "");
+  put($("#self-avatar"), "");
+  $("#self-status").textContent = "";
+}
+function ownAccountName({ steam64, player, hidden }) {
+  return (!hidden && (player?.name || player?.dayz_name)) || steam64;
+}
+function renderOwnAccount(account) {
+  const mount = $("#self-mount");
+  const available = !account.hidden && (!account.alt || account.player);
+  // Solo cambia la estructura al cambiar de cuenta o perder/recuperar acceso a la ficha.
+  const sections = available ? '<div class="profile-cftools"></div><div class="profile-inventory"></div>' : "";
+  const layout = `<article class="self-account" data-steam="${esc(account.steam64)}"><div class="profile-overview"></div>${sections}</article>`;
+  if (mount.renderedHTML !== layout) clearProfiles(mount);
+  put(mount, layout);
+  const overview = mount.querySelector(".profile-overview");
+  if (account.player && !account.hidden) renderProfile(overview, account.player, account);
+  else put(overview, emptyProfile(account));
+  if (!available) return;
+  mountCftools(mount.querySelector(".profile-cftools"), overview, account.steam64);
+  // Para la misma cuenta, mountLoadout reutiliza el inventario y lo relee cuando procede.
+  mountLoadout(mount.querySelector(".profile-inventory"), account.steam64);
+}
 function renderOwnSnapshot(data) {
-  if (data.server_id !== server.id || data.steam64 !== state.me.steam64 || !data.accounts?.length) {
+  const primary = data.accounts?.find((account) => !account.alt);
+  if (data.server_id !== server.id || data.steam64 !== state.me.steam64 || !primary) {
     throw new Error("La foto no corresponde a esta cuenta y servidor.");
   }
   rememberOwnName(data);
   put($("#self-updated"), esc(server.name || server.id) + (data.updated_at ? " · Foto del " + snapshotTime(data.updated_at) : ""));
-  // Mantener las secciones de inventario y los desplegables entre fotos del servidor.
-  const mount = $("#self-mount");
-  const layout = data.accounts.map(({ steam64, alt, player }) => {
-    const body = '<div class="profile-overview"></div><div class="profile-cftools"></div><div class="profile-inventory"></div>';
-    return `<article class="self-account" data-steam="${esc(steam64)}">${alt && player ?
-      `<details class="profile-alt"><summary class="profile-strip">${icon("user")}Cuenta alternativa <b></b>${icon("chevron")}</summary>${body}</details>` : body}</article>`;
-  }).join("");
-  if (mount.renderedHTML !== layout) clearProfiles(mount);
-  put(mount, layout);
-  data.accounts.forEach((account, index) => {
-    const article = mount.children[index], overview = article.querySelector(".profile-overview");
-    const slot = article.querySelector(".profile-inventory"), alt = article.querySelector(".profile-alt");
-    if (account.player) renderProfile(overview, account.player, account);
-    else put(overview, emptyProfile(account));
-    function showAccount() {
-      if (account.hidden || (account.alt && !account.player)) return;
-      mountCftools(article.querySelector(".profile-cftools"), overview, account.steam64);
-      mountLoadout(slot, account.steam64);
+  const picker = $("#self-picker"), select = $("#self-select");
+  const key = `sgp-self-account:${server.id}:${data.steam64}`;
+  // Durante la espera, el select ya señala el destino, pero la ficha sigue en la cuenta anterior.
+  let selected = pendingOwnChange?.from || select.value;
+  try { selected ||= sessionStorage.getItem(key); } catch { /* Almacenamiento deshabilitado. */ }
+  selected ||= ownSelections.get(key) || primary.steam64;
+
+  function show(steam, announce = false) {
+    const account = data.accounts.find((item) => item.steam64 === steam) || primary;
+    if (account.alt) ownSelections.set(key, account.steam64);
+    else ownSelections.delete(key);
+    if (selected !== account.steam64) {
+      selected = account.steam64;
+      try {
+        if (account.alt) sessionStorage.setItem(key, selected);
+        else sessionStorage.removeItem(key);
+      } catch { /* La elección se conserva en memoria. */ }
     }
-    if (alt) {
-      put(alt.querySelector("b"), esc(account.player.name || account.steam64));
-      alt.ontoggle = () => alt.open ? showAccount() : clearProfiles(article);
-      if (!alt.open) return;
+    if (!picker.hidden) {
+      const value = pendingOwnChange?.to || selected;
+      if (select.value !== value) select.value = value;
+      put($("#self-avatar"), steamAvatar((!account.hidden && account.player?.avatar_url) || account.avatar_url));
     }
-    showAccount();
-  });
+    renderOwnAccount(account);
+    if (announce) {
+      const note = account.hidden ? ", oculta" : !account.player ? ", sin personaje en este servidor" : "";
+      $("#self-status").textContent = `Mostrando cuenta ${account.alt ? "alternativa" : "principal"} ${ownAccountName(account)}${note}.`;
+    }
+  }
+  if (data.accounts.length > 1) {
+    put(select, data.accounts.map((account) => {
+      const note = account.hidden ? " · oculta" : !account.player ? " · sin personaje" : "";
+      return `<option value="${esc(account.steam64)}">${esc(ownAccountName(account))} · ${account.alt ? "Alternativa" : "Principal"}${note}</option>`;
+    }).join(""));
+    picker.hidden = false;
+    const apply = () => {
+      pendingOwnChange = null;
+      if (select.value !== selected) show(select.value, true);
+    };
+    select.onchange = () => {
+      cancelOwnChange();
+      pendingOwnChange = { from: selected, to: select.value, apply, timer: setTimeout(() => pendingOwnChange.apply(), 120) };
+    };
+    // Un refresco durante los 120 ms debe aplicar la foto más reciente sin adelantar el cambio.
+    if (pendingOwnChange) {
+      if (data.accounts.some((item) => item.steam64 === pendingOwnChange.to)) pendingOwnChange.apply = apply;
+      else cancelOwnChange();
+    }
+  } else clearOwnPicker();
+  show(selected);
 }
 function renderDetail() {
   const selected = state.selected;
@@ -5445,6 +5505,7 @@ async function loadView(name, force = false) {
     if (sequence !== viewRequests[name]) return;
     if (name === "self") {
       clearProfiles($("#self-mount"));
+      clearOwnPicker();
       put($("#self-updated"), "");
       const message = error.status === 503 ? "Todavía no hay una foto de este servidor." :
         error.status === 404 ? "Esta sesión no tiene una cuenta de Steam asociada." : error.message;
@@ -5555,6 +5616,7 @@ function switchTab(name, load = true) {
     viewRequests.self++;
     $("#tab-self").removeAttribute("aria-busy");
     clearProfiles($("#self-mount"));
+    clearOwnPicker();
     put($("#self-mount"), "");
     put($("#self-updated"), "");
   }

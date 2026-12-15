@@ -848,10 +848,22 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   --ridge4: light-dark(#4e677a, #1a2934); --ridge5: light-dark(#344c60, #101923);
 }
 .central #tab-self { max-width: 1050px; margin-inline: auto; }
+#self-picker { position: relative; flex: 0 1 340px; margin-right: auto; min-width: 0; max-width: min(100%, 340px); }
+#self-avatar {
+  position: absolute; left: 9px; top: 50%; transform: translateY(-50%); pointer-events: none;
+  display: inline-flex; align-items: center; line-height: 0;
+}
+#self-select {
+  display: block; width: 100%; min-width: 0; min-height: 38px; padding: 5px 28px 5px 43px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--edge);
+  font-weight: 600; text-overflow: ellipsis; cursor: pointer;
+}
+#self-select:hover { border-color: var(--muted); }
+#self-select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#self-select option { background: var(--surface); color: var(--text); }
 .central .character-drawer { width: min(1010px, 100vw); scroll-padding-top: 72px; }
 .central .character-drawer .dialog-bar { z-index: 3; }
 .central #detail-body, .self-account { container: character / inline-size; overflow-wrap: anywhere; }
-.central .self-account + .self-account { margin-top: 16px; }
 .profile-card, .profile-strip { background: var(--rail); border: 1px solid var(--line); border-radius: 8px; }
 .profile-card { overflow: clip; }
 .profile-portrait {
@@ -903,9 +915,9 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 .profile-footer > div > span { flex: 1 1 155px; min-width: 0; }
 .profile-footer b, .profile-strip h2 { color: var(--text); }
 .profile-data summary { min-height: 42px; width: fit-content; margin-left: auto; color: var(--muted); font-weight: 600; }
-.profile-data summary:hover, .profile-alt summary:hover { color: var(--blue); }
-.profile-data summary::-webkit-details-marker, .profile-alt summary::-webkit-details-marker { display: none; }
-.profile-data[open] summary .icon:last-child, .profile-alt[open] > summary .icon:last-child { transform: rotate(180deg); }
+.profile-data summary:hover { color: var(--blue); }
+.profile-data summary::-webkit-details-marker { display: none; }
+.profile-data[open] summary .icon:last-child { transform: rotate(180deg); }
 .profile-footer:has([open]) > div { grid-area: 1/1; align-self: start; min-height: 42px; margin-right: 205px; position: relative; }
 .profile-data[open] { grid-area: 1/1/2/-1; }
 .profile-data dl { padding-block: 10px; }
@@ -915,8 +927,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 .profile-data p { padding-bottom: 12px; }
 .profile-strip { gap: 15px; padding: 20px 34px; }
 .profile-strip h2 { font-size: 16px; margin-bottom: 4px; }
-.profile-strip a, .profile-alt summary > .icon:last-child { margin-left: auto; }
-.profile-alt[open] > summary { margin-bottom: 10px; }
+.profile-strip a { margin-left: auto; }
 @container character (max-width: 945px) {
   .profile-portrait { min-height: 196px; padding: 26px; }
   .profile-portrait .profile-name h2 { font-size: 46px; }
@@ -1099,6 +1110,8 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .gear-pack h4 .mono { font-size: 12px; }
 }
 @media (forced-colors: active) {
+  #self-select { border-color: ButtonText; }
+  #self-select:focus-visible { outline-color: Highlight; }
   .gear-piece, .gear-grid .gear-piece { border: 1px solid ButtonText; }
   .gear-piece:focus-visible { outline-color: Highlight; }
   .gear-empty { border-color: GrayText; }
@@ -1107,7 +1120,6 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 .character-drawer { width: min(680px, 100vw); }
 #self-mount { max-width: 1050px; }
 #self-mount .dialog-pad { padding: 0; }
-.self-account + .self-account { margin-top: var(--s8); }
 .cftools-error, .character-hero ~ .notice { margin-top: var(--s3); }
 .character-badges:empty { display: none; }
 .character-badges [aria-busy] { cursor: progress; }
@@ -1388,6 +1400,8 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .tab { padding-inline: 9px; }
   main { padding-block: 13px 20px; }
   .view-title { margin-bottom: 11px; gap: 6px; }
+  #self-picker { order: 3; flex: 1 0 100%; margin-right: 0; width: 100%; max-width: none; }
+  #self-select { min-height: 44px; font-size: 16px; }
   .chat-row { padding: 6px 10px; grid-template-columns: 36px minmax(0, 1fr); gap: 7px; }
   .chat-row time { font-size: 11px; }
   #chat-form { padding: 10px; }

@@ -4596,10 +4596,12 @@ const permissionNames = {
   "whitelist.manage": "Gestionar la whitelist", "priority.manage": "Gestionar la cola de prioridad",
   "players.reset": "Resetear personajes", "groups.manage": "Gestionar grupos", "incidents.view": "Ver incidencias",
   "incidents.manage": "Resolver incidencias", "audit.view": "Ver sesiones y auditoría", "users.view": "Ver cuentas", "chat.use": "Usar el chat de administración",
+  "chatty.view": "Ver Chatty", "chatty.manage": "Gestionar Chatty",
   "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "perms.grant": "Gestionar permisos",
 };
 function panelPermissions() {
-  return Object.keys(permissionNames).filter((perm) => server || (!perm.startsWith("tasks.") && !entryLists.some((list) => list.perm === perm)));
+  // Tareas, Chatty y las listas de CFTools solo existen en el central.
+  return Object.keys(permissionNames).filter((perm) => server || (!perm.startsWith("tasks.") && !perm.startsWith("chatty.") && !entryLists.some((list) => list.perm === perm)));
 }
 const roleTemplates = {
   User: [],

@@ -127,6 +127,62 @@ def test_events_retention_deletes_old_rows(tmp_path: Path):
     assert store.server_events_count("nexo-1") == 0
 
 
+def test_old_agent_disconnections_get_their_own_category(tmp_path: Path):
+    """Un agente anterior manda la desconexión como `connection`; el central la reclasifica."""
+    cfg = make_central_config(tmp_path)
+    body = snapshot_payload("nexo-1")
+    body["events"] = {
+        "after": None,
+        "items": [
+            {"t": T0, "kind": "connected", "category": "connection", "raw": "a", "cursor": "e1"},
+            {"t": T0 + 1, "kind": "disconnected", "category": "connection", "raw": "b", "cursor": "e2"},
+        ],
+        "cursor": "batch-1",
+    }
+    with central_client(cfg, principal("map.view")) as client:
+        client.post("/agent/v1/snapshot", json=body, headers={"Authorization": "Bearer tok-machine-a"})
+        payload = client.get("/api/servers/nexo-1/server-events").json()
+        assert [(e["cursor"], e["category"]) for e in payload["events"]] == [
+            ("e2", "disconnection"),
+            ("e1", "connection"),
+        ]
+        assert payload["categories"]["connection"] == 1
+        assert payload["categories"]["disconnection"] == 1
+        only = client.get("/api/servers/nexo-1/server-events?categories=disconnection").json()
+        assert [e["cursor"] for e in only["events"]] == ["e2"]
+
+
+def test_stored_disconnections_are_migrated_on_start(tmp_path: Path):
+    cfg = make_central_config(tmp_path)
+    spec = central_config.load(cfg)
+    Store(cfg.db_path, spec)
+    conn = audit.connect(cfg.db_path)
+    rows = [
+        ("e1", "connection", '{"kind":"connected","category":"connection","cursor":"e1"}'),
+        ("e2", "connection", '{"kind":"disconnected","category":"connection","cursor":"e2"}'),
+        ("e3", "connection", "no es json"),
+    ]
+    for cursor, category, payload in rows:
+        conn.execute(
+            "INSERT INTO server_events (server_id, cursor, at, category, payload, received_at) "
+            "VALUES ('nexo-1', ?, ?, ?, ?, ?)",
+            (cursor, T0, category, payload, T0),
+        )
+    conn.commit()
+    conn.close()
+
+    for _ in range(2):  # Idempotente: el segundo arranque no cambia nada.
+        store = Store(cfg.db_path, spec)
+        body = store.events("nexo-1")
+        assert body["categories"]["disconnection"] == 1
+        assert body["categories"]["connection"] == 2
+    assert {e.get("cursor"): e.get("category") for e in body["events"]} == {
+        "e1": "connection",
+        "e2": "disconnection",
+        None: None,
+    }
+
+
 def test_agent_incidents_are_replaced_per_snapshot_and_server(tmp_path: Path):
     cfg = make_central_config(tmp_path)
     first = snapshot_payload(

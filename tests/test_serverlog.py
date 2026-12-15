@@ -59,17 +59,17 @@ def _feed(lines: list[str], **kwargs: object) -> serverlog.ServerLog:
 
 
 @pytest.mark.parametrize(
-    "tail, kind, text",
+    "tail, kind, category, text",
     [
-        ("is connecting", "connecting", "conectando"),
-        ("is connected", "connected", "se conectó"),
-        ("has been disconnected", "disconnected", "se desconectó"),
+        ("is connecting", "connecting", "connection", "conectando"),
+        ("is connected", "connected", "connection", "se conectó"),
+        ("has been disconnected", "disconnected", "disconnection", "se desconectó"),
     ],
 )
-def test_connection_lines(tail: str, kind: str, text: str):
+def test_connection_lines(tail: str, kind: str, category: str, text: str):
     event = _parse(_at("18:00:02", f'Player "Dev" (id={DEV} pos=<8090.86, 3332.24, 6.66>) {tail}'))
     assert event is not None
-    assert (event.kind, event.category, event.name, event.uid) == (kind, "connection", "Dev", DEV)
+    assert (event.kind, event.category, event.name, event.uid) == (kind, category, "Dev", DEV)
     assert event.text == text
     # La posición es <x, z, altura>: se queda x y z (el mapa usa position[1] como z).
     assert event.pos == [8090.86, 3332.24]
@@ -521,7 +521,8 @@ def test_sample_adm_fixture_covers_every_category():
 
     snapshot = registry.snapshot(limit=500)
     assert snapshot["categories"] == {
-        "connection": 3,  # connecting, connected, disconnected
+        "connection": 2,  # connecting, connected
+        "disconnection": 1,
         "death": 5,  # died (con la causa del golpe mortal) + killed x2 + suicide + bled_out
         "hit": 3,
         "build": 2,

@@ -680,10 +680,47 @@ function renderPlayers() {
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
       <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + timeTag(event.at) + "</span>" : ""}</td>
       <td class="mono" data-label="Posición">${esc(position(event?.position))}</td></tr>`;
-  }).join("");
-  const direct = !rows && !server && canOpenCard(needle) ?
+  });
+  const body = $("#players-body");
+  if (rows?.length) { putPlayerRows(body, rows, needle); return; }
+  body.playerRows = null;
+  playerRows.observer?.disconnect();
+  const direct = !server && canOpenCard(needle) ?
     `<tr><td class="empty" colspan="${columns}">` + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
-  put($("#players-body"), rows || direct || empty(columns, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
+  put(body, direct || empty(columns, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
+}
+// El directorio se pinta por tandas. Con miles de jugadores, maquetar todas las filas en cada
+// tecla del buscador bloqueaba la página (3000 filas: ~0,7-1 s por pulsación, casi todo estilo y
+// maquetación). Cada tanda se maqueta sin que se note y la siguiente llega cuando el scroll se
+// acerca al final; no hay tope: todas las filas siguen accesibles.
+const PLAYER_BATCH = 200, PLAYER_PREFETCH = 40;
+const playerRows = { rows: [], shown: 0, needle: null, observer: null };
+function putPlayerRows(body, rows, needle) {
+  const all = rows.join("");
+  if (body.playerRows === all) return;
+  // Un refresco del sondeo con la misma búsqueda conserva lo ya desplegado (y el scroll).
+  const keep = needle === playerRows.needle ? playerRows.shown : 0;
+  playerRows.rows = rows;
+  playerRows.needle = needle;
+  playerRows.shown = Math.min(rows.length, Math.max(PLAYER_BATCH, keep));
+  put(body, rows.slice(0, playerRows.shown).join(""));
+  body.playerRows = all;
+  watchPlayerRows(body);
+}
+function watchPlayerRows(body) {
+  playerRows.observer ??= new IntersectionObserver((entries) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return;
+    const { rows, shown } = playerRows, more = rows.slice(shown, shown + PLAYER_BATCH).join("");
+    playerRows.shown = Math.min(rows.length, shown + PLAYER_BATCH);
+    body.insertAdjacentHTML("beforeend", more);
+    body.renderedHTML += more;
+    watchPlayerRows(body);
+  });
+  playerRows.observer.disconnect();
+  if (playerRows.shown >= playerRows.rows.length) return;
+  // La fila previa adelanta la tanda; la última cubre el salto directo al final con la barra.
+  playerRows.observer.observe(body.rows[Math.max(0, playerRows.shown - PLAYER_PREFETCH)]);
+  playerRows.observer.observe(body.rows[playerRows.shown - 1]);
 }
 const configLabels = {
   m_MaxGroupSize: "Miembros por grupo", m_BuildRadiusMeters: "Radio de construcción (m)",
@@ -3317,7 +3354,7 @@ const background = { configured: null, version: 0, bitmap: null, phase: "idle", 
 let mapFrame = 0, mapError = "", activeTip = null, drag = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
-  connection: ["Conexiones", "Conexión", "good"], death: ["Muertes", "Muerte", "bad"],
+  connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
   hit: ["Golpes", "Golpe", "warn"], build: ["Construcción", "Construcción", "build"], item: ["Objetos", "Objeto"],
   interaction: ["Interacciones", "Interacción"], other: ["Otros", "Otro"],
 };

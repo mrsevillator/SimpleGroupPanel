@@ -49,6 +49,7 @@ from .adm import to_epoch
 #: Categorías que expone la API (`categories` lleva el recuento de todas).
 CATEGORIES: tuple[str, ...] = (
     "connection",
+    "disconnection",
     "death",
     "hit",
     "build",
@@ -319,7 +320,7 @@ def _player_event(t: float, rest: str) -> ServerEvent:
     elif lowered == "is connecting":
         event.kind, event.category, event.text = "connecting", "connection", "conectando"
     elif lowered == "has been disconnected":
-        event.kind, event.category, event.text = "disconnected", "connection", "se desconectó"
+        event.kind, event.category, event.text = "disconnected", "disconnection", "se desconectó"
     elif lowered.startswith("died"):
         event.kind, event.category, event.text = "died", "death", "murió (causa desconocida)"
     elif lowered.startswith("killed by "):

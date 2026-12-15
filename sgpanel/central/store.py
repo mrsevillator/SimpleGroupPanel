@@ -144,9 +144,24 @@ def init_db(db_path: str | Path) -> None:
     conn = audit.connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        # Hasta 2.0.0a11 la desconexión iba en `connection`. Idempotente; el código anterior lee
+        # `disconnection` como categoría desconocida y la pinta como «Otros», sin perder la fila.
+        conn.execute(
+            "UPDATE server_events SET category = 'disconnection', "
+            "payload = json_set(payload, '$.category', 'disconnection') "
+            "WHERE category = 'connection' AND json_valid(payload) "
+            "AND json_extract(payload, '$.kind') = 'disconnected'"
+        )
         conn.commit()
     finally:
         conn.close()
+
+
+def _with_disconnection(item: dict) -> dict:
+    """Un agente de 2.0.0a11 o anterior manda la desconexión como `connection`: se corrige aquí."""
+    if item.get("kind") == "disconnected" and item.get("category") == "connection":
+        return {**item, "category": "disconnection"}
+    return item
 
 
 def _iso(ts: float | None) -> str | None:
@@ -260,6 +275,7 @@ class Store:
                     stored = cursor
                     at = item.get("t")
                     at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else now
+                    item = _with_disconnection(item)
                     category = str(item.get("category") or "")
                     conn.execute(
                         "INSERT OR IGNORE INTO server_events "

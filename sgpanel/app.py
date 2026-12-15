@@ -92,6 +92,13 @@ def _iso(value: dt.datetime | None) -> str | None:
     return value.isoformat(timespec="seconds") if value else None
 
 
+def _iso_utc(stamp: float | None) -> str | None:
+    """Epoch -> `2026-12-10T12:03:26Z`; None si no hay hora."""
+    if stamp is None:
+        return None
+    return dt.datetime.fromtimestamp(float(stamp), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _is_whitelisted(
     path: str,
     method: str,
@@ -759,6 +766,17 @@ class Panel:
         players_json: list[dict[str, Any]] = []
         sl_by_steam = {sp.steam64: sp for sp in slstate.players if sp.steam64} if connected else {}
         sl_by_uid = {sp.uid: sp for sp in slstate.players if sp.uid} if connected else {}
+        # Hora de conexión de la sesión en curso: `connected_utc` de
+        # `players.json` (el mod la fija en cada login) y, sin él (vamos por
+        # RCon), el `connected` abierto del ADM persistido en esta generación.
+        adm_since: dict[str, float] = {}
+        if not connected and adm_state.file:
+            try:
+                adm_since = admstore.online_since(
+                    cfg.db_path, admstore.generation_of(adm_state.file, adm_state.header)
+                )
+            except sqlite3.Error:
+                adm_since = {}
         for entry in entries.values():
             steam = entry["steam64"]
             uid = entry["uid"]
@@ -787,9 +805,13 @@ class Panel:
             # detrás): es el mismo dato del contrato que `dead`.
             if sl_player is not None and sl_player.alive is not None:
                 entry["alive"] = 1 if sl_player.alive else 0
+            since: float | None = None
+            if online:
+                since = sl_player.connected_epoch if sl_player is not None else adm_since.get(uid)
             entry.update(
                 {
                     "online": online,
+                    "online_since": _iso_utc(since),
                     "position": position,
                     "last_event": self._event_json(event),
                     "dead": entry["alive"] == 0 if entry["alive"] is not None else None,
@@ -806,7 +828,16 @@ class Panel:
                 )
             )
             players_json.append(entry)
-        players_json.sort(key=lambda item: (not item["online"], (item["name"] or item["uid"] or "").lower()))
+        # Conectados primero, de más a menos tiempo en el servidor (sin hora
+        # conocida, al final de los conectados); después, por nombre.
+        players_json.sort(
+            key=lambda item: (
+                not item["online"],
+                item["online_since"] is None,
+                item["online_since"] or "",
+                (item["name"] or item["uid"] or "").lower(),
+            )
+        )
 
         tiers_raw = modcfg.get("m_TierDeployLimits")
         tiers: list[Any] = tiers_raw if isinstance(tiers_raw, list) else []

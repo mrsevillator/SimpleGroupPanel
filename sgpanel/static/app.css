@@ -184,6 +184,7 @@ main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(
 .metrics dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
 .metrics .icon { width: 15px; color: var(--dim); }
 .metric-note { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
+.sort-note { color: var(--dim); font-weight: 400; }
 .metrics dd { margin-top: 5px; font: 600 26px/1.1 var(--mono); letter-spacing: -.04em; }
 #metric-uptime { overflow-wrap: anywhere; }
 .card { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }

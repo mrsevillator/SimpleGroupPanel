@@ -453,3 +453,22 @@ def test_last_disconnect_without_position(stored, db: Path):
 def test_last_disconnect_none_when_never_disconnected(stored, db: Path):
     assert admstore.last_disconnect(db, UID_C) is None
     assert admstore.last_disconnect(db, "uid-que-no-existe") is None
+
+
+def test_online_since_matches_online_uids_with_the_open_connected(stored, db: Path):
+    for generation in (stored[GEN_A], stored[GEN_B]):
+        since = admstore.online_since(db, generation)
+        assert set(since) == admstore.online_uids(db, generation)
+        for uid, at in since.items():
+            row = _rows(
+                db,
+                "SELECT MAX(at) AS at FROM adm_events"
+                " WHERE uid = ? AND generation = ? AND kind = 'connected'",
+                (uid, generation),
+            )[0]
+            assert at == row["at"]
+    assert admstore.online_since(db, "generacion-inexistente") == {}
+
+
+def test_online_since_without_table_is_empty(tmp_path: Path):
+    assert admstore.online_since(tmp_path / "vacia.db", "x") == {}

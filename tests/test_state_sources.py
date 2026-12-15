@@ -247,3 +247,66 @@ def test_world_size_from_the_config_wins_over_the_world(tmp_path: Path) -> None:
 def test_uid_of_the_fixture_is_the_one_from_the_contract() -> None:
     # El fixture de identidades y el de players.db hablan del mismo personaje.
     assert steam64_to_uid(STEAM64) == PLAYER_UID
+
+
+# -- tiempo conectado -----------------------------------------------------------
+
+
+def test_online_since_comes_from_players_json_and_orders_by_time(tmp_path: Path) -> None:
+    profile = _profile(tmp_path, players_online=[STEAM64, OTHER_STEAM64])
+    with FakeRconServer(players_text="") as server:
+        cfg = make_config(tmp_path, rcon_port=server.port, profile_dir=profile)
+        state = _panel(cfg).build_state()
+
+    dev = _player(state, STEAM64)
+    brujo = _player(state, OTHER_STEAM64)
+    # `connected_utc` del fixture del mod, tal cual.
+    assert dev["online_since"] == "2026-12-12T09:41:10Z"
+    assert brujo["online_since"] == "2026-12-12T09:58:02Z"
+    # Conectados primero y, entre ellos, de más a menos tiempo en el servidor.
+    order = [item["steam64"] for item in state["players"]]
+    assert order[:2] == [STEAM64, OTHER_STEAM64]
+    assert all(item["online_since"] is None for item in state["players"] if not item["online"])
+
+
+def test_online_without_connected_utc_goes_after_the_timed_ones(tmp_path: Path) -> None:
+    profile = _profile(tmp_path, players_online=[STEAM64, OTHER_STEAM64])
+    path = profile / "StorageLogger" / "players.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    for item in doc["players"]:
+        if item["steam64"] == STEAM64:
+            item["connected_utc"] = ""
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with FakeRconServer(players_text="") as server:
+        cfg = make_config(tmp_path, rcon_port=server.port, profile_dir=profile)
+        state = _panel(cfg).build_state()
+
+    assert _player(state, STEAM64)["online"] is True
+    assert _player(state, STEAM64)["online_since"] is None
+    order = [item["steam64"] for item in state["players"]]
+    assert order[:2] == [OTHER_STEAM64, STEAM64]
+
+
+def test_online_since_falls_back_to_the_adm_when_going_by_rcon(tmp_path: Path) -> None:
+    from sgpanel.sources import adm, admstore
+
+    profile = _profile(tmp_path, sl=False, adm=False, identities=None)
+    header = "AdminLog started on 2026-12-03 at 18:22:22"
+    text = (
+        header + "\n"
+        f'18:23:57 | Player "Dev" (id={PLAYER_UID} pos=<13387.8, 5864.0, 5.6>) is connected\n'
+    )
+    (profile / "live.ADM").write_text(text, encoding="utf-8")
+    with FakeRconServer(players_text=players_text((BE_GUID, "Dev"))) as server:
+        cfg = make_config(tmp_path, rcon_port=server.port, profile_dir=profile)
+        zone = adm.zone_for(cfg)
+        events = adm.parse_adm(text, zone)
+        admstore.ingest(
+            cfg.db_path, "live.ADM", admstore.generation_of("live.ADM", header), events, zone=zone
+        )
+        state = _panel(cfg).build_state()
+
+    dev = _player(state, STEAM64)
+    assert dev is not None and dev["online"] is True
+    expected = datetime.fromtimestamp(adm.to_epoch(events[0].at, zone), timezone.utc)
+    assert dev["online_since"] == _iso(expected)

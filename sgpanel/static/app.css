@@ -588,12 +588,35 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 }
 #map-stage.dragging { cursor: grabbing; }
 #terrain, #markers { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+/* Marcador del evento: color propio (ningún marcador de jugador ni de bandera lo usa),
+   la punta del alfiler y el punto central caen sobre la coordenada exacta. */
+#tab-map { --pin: light-dark(#b0127c, #ff6ad5); }
 #event-pin {
-  position: absolute; transform: translate(-50%, -50%); pointer-events: none;
-  width: 26px; height: 26px; border: 3px solid var(--accent-ink); border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--bg), inset 0 0 0 2px var(--bg); display: grid; place-items: center;
+  position: absolute; z-index: 3; width: 0; height: 0; pointer-events: none;
 }
-#event-pin::after { content: ""; width: 6px; height: 6px; background: var(--accent-ink); border: 1px solid var(--bg); border-radius: 50%; }
+#event-pin > * { position: absolute; }
+#event-pin .pin-halo {
+  left: -17px; top: -17px; width: 34px; height: 34px; border-radius: 50%;
+  border: 2px solid var(--pin); background: color-mix(in srgb, var(--pin) 18%, transparent);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+#event-pin .pin-mark {
+  left: -14px; top: -37px; width: 28px; height: 37px; overflow: visible;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / .55));
+}
+#event-pin .pin-mark path { fill: var(--pin); stroke: var(--bg); stroke-width: 1.6; }
+#event-pin .pin-mark circle { fill: var(--bg); }
+#event-pin .pin-dot { left: -3px; top: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--pin); box-shadow: 0 0 0 1.5px var(--bg); }
+#event-pin .pin-label {
+  left: 18px; top: -34px; width: max-content; max-width: 240px; padding: 3px 8px;
+  font-size: 12px; line-height: 1.35; color: var(--text); background: var(--surface);
+  border: 1px solid var(--pin); border-left-width: 3px; border-radius: 4px; box-shadow: var(--shadow);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#event-pin.flip-x .pin-label { left: auto; right: 18px; border-left-width: 1px; border-right-width: 3px; }
+#event-pin.flip-y .pin-mark { top: 0; transform: scaleY(-1); }
+#event-pin.flip-y .pin-label { top: 10px; }
+#event-pin.is-player .pin-dot { display: none; }
 .marker {
   position: absolute; transform: translate(-50%, -50%); width: 26px; height: 26px; padding: 0;
   display: grid; place-items: center; border-radius: 50%; pointer-events: auto; touch-action: none;
@@ -618,6 +641,25 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .zoom-tools output { font: 12px var(--mono); min-width: 46px; text-align: center; }
 .coords { margin-left: auto; color: var(--muted); font-size: 12px; }
 .server-events { display: flex; flex-direction: column; min-height: 0; }
+.map-side-tabs { margin: 0; padding-inline: var(--s3); gap: 0; }
+.map-side-tabs button { flex: 1 1 0; justify-content: center; min-height: 38px; }
+.map-side-tabs .count { font-weight: 600; }
+.map-side-panel { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
+.map-player-search { padding: var(--s3) var(--s4); border-bottom: 1px solid var(--soft-line); }
+#map-player-list { flex: 1 1 0; min-height: 0; margin: 0; padding: 0; list-style: none; overflow-y: auto; scrollbar-gutter: stable; scrollbar-color: var(--edge) var(--inset); }
+#map-player-list li { border-bottom: 1px solid var(--soft-line); }
+.map-player {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 4px 10px;
+  width: 100%; padding: 9px var(--s4); text-align: left;
+}
+.map-player:hover, .map-player:focus-visible { background: var(--raised); }
+.map-player .key { justify-self: center; }
+.map-player-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-player-meta { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.map-player .icon { grid-column: 3; grid-row: 1; color: var(--accent-ink); }
+.map-player-meta { grid-column: 2 / -1; }
+.map-player-search { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.map-player-search .search { flex: 1 1 160px; width: auto; }
 #event-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: var(--s3) var(--s4); border-bottom: 1px solid var(--soft-line); }
 #event-filters .preset span { padding: 3px 7px; }
 #event-context { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; background: var(--blue-bg); }
@@ -648,6 +690,8 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 #event-list:focus-visible { outline-offset: -3px; }
 #event-list li { position: relative; padding: 10px var(--s4); border-bottom: 1px solid var(--soft-line); overflow-wrap: anywhere; }
 #event-list li:has(.event-locate:enabled:hover), #event-list li:focus-within { background: var(--raised); }
+#event-list li.located, #map-player-list li.located { background: var(--raised); box-shadow: inset 3px 0 var(--pin); }
+#event-list li.located .event-locate, #map-player-list li.located .icon { color: var(--pin); }
 .event-meta { display: flex; align-items: center; gap: var(--s2); margin-bottom: 3px; }
 .event-meta time { font: 12px var(--mono); color: var(--muted); }
 .event-locate { color: var(--accent-ink); margin-left: auto; display: grid; place-items: center; width: 26px; height: 26px; }
@@ -1698,6 +1742,11 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  #event-pin .pin-halo::after {
+    content: ""; position: absolute; inset: -2px; border-radius: 50%; border: 2px solid var(--pin);
+    opacity: 0; animation: pin-pulse 1.6s ease-out 3;
+  }
+  @keyframes pin-pulse { 0% { transform: scale(.5); opacity: 1; } 100% { transform: scale(1.6); opacity: 0; } }
   :is(#inventory-load, #refresh)[aria-busy="true"] .icon { animation: spin 1.4s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .modal[open], .drawer[open] { animation: appear var(--motion); }

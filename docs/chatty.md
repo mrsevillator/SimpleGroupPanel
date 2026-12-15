@@ -22,38 +22,67 @@ Antes de activarlo:
   operativa: solo canales de streamers que lo piden, retención de 30 días, nada
   público, permisos propios y auditoría de las descargas.
 
-## 1. Registrar la app pública de Twitch
+## 1. Client ID de Twitch
 
-1. Entra en <https://dev.twitch.tv/console/apps> con la cuenta del panel y crea
-   una aplicación. Tipo: **pública** (cliente público, **sin** client secret).
+Chatty trae un **Client ID por defecto** de la app pública del proyecto: para
+pulsar **Conectar cuenta de Twitch** no hace falta registrar ninguna app ni
+configurar variables de entorno.
+
+Solo si quieres usar **tu propia** app pública de Twitch (por ejemplo para
+separar cuotas o porque gestionas tu propia aplicación):
+
+1. Entra en <https://dev.twitch.tv/console/apps> con tu cuenta y crea una
+   aplicación. Tipo: **pública** (cliente público, **sin** client secret).
 2. Nombre y categoría libres; como *Redirect URL* vale cualquiera, por ejemplo
    `http://localhost:3000`, aunque Chatty no use redirecciones (usa el
    **Device Code Grant Flow**). Hay guías que indican que el registro la exige
-   igualmente; no se ha podido comprobar con una app real.
-3. Copia el **Client ID**. El Client Secret no hace falta y no se usa.
+   igualmente; no se ha comprobado con una app real.
+3. Copia el **Client ID** (el Client Secret no hace falta y no se usa) y ponlo en
+   la variable de entorno `SGPANEL_TWITCH_CLIENT_ID` (o en la que nombre
+   `[central.chatty] client_id_env`). Si esa variable tiene valor, manda ella;
+   si no, se usa el Client ID por defecto del proyecto.
 4. Los permisos (scopes) que pide Chatty son fijos:
    `moderator:read:chatters user:read:moderated_channels chat:read`.
 
-## 2. Las dos variables de entorno
+Si la variable y el Client ID por defecto están vacíos, las cuentas están
+desactivadas (`capabilities.accounts = false`) y Chatty funciona en **IRC
+anónimo**; la interfaz dice qué variable falta, nunca su valor.
 
-En la máquina del central (y **nunca** en `panel.toml`):
+## 2. Clave de cifrado y variables de entorno
 
-| Variable | Qué es |
-|---|---|
-| `SGPANEL_TWITCH_CLIENT_ID` | el Client ID de la app pública |
-| `SGPANEL_CHATTY_KEY` | una clave **Fernet** (base64 urlsafe de 32 bytes) con la que se cifran los tokens en la base |
+Los tokens de las cuentas se guardan cifrados con **Fernet**. No hace falta
+configurar ninguna clave:
 
-Para generar la clave Fernet:
+- Al arrancar con Chatty activado y un Client ID disponible, si la variable
+  `SGPANEL_CHATTY_KEY` (o la que nombre `[central.chatty] key_env`) está vacía,
+  Chatty genera `chatty.key` en la carpeta de datos del central, junto a
+  `panel.db` (por ejemplo `data/chatty.key`), y deja un aviso en el log. En
+  Linux se crea con permisos `0600`; en Windows hereda los permisos de la
+  carpeta de datos. Nunca pisa un `chatty.key` existente, aunque dos procesos
+  arranquen a la vez.
+- Si `chatty.key` ya existe, se lee y se reutiliza: los tokens cifrados con la
+  clave anterior siguen funcionando.
+- Una variable con valor inválido es un error y **no** se cae al fichero. Un
+  `chatty.key` con contenido inválido también es un error y nunca se sobrescribe
+  (se perderían los tokens): habrá que restaurar la clave buena de una copia.
+
+**Copia de seguridad:** incluye `chatty.key` en las copias de seguridad del
+central, junto a la base de datos. Si se pierde, los tokens guardados dejan de
+poder descifrarse, las cuentas pasarán a `invalid` y habrá que volver a
+conectarlas.
+
+**Quien puede leer la carpeta de datos puede descifrar los tokens** (tiene la
+base y `chatty.key`). Si quieres separar la clave de la base, define
+`SGPANEL_CHATTY_KEY` (variable de entorno de la máquina del central, fuera de la
+carpeta de datos) con una clave **Fernet** propia; cuando tiene valor, manda
+ella y no se usa `chatty.key`. Para generar una:
 
 ```bash
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Guárdala como un secreto más (gestor de secretos, unidad cifrada). Si se pierde,
-los tokens guardados dejan de poder descifrarse: no podrá usar las cuentas y
-habrá que volver a conectarlas. Si falta cualquiera de las dos variables, las
-cuentas están desactivadas (`capabilities.accounts = false`) y Chatty funciona en
-**IRC anónimo**; la interfaz dice qué variable falta, nunca su valor.
+Guárdala como un secreto más (gestor de secretos, unidad cifrada). La clave y el
+Client ID nunca aparecen en logs, excepciones, respuestas HTTP ni auditoría.
 
 Ningún token, refresh token ni `device_code` sale en una respuesta HTTP, en la
 auditoría, en los logs ni en una herramienta de NexoBot. En la base van cifrados.

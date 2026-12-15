@@ -120,8 +120,11 @@ chatters_poll_seconds = 60
 idle_expire_minutes = 30
 # Tope de filas de una descarga CSV/JSONL (por encima, 413 y a acotar filtros).
 download_max_rows = 200000
-# Las credenciales NO se escriben aquí: el Client ID de la app pública de Twitch
-# y la clave Fernet de los tokens van en estas variables de entorno.
+# Las credenciales NO se escriben aquí. Sin variables, Chatty usa su Client ID
+# por defecto y genera `chatty.key` junto a la base (inclúyelo en las copias de
+# seguridad: quien lea la carpeta de datos puede descifrar los tokens). Para
+# usar tu propia app pública o separar la clave, define estas variables de
+# entorno en la máquina del central (si tienen valor, mandan ellas).
 client_id_env = "SGPANEL_TWITCH_CLIENT_ID"
 key_env = "SGPANEL_CHATTY_KEY"
 

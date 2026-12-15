@@ -152,6 +152,7 @@ def test_sin_parametros_nuevos_la_pagina_es_la_de_antes(tmp_path: Path):
         assert cursors(payload["events"]) == ["e2", "e1"]
         assert payload["categories"] == {
             "connection": 1,
+            "disconnection": 0,
             "death": 1,
             "hit": 0,
             "build": 0,

@@ -437,27 +437,42 @@
         <span class="chat-scope meta"><span data-icon="server"></span>Todos los servidores</span>
       </div>
       <div class="card chat-panel">
-        <p id="chat-status" class="notice warn" role="status" hidden></p>
-        <div class="chat-history">
-          <div id="chat-scroll" tabindex="0" role="region" aria-label="Historial del chat">
+        <div id="chat-tabs" class="detail-tabs" role="tablist" aria-label="Canales del chat" hidden>
+          <button type="button" id="chat-tab-admins" role="tab" data-channel="admins" aria-controls="chat-history-admins" aria-selected="true">
+            <span data-icon="users"></span>Administradores<span class="count" hidden><span id="chat-unread-admins"></span><span class="sr-only"> sin leer</span></span>
+          </button>
+          <button type="button" id="chat-tab-nexobot" role="tab" data-channel="nexobot" aria-controls="chat-history-nexobot" aria-selected="false" tabindex="-1">
+            <span data-icon="chat"></span>NexoBot<span class="count" hidden><span id="chat-unread-nexobot"></span><span class="sr-only"> sin leer</span></span>
+          </button>
+        </div>
+        <div role="status" aria-atomic="true">
+          <p id="chat-status" class="notice warn" hidden></p>
+        </div>
+        <div id="chat-history-admins" class="chat-history">
+          <div id="chat-scroll" tabindex="0" role="region" aria-label="Historial de Administradores">
             <button type="button" class="button small" id="chat-older" hidden>Cargar mensajes anteriores</button>
             <p id="chat-empty" class="empty" role="status">Cargando mensajes…</p>
             <div id="chat-archive"></div>
             <div id="chat-messages" role="log" aria-label="Mensajes nuevos" aria-live="polite" aria-relevant="additions"></div>
-            <p id="chat-typing" role="status" hidden>NexoBot está escribiendo…</p>
           </div>
           <button type="button" class="button accent" id="chat-new" hidden><span data-icon="chevron"></span>Mensajes nuevos</button>
         </div>
+        <div id="chat-history-nexobot" class="chat-history" role="tabpanel" aria-labelledby="chat-tab-nexobot" hidden></div>
+        <p id="chat-typing" hidden></p>
+        <p id="chat-bot-status" class="sr-only" role="status" aria-atomic="true"></p>
         <form id="chat-form">
           <div class="chat-editor">
-            <label for="chat-text" class="sr-only">Mensaje para el chat de administración</label>
+            <label id="chat-label" for="chat-text" class="sr-only">Mensaje para Administradores</label>
             <textarea id="chat-text" rows="2" placeholder="Escribe un mensaje…" aria-describedby="chat-help chat-count chat-error"
               aria-autocomplete="list" aria-haspopup="listbox" aria-controls="chat-options"></textarea>
             <div id="chat-options" role="listbox" aria-label="Mencionar a un participante" hidden></div>
           </div>
           <p id="chat-error" class="notice error" role="alert" hidden></p>
           <div class="chat-actions">
-            <span class="meta" id="chat-help">@ para mencionar<span class="sr-only">. Usa las flechas para elegir, Enter o Tab para insertar y Esc para cerrar.</span><span class="chat-keys"> · <kbd>Enter</kbd> para enviar · <kbd>Mayús</kbd> + <kbd>Enter</kbd> para salto de línea</span></span>
+            <span class="meta" id="chat-help">
+              <span id="chat-mention-help">@ para mencionar<span class="sr-only">. Usa las flechas para elegir, Enter o Tab para insertar y Esc para cerrar.</span></span><span id="chat-bot-help" hidden>NexoBot responde a cada mensaje</span><span class="chat-keys"> · <kbd>Enter</kbd> para enviar · <kbd>Mayús</kbd> + <kbd>Enter</kbd> para salto de línea<span class="sr-only">. </span></span>
+              <span id="chat-admin-note" hidden>NexoBot no contesta aquí. Usa la pestaña NexoBot.</span>
+            </span>
             <span class="mono meta" id="chat-count">0 / 2000</span>
             <button type="submit" class="button accent" id="chat-send" disabled><span data-icon="send"></span>Enviar</button>
           </div>

@@ -4547,10 +4547,94 @@ function setupMap() {
     else { activeTip = node.dataset.marker; displayTip(); }
   });
 }
-// El chat pertenece al central. Cada apertura invalida las respuestas de la vista anterior.
-let chatSession, chatTimer, chatMentions = null;
+// Cada apertura o cambio de canal invalida las respuestas de la vista anterior.
+let chatSession, chatTimer, chatMentions = null, chatChannel = "admins", chatReadVersion = 0;
+const chatDrafts = { admins: { text: "" }, nexobot: { text: "" } };
 const chatDate = new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "short" });
 const chatTime = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" });
+const chatToolNames = {
+  list_servers: "consultando la lista de servidores",
+  server_state: "consultando el estado del servidor",
+  list_files: "consultando la lista de archivos",
+  search_files: "buscando en archivos",
+  read_file: "leyendo un archivo",
+  chatty_channels: "consultando los canales de Chatty",
+  chatty_present: "comprobando quién está en Chatty",
+  chatty_search: "buscando en Chatty",
+  chatty_player_watch: "consultando la actividad del jugador en Chatty",
+  chatty_present_at: "consultando el historial de presencia en Chatty",
+  chatty_cross_deaths: "comparando la presencia en Chatty con las muertes",
+};
+function showChatBotPhase(phase, tool, busy) {
+  const indicator = $("#chat-typing"), status = $("#chat-bot-status");
+  const working = "NexoBot está preparando la respuesta…";
+  let text = busy ? working : "";
+  if (phase === "queued") text = "NexoBot tiene el mensaje en cola…";
+  if (phase === "thinking") text = "NexoBot está pensando…";
+  if (phase === "tools") {
+    const action = Object.hasOwn(chatToolNames, tool) ? chatToolNames[tool] : "usando una herramienta";
+    text = "NexoBot está " + action + "…";
+  }
+  if (indicator.textContent === text) return;
+  indicator.hidden = !text;
+  indicator.textContent = text;
+  // La consulta concreta se puede leer sin anunciar cada paso intermedio.
+  const announcement = text && phase !== "queued" ? working : text;
+  if (status.textContent !== announcement) status.textContent = announcement;
+}
+function selectChatChannel(channel) {
+  chatChannel = channel;
+  try { sessionStorage.setItem("sgp-chat-channel", channel); } catch { /* Solo esta página. */ }
+  if (chatSession?.open && chatSession.channel !== channel) startChatPolling(true, chatSession);
+}
+function showChatTabs(session) {
+  const admins = $("#chat-history-admins");
+  $("#chat-tabs").hidden = !session.botEnabled;
+  $("#chat-admin-note").hidden = !session.botEnabled || session.channel !== "admins";
+  $("#chat-scroll").setAttribute("role", session.botEnabled ? "group" : "region");
+  if (session.botEnabled) {
+    admins.setAttribute("role", "tabpanel");
+    admins.setAttribute("aria-labelledby", "chat-tab-admins");
+  } else {
+    admins.removeAttribute("role");
+    admins.removeAttribute("aria-labelledby");
+  }
+}
+function showChatChannel(session) {
+  const bot = session.channel === "nexobot", input = $("#chat-text");
+  showChatTabs(session);
+  $("#chat-scroll").setAttribute("aria-label", bot ? "Historial de NexoBot" : "Historial de Administradores");
+  for (const tab of $$("#chat-tabs [role=tab]")) {
+    const active = tab.dataset.channel === session.channel;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    const panel = $("#" + tab.getAttribute("aria-controls"));
+    panel.hidden = !active;
+    // Los dos paneles comparten un único historial con sus manejadores de scroll.
+    if (active && !panel.contains($("#chat-scroll"))) panel.append($("#chat-scroll"), $("#chat-new"));
+  }
+  $("#chat-mention-help").hidden = bot;
+  $("#chat-bot-help").hidden = !bot;
+  $("#chat-label").textContent = bot ? "Pregunta a NexoBot" : "Mensaje para Administradores";
+  input.placeholder = bot ? "Pregunta a NexoBot…" : "Escribe un mensaje…";
+  if (bot) {
+    input.removeAttribute("aria-autocomplete");
+    input.removeAttribute("aria-haspopup");
+    input.removeAttribute("aria-controls");
+  } else {
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-haspopup", "listbox");
+    input.setAttribute("aria-controls", "chat-options");
+  }
+  input.value = chatDrafts[session.channel].text;
+  $("#chat-form").hidden = false;
+  updateChatDraft();
+}
+function chatUnread(channel, count) {
+  const id = "#chat-unread-" + channel;
+  setCount(id, count);
+  $(id).parentElement.hidden = !count;
+}
 function chatCount(count) {
   chatMentions = count;
   const label = count ? "Chat, " + count + (count === 1 ? " mención sin leer" : " menciones sin leer") : "Chat";
@@ -4560,36 +4644,63 @@ function chatCount(count) {
   $("#nav-chat").title = label;
 }
 async function checkChatMentions(session) {
-  if (session.pending) return;
-  session.pending = true;
+  if (session.checkingUnread) return;
+  const version = chatReadVersion;
+  session.checkingUnread = true;
   try {
-    const { mentions } = await request("/api/chat/unread");
-    if (session !== chatSession) return;
-    if (chatMentions !== null && mentions > chatMentions) {
-      toast("Te han mencionado en el chat", false, {
-        label: "Abrir chat",
-        run() { switchTab("chat"); $("#chat-text").focus(); },
+    const { mentions, unread } = await request("/api/chat/unread");
+    if (session !== chatSession || version !== chatReadVersion) return;
+    const following = session.open && session.follow ? session.channel : null;
+    if (unread && following !== "nexobot") chatUnread("nexobot", unread.nexobot);
+    if (following === "admins") return;
+    if (unread) chatUnread("admins", unread.admins);
+    if ((!session.open || session.channel !== "admins") && chatMentions !== null && mentions > chatMentions) {
+      toast(session.botEnabled ? "Te han mencionado en Administradores" : "Te han mencionado en el chat", false, {
+        label: session.botEnabled ? "Ir a Administradores" : "Abrir chat",
+        run() {
+          selectChatChannel("admins");
+          if (!chatSession?.open) switchTab("chat");
+          $("#chat-text").focus();
+        },
       });
     }
     chatCount(mentions);
   } catch (error) {
     // Conservar el recuento ante un fallo transitorio. /api/me renovará la cuenta si perdió el permiso.
     if (session === chatSession && error.status === 403) clearInterval(chatTimer);
-  } finally { session.pending = false; }
+  } finally {
+    session.checkingUnread = false;
+    // Una lectura de cualquier canal invalida el recuento que estaba en vuelo.
+    if (session === chatSession && version !== chatReadVersion) checkChatMentions(session);
+  }
 }
 function syncChatPolling() {
   // Abierto lee mensajes, cerrado lee menciones y sin pestaña se detienen ambos.
   const open = allowedView("chat") ? state.tab === "chat" : null;
   if ((chatSession?.open ?? null) === open) return;
+  startChatPolling(open);
+}
+function startChatPolling(open, previous) {
   clearInterval(chatTimer);
-  const session = chatSession = { open, first: null, last: null, people: null };
+  const session = chatSession = {
+    open, channel: chatChannel, first: null, last: null,
+    people: previous?.people, botEnabled: previous?.botEnabled, peopleAt: previous?.peopleAt,
+  };
   if (open !== false && $("#toast button")) put($("#toast"), "");
   if (open) {
     $("#tab-chat").setAttribute("aria-busy", "true");
     $("#chat-empty").textContent = "Cargando mensajes…";
     $("#chat-empty").hidden = false;
-    $("#chat-older").hidden = $("#chat-new").hidden = $("#chat-typing").hidden = true;
-    notice($("#chat-status"), "");
+    $("#chat-older").hidden = $("#chat-new").hidden = true;
+    showChatBotPhase(null);
+    // Una preferencia guardada no demuestra que el bot siga disponible.
+    if (session.channel === "nexobot" && !session.botEnabled) {
+      $("#chat-tabs").hidden = $("#chat-form").hidden = true;
+    } else showChatChannel(session);
+    if (previous?.channel === "nexobot" && previous.botEnabled === false) {
+      session.channelNotice = "NexoBot ya no está disponible. Estás en Administradores.";
+    }
+    notice($("#chat-status"), session.channelNotice || "");
   }
   $("#chat-archive").replaceChildren();
   $("#chat-messages").replaceChildren();
@@ -4724,7 +4835,17 @@ async function loadChatPeople(session) {
     if (session !== chatSession) return;
     const changed = JSON.stringify(participants) !== JSON.stringify(session.people);
     session.people = participants;
-    if (changed && session.completing) showChatOptions();
+    session.peopleAt = Date.now();
+    session.botEnabled = participants.some((p) => p.bot === true || p.id === "nexobot");
+    const focused = document.activeElement;
+    const moveFocus = !session.botEnabled && ($("#chat-tabs").contains(focused) || $("#chat-history-nexobot").contains(focused));
+    if (!session.botEnabled && session.channel === "nexobot") {
+      selectChatChannel("admins");
+    } else if (changed) {
+      showChatTabs(session);
+      if (session.completing) showChatOptions();
+    }
+    if (moveFocus) $("#chat-text").focus();
   } catch { /* El historial sigue disponible. Se reintenta sin borrar la última lista válida. */ }
   finally {
     session.loadingPeople = false;
@@ -4736,16 +4857,29 @@ async function loadChat(session, older = false) {
   const pending = older ? "loadingOlder" : "pending";
   if (session[pending] || (older && (initial || !session.more))) return;
   session[pending] = true;
-  const params = new URLSearchParams({ limit: 50 });
+  if (initial) $("#chat-scroll").setAttribute("aria-busy", "true");
+  const { channel } = session;
+  const params = new URLSearchParams({ channel, limit: 50 });
   if (older) params.set("before_id", session.first);
   else if (!initial) params.set("after_id", session.last);
   try {
+    // Al restaurar NexoBot, no leer ningún canal hasta comprobar los participantes.
+    if (channel === "nexobot" && session.botEnabled === undefined) {
+      await loadChatPeople(session);
+      if (session !== chatSession) return;
+      if (session.botEnabled === undefined) {
+        $("#chat-empty").hidden = true;
+        notice($("#chat-status"), "No se pudo comprobar la disponibilidad de NexoBot. Reintentando…");
+        return;
+      }
+      showChatChannel(session);
+    }
     const [data] = await Promise.all([
       request("/api/chat/messages?" + params),
-      session.people ? null : loadChatPeople(session),
+      !older && (!session.people || Date.now() - session.peopleAt >= 30000) ? loadChatPeople(session) : null,
     ]);
     if (session !== chatSession) return;
-    const { messages, has_more, bot_busy } = data;
+    const { messages, has_more, bot_busy, bot_phase, bot_tool } = data;
     // Solo los mensajes que llegan en directo se anuncian al lector de pantalla.
     const log = $("#chat-scroll"), list = $(older || initial ? "#chat-archive" : "#chat-messages");
     const follow = initial || chatAtEnd(), height = log.scrollHeight;
@@ -4763,20 +4897,31 @@ async function loadChat(session, older = false) {
       log.scrollTop += log.scrollHeight - height;
       return;
     }
+    if (!session.people && !session.botEnabled && (bot_busy || bot_phase)) {
+      session.botEnabled = true;
+      showChatTabs(session);
+    }
     session.last = messages.at(-1)?.id ?? session.last ?? 0;
     if (initial) $("#chat-empty").textContent = "Aún no hay mensajes.";
     $("#chat-empty").hidden = session.first !== null;
-    $("#chat-typing").hidden = !bot_busy;
+    if (channel === "nexobot") showChatBotPhase(bot_phase, bot_tool, bot_busy);
     if (follow) chatToEnd();
     else if (messages.length) $("#chat-new").hidden = false;
     if (initial || messages.length || session.retryRead) {
       session.retryRead = true;
-      await request("/api/chat/read", { last_id: session.last });
-      if (session !== chatSession) return;
+      await request("/api/chat/read", { last_id: session.last, channel });
+      chatReadVersion++;
+      if (session !== chatSession) {
+        checkChatMentions(chatSession);
+        return;
+      }
       session.retryRead = false;
-      chatCount(0);
+      chatUnread(channel, 0);
+      if (channel === "admins") chatCount(0);
     }
-    notice($("#chat-status"), session.people ? "" : "No se pudieron cargar las menciones. Reintentando…");
+    const warning = channel === "nexobot" ? "No se pudo comprobar la disponibilidad de NexoBot. Reintentando…" :
+      "No se pudieron cargar los participantes. Reintentando…";
+    notice($("#chat-status"), session.people ? (initial && session.channelNotice || "") : warning);
   } catch (error) {
     if (session !== chatSession) return;
     if (error.status === 403 && !session.retryRead) clearInterval(chatTimer);
@@ -4784,7 +4929,8 @@ async function loadChat(session, older = false) {
     notice($("#chat-status"), error.message);
   } finally {
     session[pending] = false;
-    if (initial && session === chatSession) $("#tab-chat").removeAttribute("aria-busy");
+    if (initial && session === chatSession) $("#chat-scroll").removeAttribute("aria-busy");
+    if (!older && session === chatSession) checkChatMentions(session);
   }
 }
 
@@ -4802,6 +4948,7 @@ function selectChatOption(index) {
   option.scrollIntoView({ block: "nearest" });
 }
 function showChatOptions() {
+  if (chatSession.channel !== "admins") return;
   const input = $("#chat-text"), list = $("#chat-options");
   const prefix = input.value.slice(0, input.selectionStart);
   const at = prefix.lastIndexOf("@"), query = prefix.slice(at + 1).toLowerCase();
@@ -4809,7 +4956,7 @@ function showChatOptions() {
   if (at < 0 || input.selectionStart !== input.selectionEnd || query.includes("\n") ||
       (at && /[\p{L}\p{N}_]/u.test(prefix[at - 1]))) return;
   chatSession.completing = true;
-  const matches = (chatSession.people || []).filter((p) => p.name.toLowerCase().includes(query));
+  const matches = (chatSession.people || []).filter((p) => !p.bot && p.id !== "nexobot" && p.name.toLowerCase().includes(query));
   if (!matches.length) return;
   list.replaceChildren(...matches.map((person, i) => {
     const option = document.createElement("div");
@@ -4817,16 +4964,31 @@ function showChatOptions() {
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", "false");
     option.dataset.name = person.name;
-    option.innerHTML = esc(person.name) + (person.bot ? ' <span class="chat-ai">IA</span>' : "");
+    option.textContent = person.name;
     return option;
   }));
   list.hidden = false;
   selectChatOption(0);
 }
+function updateChatDraft() {
+  const input = $("#chat-text"), draft = chatDrafts[chatSession.channel];
+  if (draft.text !== input.value) {
+    draft.text = input.value;
+    draft.error = "";
+  }
+  const length = [...draft.text].length;
+  $("#chat-count").textContent = length + " / 2000";
+  input.setAttribute("aria-invalid", String(length > 2000));
+  notice($("#chat-error"), length > 2000 ? "El mensaje admite hasta 2000 caracteres." : draft.error || "");
+  $("#chat-send").disabled = draft.sending || !draft.text.trim() || length > 2000;
+}
 function setupChat() {
   const log = $("#chat-scroll"), input = $("#chat-text"), list = $("#chat-options");
   const form = $("#chat-form"), send = $("#chat-send");
-  let sending = false;
+  try {
+    if (sessionStorage.getItem("sgp-chat-channel") === "nexobot") chatChannel = "nexobot";
+  } catch { /* Almacenamiento deshabilitado. */ }
+  bindTabs($$("#chat-tabs [role=tab]"), (tab) => selectChatChannel(tab.dataset.channel));
   new ResizeObserver(() => {
     if (chatSession?.open && chatSession.follow) chatToEnd();
   }).observe(log);
@@ -4842,18 +5004,11 @@ function setupChat() {
     chatToEnd();
     log.focus({ preventScroll: true });
   });
-  function updateDraft() {
-    const length = [...input.value].length;
-    $("#chat-count").textContent = length + " / 2000";
-    input.setAttribute("aria-invalid", String(length > 2000));
-    if (length > 2000) notice($("#chat-error"), "El mensaje admite hasta 2000 caracteres.");
-    send.disabled = sending || !input.value.trim() || length > 2000;
-  }
   function choose(option) {
     const end = input.selectionStart;
     input.setRangeText("@" + option.dataset.name + " ", input.value.lastIndexOf("@", end - 1), end, "end");
     closeChatOptions();
-    updateDraft();
+    updateChatDraft();
     input.focus();
   }
   list.addEventListener("mousedown", (event) => event.preventDefault());
@@ -4863,8 +5018,7 @@ function setupChat() {
   });
   input.addEventListener("blur", closeChatOptions);
   input.addEventListener("input", (event) => {
-    notice($("#chat-error"), "");
-    updateDraft();
+    updateChatDraft();
     showChatOptions();
     // El filtro es local. Al iniciar otra mención se incorporan altas o cambios de nombre.
     if (event.data === "@" && chatSession.completing) loadChatPeople(chatSession);
@@ -4895,23 +5049,26 @@ function setupChat() {
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!chatSession.open || send.disabled) return;
-    const text = input.value;
-    sending = true;
-    updateDraft();
+    if (!chatSession.open || form.hidden || send.disabled) return;
+    const { channel } = chatSession, draft = chatDrafts[channel], text = input.value;
+    draft.sending = true;
+    draft.error = "";
+    updateChatDraft();
     closeChatOptions();
-    notice($("#chat-error"), "");
     input.focus();
     try {
-      await request("/api/chat/messages", { text });
-      if (input.value === text) input.value = "";
+      await request("/api/chat/messages", { text, channel });
+      if (draft.text === text) draft.text = "";
       // Leer desde el último id mostrado incluye también los mensajes cruzados durante el POST.
-      if (chatSession.open) loadChat(chatSession);
+      if (chatSession.open && chatSession.channel === channel) loadChat(chatSession);
     } catch (error) {
-      notice($("#chat-error"), error.message);
+      draft.error = error.message;
     } finally {
-      sending = false;
-      updateDraft();
+      draft.sending = false;
+      if (chatSession.open && chatSession.channel === channel) {
+        input.value = draft.text;
+        updateChatDraft();
+      }
     }
   });
 }

@@ -27,7 +27,7 @@ from ..deps import (
     require_perm,
 )
 from ..routes.orders import actor_text
-from .chat import MAX_LIMIT, MAX_TEXT_CHARS, mention_ids
+from .chat import CHANNELS, DEFAULT_CHANNEL, MAX_LIMIT, MAX_TEXT_CHARS, mention_ids
 
 router = APIRouter()
 
@@ -35,6 +35,15 @@ CHAT_PERM = "chat.use"
 
 #: Mayor entero que SQLite guarda en una columna INTEGER (64 bits con signo).
 MAX_CHAT_ID = 2**63 - 1
+
+
+def _valid_channel(value: Any) -> str:
+    """Canal de la petición: ausente = `admins`; cualquier otro valor = 400."""
+    if value is None:
+        return DEFAULT_CHANNEL
+    if isinstance(value, str) and value in CHANNELS:
+        return value
+    raise HTTPException(400, "canal inválido (admins o nexobot)")
 
 
 def _chat_id(value: Any, label: str) -> int:
@@ -81,22 +90,26 @@ async def api_chat_messages(
     after_id: str | None = Query(None),
     before_id: str | None = Query(None),
     limit: int = Query(50),
+    channel: str | None = Query(None),
 ) -> JSONResponse:
-    """Página de mensajes en orden ascendente (`after_id` sondeo, `before_id` historial)."""
+    """Página de mensajes del canal en orden ascendente (`after_id` sondeo, `before_id` historial)."""
     size = max(1, min(int(limit), MAX_LIMIT))
+    canal = _valid_channel(channel)
     # Se validan como texto: un `²` o un entero de más de 64 bits es un 400 del
     # cliente, no un 500 del servidor (BRIEF §A11).
     after = None if after_id is None else _chat_id(after_id, "after_id")
     before = None if before_id is None else _chat_id(before_id, "before_id")
     central = _central(request)
     messages, has_more = central.chat.messages(
-        after_id=after, before_id=before, limit=size
+        after_id=after, before_id=before, limit=size, channel=canal
     )
     return JSONResponse(
         {
             "messages": messages,
             "has_more": has_more,
             "bot_busy": central.nexobot.busy,
+            "bot_phase": central.nexobot.phase,
+            "bot_tool": central.nexobot.tool,
         }
     )
 
@@ -110,6 +123,7 @@ async def api_chat_send(
     require_csrf(request)
     central = _central(request)
     body = await form_or_json(request)
+    canal = _valid_channel(body.get("channel"))
     raw = body.get("text")
     text = raw.strip() if isinstance(raw, str) else ""
     if not text:
@@ -129,8 +143,9 @@ async def api_chat_send(
         author_name=known.get(account) or principal.name or account,
         text=text,
         mentions=mentions,
+        channel=canal,
     )
-    # Auditoría sin el texto: solo que se publicó y qué mensaje.
+    # Auditoría sin el texto: solo que se publicó, qué mensaje y en qué canal.
     audit.log_v3(
         get_config(request).db_path,
         "chat_post",
@@ -139,7 +154,7 @@ async def api_chat_send(
         ip=principal.ip,
         actor=actor_text(principal),
         result="ok",
-        detail=f"chat_message_id={message['id']}",
+        detail=f"chat_message_id={message['id']} channel={canal}",
         at=moment,
     )
     central.nexobot.on_message(message)
@@ -160,7 +175,7 @@ async def api_chat_unread(
     request: Request,
     principal: Principal = Depends(require_perm(CHAT_PERM)),
 ) -> JSONResponse:
-    """Menciones sin leer, última lectura y último mensaje."""
+    """Menciones sin leer, última lectura, último mensaje y no leídos por canal."""
     return JSONResponse(_central(request).chat.unread_mentions(_account(principal)))
 
 
@@ -169,11 +184,17 @@ async def api_chat_read(
     request: Request,
     principal: Principal = Depends(require_perm(CHAT_PERM)),
 ) -> JSONResponse:
-    """Marca hasta `last_id`; solo avanza, nunca retrocede."""
+    """Marca hasta `last_id` en el canal (por defecto `admins`); solo avanza."""
     require_csrf(request)
     body = await form_or_json(request)
+    canal = _valid_channel(body.get("channel"))
     value = _chat_id(body.get("last_id"), "last_id")
     central = _central(request)
-    # Nunca por delante del último mensaje: si no, una cuenta se perdería menciones futuras.
-    central.chat.mark_read(_account(principal), min(value, central.chat.latest_id()))
+    # Nunca por delante del último mensaje del canal: si no, una cuenta se
+    # perdería menciones futuras.
+    central.chat.mark_read(
+        _account(principal),
+        min(value, central.chat.latest_id(channel=canal)),
+        channel=canal,
+    )
     return JSONResponse({"ok": True})

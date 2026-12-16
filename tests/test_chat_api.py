@@ -251,7 +251,12 @@ def test_unread_and_read_only_advance(tmp_path: Path) -> None:
     # El dueño ve la mención pendiente.
     with central_client(cfg, principal(owner=True)) as client:
         unread = client.get("/api/chat/unread").json()
-        assert unread == {"mentions": 1, "last_read_id": 0, "latest_id": message["id"]}
+        assert unread == {
+            "mentions": 1,
+            "last_read_id": 0,
+            "latest_id": message["id"],
+            "unread": {"admins": 1, "nexobot": 0},
+        }
 
         assert post(client, "/api/chat/read", {"last_id": message["id"]}).json() == {"ok": True}
         after = client.get("/api/chat/unread").json()

@@ -80,6 +80,7 @@ async function loadServers(me = state.me) {
     else if (Object.hasOwn(s, "fps")) sampleFps(s.id, s.fps?.avg, SERVER_POLL_MS);
   }
   renderServers();
+  globalSearch.refresh();
 }
 let pollingServers = false;
 async function pollServers() {
@@ -134,6 +135,7 @@ function renderServerNote() {
 function selectServer(id) {
   const selected = servers.find((item) => item.id === id);
   if (!selected || server.id === id) return;
+  globalSearch.close();
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
@@ -260,10 +262,10 @@ function configureAccount(me) {
   if (allowedView("chat")) setupChat();
   if (allowedView("events")) setupEventHistory();
   if (allowedView("chatty")) window.Chatty?.setup();
-  $("#quick-search").hidden = !allowedView("players");
+  $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
   put($("#shortcut-list"), views.filter(([id]) => allowedView(id)).map(([id, label]) =>
     `<div data-shortcut="${id}"><dt>${id === "lists" ? listTitle() : label}</dt><dd><kbd>g</kbd> <kbd>${viewKeys[id]}</kbd></dd></div>`).join("") +
-    (allowedView("players") ? "<div><dt>Buscar jugador</dt><dd><kbd>/</kbd></dd></div>" : "") +
+    "<div><dt>Buscar en el panel</dt><dd><kbd>/</kbd>, <kbd>Ctrl</kbd> + <kbd>K</kbd> o <kbd>⌘</kbd> + <kbd>K</kbd></dd></div>" +
     "<div><dt>Mostrar atajos</dt><dd><kbd>?</kbd></dd></div>");
   $(".account").hidden = false;
   renderAccountIdentity(me);
@@ -627,7 +629,6 @@ function renderHealth() {
     const trend = $("#server-list [aria-current=true] .server-fps");
     if (trend) put(trend, health ? fpsTrend(server.id) : "");
   }
-  $("#quick-search").disabled = server?.status === "unknown";
   if (!health) {
     renderDiagnostics(null, []);
     $("#open-health").title = "Estado sin actualizar";
@@ -665,10 +666,12 @@ function renderHealth() {
 
 function playerKey(player) { return player.uid || player.steam64; }
 const snapshotPlayers = new Map(), steamByUid = new Map();
+const playerSearch = new WeakMap();
 function indexPlayers() {
   snapshotPlayers.clear();
   steamByUid.clear();
   for (const player of state.data?.players || []) {
+    playerSearch.set(player, searchText([player.name, player.uid, player.steam64, player.group_name].join(" ")));
     if (!validSteam(player.steam64)) continue;
     snapshotPlayers.set(player.steam64, player);
     if (player.uid) steamByUid.set(player.uid, player.steam64);
@@ -679,6 +682,13 @@ function indexPlayers() {
     if (!entry.steam64 && entry.uid && row.eventSteam !== steamByUid.get(entry.uid)) renderEventRow(row, entry);
   }
 }
+function searchText(value) {
+  return String(value ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+function matchesTask(task, needle) {
+  return searchText(task.title).includes(needle) ||
+    (/^#?\d+$/.test(needle) && String(task.id).includes(needle.replace(/^#/, "")));
+}
 function renderPlayers() {
   const data = state.data;
   setCount("#metric-online", onlineCountKnown(data?.health) ? data.counts.online : null);
@@ -688,8 +698,8 @@ function renderPlayers() {
   const groupsOn = data?.health?.groups?.status !== "absent", columns = groupsOn ? 7 : 6;
   $("#players-group-col").hidden = !groupsOn;
   $("#metric-groups-tile").hidden = !groupsOn;
-  const needle = state.filter.trim().toLocaleLowerCase("es");
-  const players = data?.players.filter((p) => !needle || [p.name, p.uid, p.steam64, p.group_name].join(" ").toLocaleLowerCase("es").includes(needle));
+  const needle = searchText(state.filter.trim());
+  const players = data?.players.filter((p) => !needle || playerSearch.get(p).includes(needle));
   setCount("#players-count", players?.length);
   const rows = players?.map((p) => {
     const key = playerKey(p), event = p.last_event, identified = validSteam(p.steam64);
@@ -1932,7 +1942,7 @@ function selectOwnCard() {
   state.selected = { kind: "self", id: state.me.steam64 };
   renderDetail();
 }
-function openDetail(kind, id, opener) {
+function openDetail(kind, id, opener, returnFocus = opener) {
   const entry = opener?.closest("#event-list li, #events-body tr")?.eventEntry;
   if (kind === "player" && !canOpenCard(id)) {
     toast(!validSteam(id) ? unidentifiedHint : permissionMessage());
@@ -1943,7 +1953,7 @@ function openDetail(kind, id, opener) {
   const name = opener?.matches("[data-card]") ? opener.textContent : opener?.item?.name;
   state.selected = { kind, id, entry, name };
   renderDetail();
-  showDialog($("#detail"), opener);
+  showDialog($("#detail"), returnFocus);
   $("#detail").scrollTop = 0;
   if (kind === "player") loadCard(state.selected);
 }
@@ -5541,6 +5551,7 @@ async function loadView(name, force = false) {
     if (eventsLoad) await eventsLoad;
     if (sequence === viewRequests[name]) {
       panel.removeAttribute("aria-busy");
+      if (name === "tasks") globalSearch.refresh();
       if (poll?.dirty && state.tab === name) loadView(name);
     }
   }
@@ -5599,6 +5610,7 @@ async function refresh(retryImage = false) {
       if (server) loadGameClock(retryMissingImage);
       renderHealth();
       if (has("players.view")) { indexPlayers(); renderPlayers(); renderGroups(); }
+      globalSearch.refresh();
       renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
       // Tareas tiene su propio intervalo de 20 s.
@@ -5674,11 +5686,256 @@ function bindTabs(tabs, activate) {
     });
   });
 }
+// Cinco coincidencias iniciales por grupo. Jugadores y Tareas delegan el resto
+// en su vista filtrada. Los grupos sin filtro propio se amplían aquí.
+const globalSearch = (() => {
+  const panel = $("#search-panel"), input = $("#global-search"), toggle = $("#search-toggle");
+  const dialog = $("#search-dialog"), mobile = matchMedia("(max-width: 720px)");
+  const popup = $("#search-popup"), list = $("#search-results"), status = $("#search-status");
+  const clear = $("#search-clear"), note = $("#search-note"), expanded = new Set();
+  let opener, timer, options = [], active = -1, askedForTasks = false, moving = false;
+
+  function open() {
+    if (input.disabled) return;
+    if (mobile.matches && !dialog.open) {
+      opener = document.activeElement === document.body ? toggle : document.activeElement;
+      // Solo al cancelar devolvemos el foco. Evitar que close() lo haga antes de navegar.
+      opener.blur();
+      render();
+      dialog.showModal();
+    }
+    input.focus();
+    input.select();
+  }
+  function close(restore = false) {
+    const target = opener;
+    opener = null;
+    input.value = "";
+    updateQuery();
+    popup.hidden = true;
+    if (dialog.open) dialog.close();
+    if (restore) {
+      recoverFocus(target);
+      if (panel.contains(document.activeElement) || document.activeElement === document.body) {
+        (mobile.matches ? toggle : $("#nav-" + state.tab))?.focus({ preventScroll: true });
+      }
+    }
+  }
+  function layout() {
+    const keep = dialog.open || panel.contains(document.activeElement) || !!input.value;
+    const start = input.selectionStart, end = input.selectionEnd, scroll = popup.scrollTop;
+    moving = true;
+    if (mobile.matches) {
+      dialog.append(panel);
+      if (keep) dialog.showModal();
+    } else {
+      if (dialog.open) dialog.close();
+      dialog.before(panel);
+    }
+    if (keep) {
+      if (!timer) render();
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(start, end);
+      popup.scrollTop = scroll;
+    }
+    moving = false;
+  }
+  function highlight(index, scroll = false) {
+    const previous = document.getElementById(input.getAttribute("aria-activedescendant"));
+    previous?.setAttribute("aria-selected", "false");
+    active = index;
+    const option = document.getElementById("search-option-" + index);
+    if (!option) { input.removeAttribute("aria-activedescendant"); return; }
+    input.setAttribute("aria-activedescendant", option.id);
+    option.setAttribute("aria-selected", "true");
+    if (scroll) option.scrollIntoView({ block: "nearest" });
+  }
+  function activate(index) {
+    // Un clic durante el debounce solo puede abrir la misma coincidencia si sigue presente.
+    if (timer) {
+      const key = options[index]?.key;
+      clearTimeout(timer);
+      render();
+      index = options.findIndex((item) => item.key === key);
+    }
+    const choice = options[index];
+    if (!choice) return;
+    if (!choice.run) {
+      expanded.add(choice.key);
+      render(index);
+      input.focus({ preventScroll: true });
+      return;
+    }
+    const origin = opener || (mobile.matches ? toggle : input);
+    close();
+    choice.run(origin);
+  }
+  function showPlayers(query) {
+    switchTab("players");
+    state.filter = $("#search").value = query;
+    renderPlayers();
+    $("#search").focus();
+  }
+  function help() {
+    const categories = ["vistas"];
+    if (allowedView("players")) categories.push("jugadores");
+    if (allowedView("groups")) categories.push("grupos");
+    if (allowedView("tasks")) categories.push("tareas");
+    if (servers.length > 1) categories.push("servidores");
+    return "Busca " + new Intl.ListFormat("es", { type: "disjunction" }).format(categories) + ".";
+  }
+  function render(reveal = -1) {
+    timer = null;
+    const query = input.value.trim(), needle = searchText(query);
+    const previous = options[active]?.key;
+    let html = "", total = 0, taskNote = "", busy = false;
+    popup.hidden = !needle && !mobile.matches;
+    options = [];
+    function option(key, glyph, label, detail, run) {
+      const index = options.push({ key, run }) - 1;
+      const extra = detail ? `<small${validSteam(detail) ? ' class="steam-id"' : ""}>${esc(detail)}</small>` : "";
+      return `<div id="search-option-${index}" role="option" aria-selected="false" data-index="${index}">` +
+        icon(glyph) + `<span>${esc(label)}</span>` + extra + "</div>";
+    }
+    function group(name, matches, row, more) {
+      if (!matches.length) return;
+      total += matches.length;
+      const key = "more:" + name, count = number.format(matches.length);
+      const shown = expanded.has(key) ? matches : matches.slice(0, 5);
+      html += `<div role="group" aria-label="${name}, ${count}"><div class="search-heading" aria-hidden="true">${name}<span class="count">${count}</span></div>`;
+      html += shown.map(row).join("");
+      if (matches.length > shown.length) html += option(key, "arrow", "Ver " + number.format(matches.length - shown.length) + " más", "", more);
+      html += "</div>";
+    }
+    if (needle) {
+      const matches = (value) => searchText(value).includes(needle);
+      const label = ([id, name]) => id === "lists" ? listTitle() : name;
+      group("Vistas", views.filter((view) => allowedView(view[0]) && matches(label(view))),
+        (view) => option("tab:" + view[0], view[2], label(view), "", () => {
+          switchTab(view[0]);
+          $("#nav-" + view[0]).focus({ preventScroll: true });
+        }));
+
+      if (allowedView("players")) {
+        const players = (state.data?.players || []).filter((p) => playerSearch.get(p).includes(needle));
+        if (server?.status !== "unknown" && canOpenCard(query) && !snapshotPlayers.has(query)) {
+          players.unshift({ name: "Abrir ficha por Steam64", steam64: query });
+        }
+        group("Jugadores", players, (p) => {
+          const identified = canOpenCard(p.steam64);
+          return option("player:" + playerKey(p), "user", p.name || "Sin nombre", identified ? p.steam64 : "Sin Steam64 · Ver en Jugadores",
+            (origin) => identified ? openDetail("player", p.steam64, null, origin) : showPlayers(query));
+        }, () => showPlayers(query));
+      }
+      if (allowedView("groups")) {
+        group("Grupos", (state.data?.groups || []).filter((g) => matches(g.name) || matches(g.id)),
+          (g) => option("group:" + g.id, "layers", g.name || g.id, g.name && g.id,
+            (origin) => openDetail("group", g.id, null, origin)));
+      }
+      if (allowedView("tasks")) {
+        if (!askedForTasks) { askedForTasks = true; taskBoard.prepareSearch(); }
+        group("Tareas", taskBoard.tasks.filter((task) => matchesTask(task, needle)),
+          (task) => option("task:" + task.id, "tasks", task.title, "#" + task.id, () => taskBoard.openResult(task)),
+          () => taskBoard.showMatches(query));
+        busy = $("#tab-tasks").hasAttribute("aria-busy");
+        if (busy) taskNote = "Buscando tareas…";
+        else if (!$("#tasks-error").hidden) taskNote = "No se pudieron actualizar las tareas.";
+      }
+      if (servers.length > 1) {
+        group("Servidores", servers.filter((s) => matches(s.name) || matches(s.id)),
+          (s) => option("server:" + s.id, "server", s.name || s.id, s.id === server.id ? "Actual" : s.name && s.id, () => {
+            selectServer(s.id);
+            $("#server-select").focus();
+          }));
+      }
+    }
+    put(list, html);
+    list.hidden = !options.length;
+    input.setAttribute("aria-expanded", String(!list.hidden));
+    const message = !needle ? help() : [!total && !busy ? "Sin resultados." : "", taskNote].filter(Boolean).join(" ");
+    note.textContent = message;
+    if (message) input.setAttribute("aria-describedby", note.id);
+    else input.removeAttribute("aria-describedby");
+    const count = total === 1 ? "1 resultado" : number.format(total) + " resultados";
+    const announcement = !needle ? "" : !total && busy ? "Buscando tareas para «" + query + "»…" :
+      count + " para «" + query + "»." + (taskNote ? " " + taskNote : "");
+    if (status.textContent !== announcement) status.textContent = announcement;
+    const index = reveal >= 0 ? reveal : options.findIndex((choice) => choice.key === previous);
+    if (index < 0) popup.scrollTop = 0;
+    highlight(index >= 0 ? index : options.length ? 0 : -1, reveal >= 0);
+  }
+  function refresh() {
+    if (!popup.hidden && !timer) render();
+  }
+  function updateQuery() {
+    clearTimeout(timer);
+    clear.hidden = !input.value;
+    expanded.clear();
+    if (!input.value.trim()) { askedForTasks = false; render(); return; }
+    timer = setTimeout(render, 120);
+  }
+
+  layout();
+  mobile.addEventListener("change", layout);
+  toggle.addEventListener("click", open);
+  $("#search-close").addEventListener("click", () => close(true));
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(true); });
+  input.addEventListener("focus", (event) => {
+    if (moving || dialog.open || panel.contains(event.relatedTarget)) return;
+    opener = event.relatedTarget;
+    if (!input.value) render();
+  });
+  input.addEventListener("input", updateQuery);
+  $(".search-bar .search").addEventListener("mousedown", (event) => {
+    if (event.target.closest("input, button")) return;
+    event.preventDefault();
+    input.focus();
+  });
+  clear.addEventListener("click", () => {
+    input.focus();
+    input.value = "";
+    updateQuery();
+  });
+  panel.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.defaultPrevented) return;
+    if (event.key === "Escape") { event.preventDefault(); close(true); return; }
+    if (event.target !== input || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    if (timer) { clearTimeout(timer); render(); }
+    if (!options.length) return;
+    if (event.key === "Enter") activate(active);
+    else highlight((active + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length, true);
+  });
+  list.addEventListener("mousedown", (event) => {
+    if (event.target.closest("[role=option]")) event.preventDefault();
+  });
+  popup.addEventListener("mouseup", () => {
+    if (document.activeElement === popup) input.focus({ preventScroll: true });
+  });
+  list.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse") return;
+    const row = event.target.closest("[role=option]");
+    if (row && Number(row.dataset.index) !== active) highlight(Number(row.dataset.index));
+  });
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest("[role=option]");
+    if (row) activate(Number(row.dataset.index));
+  });
+  panel.addEventListener("focusout", (event) => {
+    if (!moving && !mobile.matches && !panel.contains(event.relatedTarget)) close();
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if ((timer || !popup.hidden) && !panel.contains(event.target)) close();
+  });
+  return { open, close, refresh, hasQuery: () => !popup.hidden && !!input.value.trim() };
+})();
+
 function setupConsole() {
   $$(".view > .card > .table-wrap table").forEach(prepareTable);
   const themes = $$(".theme-switch input"), enabled = $("#shortcuts-enabled");
   function showPreferences() {
     document.body.classList.toggle("no-keys", !enabled.checked);
+    $("#global-search").setAttribute("aria-keyshortcuts", (enabled.checked ? "/ " : "") + "Control+k Meta+k");
   }
   try {
     const preference = localStorage.getItem("sgp-theme");
@@ -5699,23 +5956,27 @@ function setupConsole() {
   $("#poll-label").textContent = "Cada " + age(POLL_MS / 1000);
   $("#inspect-health").addEventListener("click", (event) => showDialog($("#health-dialog"), event.currentTarget));
   $("#shortcuts").addEventListener("click", (event) => showDialog($("#shortcut-dialog"), event.currentTarget));
-  const findPlayer = () => {
-    if (!allowedView("players") || server?.status === "unknown") return;
-    if (state.tab !== "players") switchTab("players");
-    $("#search").focus();
-    $("#search").select();
-  };
-  $("#quick-search").addEventListener("click", findPlayer);
+  $("#quick-search").addEventListener("click", globalSearch.open);
   let prefix = 0;
   document.addEventListener("pointerdown", () => { prefix = 0; });
   document.addEventListener("keydown", (event) => {
     const go = performance.now() < prefix;
     prefix = 0;
-    if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
-        !enabled.checked || !state.me || $("dialog[open]") || event.target.isContentEditable ||
-        event.target.closest("input, textarea, select, [role=textbox], [role=combobox]")) return;
+    if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
+        !state.me || $("dialog[open]:not(#search-dialog)")) return;
     const key = event.key.toLowerCase();
-    if (go) {
+    const editing = event.target.isContentEditable || event.target.closest("input, textarea, select, [role=textbox], [role=combobox]");
+    if (editing && event.target !== $("#global-search")) return;
+    if ((event.ctrlKey || event.metaKey) && key === "k" && !event.shiftKey) {
+      event.preventDefault();
+      globalSearch.open();
+      return;
+    }
+    if (editing || event.ctrlKey || event.metaKey || !enabled.checked || $("#search-dialog").open) return;
+    if (key === "/") {
+      event.preventDefault();
+      globalSearch.open();
+    } else if (go) {
       const tab = $$(".tab").find((button) => viewKeys[button.dataset.tab] === key);
       if (tab && allowedView(tab.dataset.tab)) {
         event.preventDefault();
@@ -5724,9 +5985,6 @@ function setupConsole() {
       }
     } else if (key === "g") {
       prefix = performance.now() + 1500;
-    } else if (key === "/" && allowedView("players") && server?.status !== "unknown") {
-      event.preventDefault();
-      findPlayer();
     } else if (key === "?") {
       event.preventDefault();
       showDialog($("#shortcut-dialog"), document.activeElement);
@@ -6047,25 +6305,56 @@ const taskBoard = (() => {
   const boardError = $("#tasks-error"), detailStatus = $("#task-detail-status");
   const compose = $("#task-compose"), text = $("#task-text"), files = $("#task-files");
   const filters = $("#tasks-filter"), picker = $("#task-picker"), accounts = $("#task-accounts");
+  const queryButton = $("#tasks-query");
   const filterKey = () => "sgp-tasks-filter-" + server.id;
   const noAccess = "Ya no tiene acceso a las tareas";
   const editable = () => has("tasks.edit");
   const visible = () => state.tab === "tasks" && !document.hidden;
-  const canLoad = () => visible() && !writing && !drag && !mover.open && !picker.open;
+  const canLoad = () => (visible() || globalSearch.hasQuery()) && !writing && !drag && !mover.open && !picker.open;
   const inColumn = (id) => data.tasks.filter((task) => task.column === id && matchesFilter(task));
   const current = () => data.tasks.find((task) => task.id === selected);
   const columnName = (id) => data.columns.find((col) => col.id === id).label;
   let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
   let missingControls = null, filter = "all", draftAssignee;
+  let taskQuery = "", preferredFilter = "all", pendingRender = false, nextRead = 0;
+
+  // Compartir la lectura y la invalidación del tablero, sin activar su sondeo
+  // ni construir tarjetas en una pestaña oculta por cada búsqueda.
+  function prepareSearch() {
+    if (!panel.hasAttribute("aria-busy") && performance.now() >= nextRead) loadView("tasks");
+  }
+  function openResult(task) {
+    switchTab("tasks", false);
+    openDetail(task, $("#task-open-" + task.id) || $("#nav-tasks"));
+  }
+  function showMatches(query) {
+    taskQuery = searchText(query);
+    filter = "all";
+    queryButton.firstElementChild.textContent = "Búsqueda «" + query + "»";
+    queryButton.title = "Quitar filtro de búsqueda «" + query + "»";
+    queryButton.setAttribute("aria-label", queryButton.title);
+    queryButton.hidden = false;
+    pendingRender = true;
+    switchTab("tasks");
+    queryButton.focus();
+  }
+  queryButton.onclick = () => {
+    taskQuery = "";
+    filter = preferredFilter;
+    queryButton.hidden = true;
+    render();
+    filters.querySelector('[aria-pressed="true"]').focus();
+  };
 
   function matchesFilter(task) {
+    if (taskQuery && !matchesTask(task, taskQuery)) return false;
     if (filter === "none") return !task.assignee;
     if (filter === "me") return !!task.assignee && task.assignee.steam64 === state.me.steam64;
     return true;
   }
   filters.onclick = (event) => {
     if (!data || !event.target.value || drag) return;
-    filter = event.target.value;
+    preferredFilter = filter = event.target.value;
     try { localStorage.setItem(filterKey(), filter); } catch { /* Solo esta página. */ }
     render();
   };
@@ -6137,11 +6426,16 @@ const taskBoard = (() => {
     clearDraft();
     board.replaceChildren();
     filters.hidden = true;
+    queryButton.hidden = true;
+    taskQuery = "";
+    pendingRender = false;
+    nextRead = 0;
     filter = "all";
     try {
       const saved = localStorage.getItem(filterKey());
       if (saved === "me" || saved === "none") filter = saved;
     } catch { /* Almacenamiento deshabilitado. */ }
+    preferredFilter = filter;
     $("#tasks-server").textContent = server.name || server.id;
     $("#tasks-readonly").hidden = true;
     $("#task-new").hidden = $("#tasks-retry").hidden = true;
@@ -6152,6 +6446,7 @@ const taskBoard = (() => {
   }
   function schedule() {
     clearInterval(timer);
+    if (visible() && pendingRender) render();
     if (visible()) timer = setInterval(() => loadView("tasks"), TASK_POLL_MS);
   }
   document.addEventListener("visibilitychange", () => {
@@ -6164,12 +6459,14 @@ const taskBoard = (() => {
     try {
       const result = await request(serverPath("tasks"));
       if (sequence !== viewRequests.tasks || !canLoad()) return;
+      nextRead = performance.now() + TASK_POLL_MS;
       result.tasks.sort((a, b) => a.position - b.position);
       const changed = JSON.stringify(result) !== JSON.stringify(data);
       $("#tasks-server").textContent = server.name || server.id;
       if (changed) {
         data = result;
-        render();
+        if (visible()) render();
+        else pendingRender = true;
         if (editor.open) showDraftAssignee(draftAssignee);
       }
       $("#tasks-retry").hidden = true;
@@ -6275,6 +6572,7 @@ const taskBoard = (() => {
     return item;
   }
   function render() {
+    pendingRender = false;
     const focus = board.contains(document.activeElement) && document.activeElement;
     const total = data.tasks.filter(matchesFilter).length;
     filters.hidden = false;
@@ -6283,7 +6581,7 @@ const taskBoard = (() => {
     $("#tasks-readonly").hidden = editable();
     const filterName = filters.querySelector('[aria-pressed="true"]').textContent;
     $("#tasks-progress").textContent = total ? inColumn("hecho").length + " de " + total + " completadas" :
-      data.tasks.length ? "Sin tareas en «" + filterName + "»" : "";
+      data.tasks.length ? taskQuery ? "Sin coincidencias" : "Sin tareas en «" + filterName + "»" : "";
     board.replaceChildren();
     for (const col of data.columns) {
       const section = el("section", "task-lane");
@@ -6829,7 +7127,7 @@ const taskBoard = (() => {
     });
   };
 
-  return { reset, load, schedule, canLoad };
+  return { reset, load, schedule, canLoad, prepareSearch, openResult, showMatches, get tasks() { return data?.tasks || []; } };
 })();
 
 setup();

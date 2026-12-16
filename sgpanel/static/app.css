@@ -275,6 +275,8 @@ tbody tr:hover, tbody tr:focus-within { background: var(--raised); }
 :is(#players-body, #groups-body) .secondary:not(:empty)::before { content: " · "; color: var(--dim); }
 #players-body td:last-child { white-space: nowrap; }
 @media (min-width: 701px) {
+  .directory > .sort-note { display: none; }
+  .directory th { overflow-wrap: normal; }
   #tab-groups table { min-width: 758px; }
   #tab-access table, #tab-bans table, #sessions-list table, #mine-list table { min-width: 660px; }
 }
@@ -1419,6 +1421,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .card-bar h2 { font-size: 13px; }
   .search { width: 100%; }
   .search input { min-height: 36px; font-size: 14px; }
+  .directory > .sort-note { padding: 8px 12px 0; }
   .directory .table-wrap { max-height: none; }
   .table-wrap:has(.reflow) { overflow: visible; }
   .console .table-wrap table.reflow { width: 100%; min-width: 0; display: block; }
@@ -1523,7 +1526,6 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .metrics dt { font-size: 11.5px; }
   .account { margin: 4px 0 4px 6px; }
   .account strong { white-space: normal; }
-  #players-body tr[data-player] { grid-template-columns: minmax(0, 1fr) minmax(111px, .8fr); }
   .top-actions { padding-right: 3px; }
 }
 /* CFTools en la ficha central */

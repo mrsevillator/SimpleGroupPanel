@@ -502,23 +502,28 @@ function whenJoined(ms) { return ms == null ? "—" : age(ms / 1000) + " desde e
 function badge(label, tone = "") { return `<span class="badge ${tone}">${esc(label)}</span>`; }
 const unidentifiedHint = "No se puede abrir la ficha sin un Steam64 válido.";
 function connection(online) { return online == null ? badge("Sin confirmar", "warn") : online ? badge("En línea", "good") : badge("Desconectado"); }
-// Tiempo de la sesión en curso desde `online_since` (UTC con `Z`, del agente).
+// El agente envía UTC con Z. Comprobamos el día porque Date normaliza fechas como el 30 de febrero.
 function onlineFor(since) {
-  const start = since ? Date.parse(since) : NaN;
-  if (!Number.isFinite(start)) return "";
-  const minutes = Math.floor(Math.max(0, Date.now() - start) / 60000);
+  const utc = typeof since === "string" && /^\d{4}-\d{2}-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.exec(since);
+  if (!utc) return "";
+  const start = Date.parse(since);
+  if (!Number.isFinite(start) || new Date(start).getUTCDate() !== Number(utc[1])) return "";
+  const elapsed = Date.now() - start;
+  if (elapsed < -60000) return ""; // Admitimos hasta un minuto de desfase entre navegador y agente.
+  const minutes = Math.floor(Math.max(0, elapsed) / 60000);
   return minutes < 1 ? "< 1 min" : duration(minutes);
 }
-function onlineLabel(since) { const time = onlineFor(since); return time ? "En línea · " + time : "En línea"; }
+function onlineLabel(since) { const time = onlineFor(since); return time ? "En línea · " + time : ""; }
 function onlineBadge(online, since) {
-  if (online !== true || !onlineFor(since)) return connection(online);
-  return `<span class="badge good" data-online-since="${esc(since)}" title="Conectado desde ${esc(dateTime(since).replace(/Z$/, ""))} UTC">${esc(onlineLabel(since))}</span>`;
+  const label = online === true && onlineLabel(since);
+  if (!label) return connection(online);
+  return `<span class="badge good" data-online-since="${esc(since)}" title="Conectado desde ${esc(dateTime(since).replace(/Z$/, ""))} UTC">${esc(label)}</span>`;
 }
-// Los sondeos van cada 15 s; esto mantiene el minutero al día entre medias.
+// Cada sondeo retira los contadores de quienes ya no están en línea.
 function updateOnlineTimes() {
   for (const node of document.querySelectorAll("[data-online-since]")) {
     const text = onlineLabel(node.dataset.onlineSince);
-    if (node.textContent !== text) node.textContent = text;
+    if (text && node.textContent !== text) node.textContent = text;
   }
 }
 // Quién está conectado lo decide el agente (`online_source`): `players.json` de
@@ -695,7 +700,7 @@ function renderPlayers() {
       <td class="identity">${identified ? playerLink(p.steam64, p.name || "Sin nombre", "player:" + key) :
         esc(p.name || "Personaje sin identificar") + '<span class="sr-only"> · ' + esc(unidentifiedHint) + '</span>'}</td>
       <td class="mono steam-id">${identified ? steamProfileLink(p.steam64, "player-steam:" + key) : "Pendiente"}</td>
-      <td>${onlineBadge(onlineOf(p), p.online_since)}</td>
+      <td data-label="Conexión">${onlineBadge(onlineOf(p), p.online_since)}</td>
       ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
       <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + timeTag(event.at) + "</span>" : ""}</td>

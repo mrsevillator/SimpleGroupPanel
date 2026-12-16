@@ -7,8 +7,9 @@ Solo existen en modo central: en standalone y en el agente no se montan.
   (`PANEL_BOARD_ID`, tareas que no son de ningún servidor). Una tarea o un
   adjunto de otro tablero es un 404.
 - Leer exige `tasks.view`; crear, editar, mover, asignar, comentar y adjuntar
-  exigen `tasks.edit`. Borrar una tarea o un comentario exige ser su autor o
-  dueño (la tarea además exige `tasks.edit`).
+  exigen `tasks.edit`. Borrar una tarea exige `tasks.edit` (sea o no su autor)
+  o ser dueño. Borrar un comentario exige ser su autor con `tasks.edit` o
+  ser dueño.
 - Todo `POST` exige CSRF y lo que crea, edita, asigna, mueve o borra deja su
   evento en la auditoría `log_v3`.
 - El límite de 20 escrituras por minuto y usuario es sobre crear, editar,
@@ -526,7 +527,7 @@ async def api_task_delete(
     request: Request,
     principal: Principal = Depends(require_perm(EDIT_PERM)),
 ) -> JSONResponse:
-    """Borra la tarea (autor o dueño), con sus comentarios y adjuntos."""
+    """Borra la tarea (`tasks.edit` o dueño), con sus comentarios y adjuntos."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
     store = _store(request)
@@ -534,7 +535,7 @@ async def api_task_delete(
     if task is None:
         raise HTTPException(404, "tarea no encontrada")
     if not task["can_delete"]:
-        raise HTTPException(403, "solo el autor o un dueño puede borrar la tarea")
+        raise HTTPException(403, "borrar la tarea exige tasks.edit")
     if not store.delete_task(board, task_id):
         raise HTTPException(404, "tarea no encontrada")
     _audit(

@@ -278,10 +278,12 @@ def test_without_permission_is_403(tmp_path: Path) -> None:
         assert post(client, f"/api/servers/nexo-1/tasks/{task_id}/comments", {"text": "x"}).status_code == 403
 
 
-def test_cannot_delete_someone_elses_task_or_comment(tmp_path: Path) -> None:
+def test_cannot_delete_someone_elses_comment_but_can_delete_the_task(tmp_path: Path) -> None:
+    """Con `tasks.edit` se borra cualquier tarea; un comentario ajeno, no."""
     cfg = make_central_config(tmp_path)
     with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
         task = _create(client).json()
+        other_task = _create(client, title="Otra").json()
         assert task["can_delete"] is True
         comment = post(
             client,
@@ -291,9 +293,8 @@ def test_cannot_delete_someone_elses_task_or_comment(tmp_path: Path) -> None:
 
     with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=OTHER)) as client:
         detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
-        assert detail["task"]["can_delete"] is False
+        assert detail["task"]["can_delete"] is True
         assert detail["comments"][0]["can_delete"] is False
-        assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 403
         assert (
             post(
                 client,
@@ -302,12 +303,14 @@ def test_cannot_delete_someone_elses_task_or_comment(tmp_path: Path) -> None:
             ).status_code
             == 403
         )
-        # Sigue existiendo.
-        assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").status_code == 200
+        # El comentario sigue ahí; la tarea ajena se puede borrar.
+        assert len(client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["comments"]) == 1
+        assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 200
+        assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").status_code == 404
 
     with central_client(cfg, principal(owner=True, steam64=OWNER)) as client:
-        assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["task"]["can_delete"] is True
-        assert post(client, f"/api/servers/nexo-1/tasks/{task['id']}/delete", {}).status_code == 200
+        assert client.get(f"/api/servers/nexo-1/tasks/{other_task['id']}").json()["task"]["can_delete"] is True
+        assert post(client, f"/api/servers/nexo-1/tasks/{other_task['id']}/delete", {}).status_code == 200
 
 
 def test_own_comment_delete_needs_tasks_edit(tmp_path: Path) -> None:

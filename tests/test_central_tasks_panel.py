@@ -109,9 +109,12 @@ def test_panel_board_uses_the_same_permissions(tmp_path: Path) -> None:
         assert post(client, f"{BASE}/{task_id}/move", {"column": "hecho"}).status_code == 403
         assert post(client, f"{BASE}/{task_id}/delete", {}).status_code == 403
 
-    # Con `tasks.edit` sin ser autor ni dueño, borrar sigue siendo 403.
+    # Con `tasks.edit`, sin ser autor ni dueño, también se borra (regla del dueño).
     with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
-        assert post(client, f"{BASE}/{task_id}/delete", {}).status_code == 403
+        listed = client.get(BASE).json()["tasks"]
+        assert [item["can_delete"] for item in listed] == [True]
+        assert post(client, f"{BASE}/{task_id}/delete", {}).status_code == 200
+        assert _titles(client, PANEL) == []
 
 
 def test_panel_writes_are_audited_with_the_board_id(tmp_path: Path) -> None:

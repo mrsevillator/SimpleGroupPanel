@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..config import Config
+
 FILE_VERSION = 2
 MAX_BYTES = 100_000_000
 
@@ -309,6 +311,16 @@ def _mod_traces(base: Path) -> bool:
     return False
 
 
+def read_server_groups(cfg: Config) -> GroupsState:
+    """Usa exclusivamente el mundo de players.db si hay un storage configurado."""
+    directory = cfg.world_data_dir
+    if directory is None:
+        return read_groups(cfg.dayz.profile_dir)
+    if (directory / "migration.pending").exists():
+        return GroupsState(status=STATUS_UNREADABLE, error="Migración de SimpleGroup incompleta")
+    return _read_directory(directory, directory.parent)
+
+
 def read_groups(profile_dir: str | Path | None) -> GroupsState:
     """Estado completo para la UI: principal, `.bak`, ilegible o no instalado.
 
@@ -324,20 +336,28 @@ def read_groups(profile_dir: str | Path | None) -> GroupsState:
     nested = base / "SimpleGroup"
     nested_installed = nested.is_dir()
     directory = nested if nested_installed else base
+    return _read_directory(directory, base)
+
+
+def _read_directory(directory: Path, base: Path) -> GroupsState:
     path = directory / "groups.json"
     corrupt_marker = (directory / "groups.json.corrupt").exists()
 
     if not path.exists():
-        backup = directory / "groups.json.bak"
-        if backup.exists():
+        # Mismo orden que BackupPathsNewestFirst del servidor.
+        backups = [directory / "groups.json.bak", directory / "groups.json.bak2"]
+        try:
+            if (directory / "groups.json.bakslot").read_bytes().strip() == b"2":
+                backups.reverse()
+        except OSError:
+            pass
+        for backup in backups:
+            if not backup.exists():
+                continue
             try:
                 groups = load_groups_file(backup)
             except IntegrityError:
-                return GroupsState(
-                    status=STATUS_MISSING,
-                    error=f"no existe {path}",
-                    corrupt_marker=corrupt_marker,
-                )
+                continue
             return GroupsState(
                 status=STATUS_BACKUP,
                 groups=groups,

@@ -340,7 +340,7 @@ class Panel:
             cfg,
             events=self.events,
             rcon=self.rcon_snapshot,
-            groups_reader=lambda: groups_source.read_groups(cfg.dayz.profile_dir),
+            groups_reader=lambda: groups_source.read_server_groups(cfg),
             conflict_source=self.conflict_inputs if self.v3_tailer is not None else None,
         )
         # Caché de `dayz_names()` (steam64 -> nombre DayZ): (instante monotónico, mapa).
@@ -546,7 +546,7 @@ class Panel:
         cached = self._dayz_cache
         if cached is not None and time.monotonic() - cached[0] < DAYZ_NAMES_TTL:
             return dict(cached[1])
-        gstate = groups_source.read_groups(self.cfg.dayz.profile_dir)
+        gstate = groups_source.read_server_groups(self.cfg)
         adm_state = self.tailer.poll()
         candidates = {
             member.uid for group in gstate.groups for member in group.members if member.uid
@@ -559,7 +559,7 @@ class Panel:
     # -- estado -----------------------------------------------------------
     def build_state(self) -> dict[str, Any]:
         cfg = self.cfg
-        gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+        gstate = groups_source.read_server_groups(cfg)
         vstate = vehicles.read_vehicles(cfg.vehicles_path)
         modcfg = modconfig.read_mod_config(cfg.mod_config_path)
         hstate = heartbeat.read_heartbeat(cfg.dayz.profile_dir)
@@ -908,7 +908,7 @@ class Panel:
     # -- eventos del servidor (BRIEF h2-events) ----------------------------
     def _membership_snapshot(self) -> dict[str, tuple[Any, Any]]:
         """UID -> (grupo, miembro) de `groups.json`, igual que `build_state` (app.py:411-414)."""
-        gstate = groups_source.read_groups(self.cfg.dayz.profile_dir)
+        gstate = groups_source.read_server_groups(self.cfg)
         membership: dict[str, tuple[Any, Any]] = {}
         for group in gstate.groups:
             for member in group.members:

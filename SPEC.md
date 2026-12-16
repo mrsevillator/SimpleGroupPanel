@@ -62,16 +62,22 @@ password = ""                  # o env SGPANEL_RCON_PASSWORD (gana el env)
 
 Todas se leen **sin bloquear al juego**: abrir, leer, cerrar; reintentar si el fichero está a medio escribir. Nunca escribir en ellas salvo §5.3.
 
-### 4.1 `groups.json` (`$profile:SimpleGroup/groups.json`)
+### 4.1 `groups.json` del guardado activo
+
+Con `dayz.players_db` en `storage_N`, la carpeta de datos es `storage_N/SimpleGroup/` de esa misma misión. La lectura no busca grupos en el perfil si el guardado está vacío. El fichero `migration.pending` indica una importación incompleta. Sin un `players_db` en `storage_*`, los servidores antiguos conservan las rutas del perfil.
+
 - Formato v2, ver `refs/LFPG_GroupsStorage.c` (copia de `SimpleGroup/scripts/3_Game/`; leer entero: `Digest` ≈:30-50, construcción del envelope ≈:160-190) y DTOs en `refs/LFPG_GroupData.c:15-82,243-246`.
 - Envelope: `m_Version=2, m_ExpectedGroups, m_Digest="adler32:<b>:<a>", m_PayloadBytes, m_PayloadParts[]`. Payload = concatenación de partes = JSON v1 `{m_Version:1, m_Groups:[...]}`. **Verificar** `m_PayloadBytes` (bytes UTF-8) y el digest (nota el orden `b:a`) y que `len(m_Groups)==m_ExpectedGroups`. Si no verifica → probar `groups.json.bak`; si tampoco → banner rojo «groups.json ilegible».
 - Campos por grupo: `m_GroupID, m_GroupName, m_LeaderUID (Steam64), m_Members[{m_PlayerUID, m_PlayerName, m_JoinTimestamp}], m_Tier, m_DeployedCount, m_GardenPlotCount, m_FlagPosition[x,y,z]` (+ `m_DeployedItemNames`, `m_GardenItemNames` si aparecen).
 - **Trampa:** `m_JoinTimestamp` son ms desde el arranque del servidor (`GetGame().GetTime()`, `LFPG_GroupManager.c:2035`), no epoch. Mostrarlo como «uptime al unirse», nunca como fecha.
 - Si existe `groups.json.corrupt` o el log dice READ ONLY → banner rojo (el mod no guardará grupos esta sesión).
-- **Estados de la fuente** (`sgpanel/sources/groups.py`, `GroupsState.status`): `ok`, `backup` (se usa `groups.json.bak`), `unreadable` (no verifica ni con `.bak`), `missing` (el mod está instalado —existe `SimpleGroup/`— pero falta `groups.json`) y `absent` (**SimpleGroup no está instalado**: bajo `profile_dir` no existen ni la carpeta `SimpleGroup/` ni `groups.json`, o no hay `profile_dir`). `absent` no es un fallo: no abre incidencia, `red` es `false` y la salud expone `groups.status = "absent"` para que la interfaz esconda la pestaña de Grupos. `missing` y `unreadable` siguen siendo rojos y abren `mod_read_only`: un `groups.json` desaparecido con el mod instalado es un problema real.
+- **Estados de la fuente** (`sgpanel/sources/groups.py`, `GroupsState.status`): `ok`, `backup` (copia local del guardado, con preferencia según `groups.json.bakslot` si falta el principal), `unreadable` (no verifica ni con `.bak`), `missing` (el mod está instalado —existe `SimpleGroup/`— pero falta `groups.json`) y `absent` (**SimpleGroup no está instalado**: no hay rastros del mod en la raíz de datos seleccionada). `absent` no es un fallo: no abre incidencia, `red` es `false` y la salud expone `groups.status = "absent"` para que la interfaz esconda la pestaña de Grupos. `missing` y `unreadable` siguen siendo rojos y abren `mod_read_only`: un `groups.json` desaparecido con el mod instalado es un problema real.
 - Ejemplo para tests: `tests/fixtures/groups.json` (sacado de un servidor de pruebas, con identificadores anonimizados).
 
 ### 4.2 `vehicles.json` y `config.json`
+
+Los vehículos comparten directorio con los grupos. La configuración, los eventos y las órdenes siguen en `profile_dir/SimpleGroup/`.
+
 - `vehicles.json`: `{m_Version:1, m_Queues:[{m_GroupID, m_Vehicles:["a:b:c:d", ...]}]}` → nº de vehículos protegidos por grupo. Fixture: misma carpeta.
 - `config.json`: mostrar en solo lectura los límites relevantes (`m_MaxGroupSize`, `m_TierDeployLimits`, radios, `m_ValidationTickSeconds`). Fixture: misma carpeta. Sin hot reload en el mod → la UI lo dice.
 

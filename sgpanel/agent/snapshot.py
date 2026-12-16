@@ -98,7 +98,7 @@ class SnapshotBuilder:
 
         # `build_state` ya ha sondeado el ADM y RCon (caché corta): se reutiliza
         # lo leído, igual que `routes/map.py`, para no duplicar lecturas.
-        gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+        gstate = groups_source.read_server_groups(cfg)
         adm_state = panel.tailer.poll()
         # RCon y, si falla, los conectados de `players.json` (BRIEF §2).
         online_guids = panel.online_guids()

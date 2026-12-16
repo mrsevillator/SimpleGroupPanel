@@ -288,7 +288,8 @@ Qué puede tocar la cuenta (y nada más):
 | `C:\SGPanel` | Lectura y ejecución | el `.exe`, los estáticos y `panel.toml` |
 | `C:\SGPanel\panel.toml` | Lectura (explícita) | el instalador V2 le quita la herencia (`icacls /inheritance:r`), así que el permiso de la carpeta no le llega: el script lo concede aparte |
 | `C:\SGPanel\data` | Modificar | `panel.db`, `backups\`, `panel.log` |
-| `C:\DayZServer\profiles` | Lectura | `SimpleGroup/groups.json`, `vehicles.json`, `config.json`, `events\`, `.ADM` |
+| `C:\DayZServer\profiles` | Lectura | `SimpleGroup/config.json`, `SimpleGroup/events/`, `.ADM` |
+| `SimpleGroup/` junto a `players.db` | Lectura | `groups.json`, copias de recuperación y `vehicles.json` del guardado activo |
 | `C:\DayZServer\profiles\SimpleGroup\admin` | Modificar | `inbox/` de órdenes, `outbox/`, `status.json` |
 | carpeta de `players.db` y el propio `players.db` | Modificar | leer el personaje y el reset (`DELETE FROM Players`); SQLite crea ahí `-journal`/`-wal` |
 
@@ -436,7 +437,7 @@ volver a entrar por IP. La huella del certificado vuelve a estar en
 | Todas las IP de la auditoría son 127.0.0.1 | Falta `header_up X-Forwarded-For` o `trusted_proxies` no incluye `127.0.0.1/32`. |
 | 429 sin venir a cuento | `[ratelimit] per_ip_per_minute` bajo, o mucho tráfico desde una sola IP (NAT). Súbelo y reinicia. |
 | La tarea no arranca con `0x41303` o similar | La cuenta no tiene «Iniciar sesión como tarea por lotes»: `secpol.msc` → Asignación de derechos de usuario. |
-| El panel arranca pero no ve `groups.json`/`players.db` | Las ACL del paso 5 no cubren esas rutas: repite el script con `-ProfileDir` y `-PlayersDb`. |
+| El panel arranca pero no ve `groups.json`/`players.db` | Comprueba que `players_db` apunta al `storage_N` de la misión y que la cuenta puede leer su subcarpeta `SimpleGroup`. Usa `-InstanceId N` en los instaladores para otra instancia. Verifica los permisos del paso 5. |
 
 ## 11. Qué cambia respecto a la V2
 

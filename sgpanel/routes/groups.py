@@ -15,8 +15,8 @@ from .orders import enqueue_order
 router = APIRouter()
 
 
-def _group_by_id(profile_dir, group_id: str) -> groups_source.Group | None:
-    gstate = groups_source.read_groups(profile_dir)
+def _group_by_id(cfg, group_id: str) -> groups_source.Group | None:
+    gstate = groups_source.read_server_groups(cfg)
     return next((item for item in gstate.groups if item.id == group_id), None)
 
 
@@ -29,7 +29,7 @@ async def api_group_dissolve(
     cfg = get_config(request)
     require_csrf(request)
     body = await form_or_json(request)
-    group = _group_by_id(cfg.dayz.profile_dir, group_id)
+    group = _group_by_id(cfg, group_id)
     if group is None:
         return order_error("grupo desconocido en groups.json", 404)
     confirm_name = body.get("confirm_name")
@@ -52,7 +52,7 @@ async def api_group_remove_member(
         steam = str(identity.normalize_steam64(steam64))
     except identity.IdentityError:
         return order_error("Steam64 inválido", 400)
-    group = _group_by_id(cfg.dayz.profile_dir, group_id)
+    group = _group_by_id(cfg, group_id)
     if group is None:
         return order_error("grupo desconocido en groups.json", 404)
     # El mod guarda el miembro por identity.GetPlainId() (Steam64) y RemoveMember

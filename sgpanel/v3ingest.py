@@ -195,7 +195,7 @@ def feed_identity(cfg: Any, db: Path, now: float) -> int:
     # 1) groups.json (m_PlayerUID del mod es el Steam64, adminqueue.py:62).
     if profile is not None:
         try:
-            state = groups_source.read_groups(profile)
+            state = groups_source.read_server_groups(cfg)
         except Exception:  # noqa: BLE001 - una fuente rota no para la ingesta
             state = None
         if state is not None:

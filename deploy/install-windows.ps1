@@ -20,6 +20,7 @@ param(
     [string]$DayZDir,
     [string]$ProfileDir,
     [string]$Mission = "dayzOffline.chernarusplus",
+    [ValidateRange(0, 2147483647)][int]$InstanceId = 1,
     [int]$Port = 8443,
     [string]$TaskName = "SimpleGroupPanel",
     [string]$BattlEyeCfg,
@@ -191,10 +192,10 @@ if (-not (Test-Path $Exe)) {
 
 # --- 2. Rutas del servidor DayZ ---
 Write-Step "Comprobando rutas del servidor DayZ"
-$PlayersDb = Join-Path $DayZDir "mpmissions\$Mission\storage_1\players.db"
+$PlayersDb = Join-Path $DayZDir "mpmissions\$Mission\storage_$InstanceId\players.db"
 if (-not (Test-Path $PlayersDb)) { Write-Warn "No existe $PlayersDb. El panel mostrará players.db como no disponible hasta que exista." }
-$GroupsJson = Join-Path $ProfileDir "SimpleGroup\groups.json"
-if (-not (Test-Path $GroupsJson)) { Write-Warn "No existe $GroupsJson. ¿Es -ProfileDir la carpeta de -profiles= del servidor?" }
+$GroupsJson = Join-Path (Split-Path -Parent $PlayersDb) "SimpleGroup\groups.json"
+if (-not (Test-Path $GroupsJson)) { Write-Warn "No existe $GroupsJson. Comprueba -Mission e -InstanceId si el guardado ya tiene grupos." }
 $adm = Get-ChildItem -Path $ProfileDir -Filter *.ADM -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($adm) { Write-Host "  Último .ADM: $($adm.Name)" } else { Write-Warn "No hay .ADM en $ProfileDir. ¿Arranca el servidor con -adminlog?" }
 

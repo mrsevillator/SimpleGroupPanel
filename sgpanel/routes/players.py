@@ -33,7 +33,7 @@ async def api_kick(
     cfg = get_config(request)
     require_csrf(request)
     body = await form_or_json(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     try:
         result = actions.kick_player(cfg, gstate, steam64, body.get("reason"), actor_text(principal))
     except actions.ActionError as exc:
@@ -51,7 +51,7 @@ async def api_reset(
     panel = get_panel(request)
     require_csrf(request)
     body = await form_or_json(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     who = actor_text(principal)
     confirm = body.get("confirm") is True or str(body.get("confirm", "")).lower() in ("true", "1", "on", "yes")
     adm_latest = panel.tailer.poll().latest

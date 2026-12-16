@@ -372,7 +372,7 @@ def _group(
 ) -> tuple[dict[str, Any] | None, str]:
     """Bloque `group` y nombre del miembro, buscando por Steam64 o por UID."""
     try:
-        state = groups_source.read_groups(cfg.dayz.profile_dir)
+        state = groups_source.read_server_groups(cfg)
     except Exception:  # noqa: BLE001 - groups.json corrupto no tumba la ficha
         return None, ""
     if not state.readable:

@@ -282,11 +282,28 @@ class Config:
         return self.data_dir / "backups"
 
     @property
+    def world_data_dir(self) -> Path | None:
+        """El guardado se decide por la ruta configurada, incluso antes de crear los ficheros.
+
+        Los despliegues antiguos sin players.db en storage_N conservan su perfil.
+        """
+        db = self.dayz.players_db
+        if db is not None and Path(db).parent.name.lower().startswith("storage_"):
+            return Path(db).parent / "SimpleGroup"
+        return None
+
+    @property
     def groups_path(self) -> Path:
+        directory = self.world_data_dir
+        if directory is not None:
+            return directory / "groups.json"
         return self._mod_file("groups.json")
 
     @property
     def vehicles_path(self) -> Path:
+        directory = self.world_data_dir
+        if directory is not None:
+            return directory / "vehicles.json"
         return self._mod_file("vehicles.json")
 
     @property

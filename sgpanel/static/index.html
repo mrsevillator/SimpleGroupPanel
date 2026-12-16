@@ -99,6 +99,27 @@
     </div>
     <div id="game-clock" hidden></div>
   </div>
+  <div class="global-search">
+    <button id="search-toggle" class="icon-button" type="button" aria-label="Buscar en el panel" aria-haspopup="dialog" aria-controls="search-dialog" disabled><span data-icon="search"></span></button>
+    <div id="search-panel">
+      <div class="search-bar">
+        <div class="search">
+          <span data-icon="search"></span><label class="sr-only" for="global-search">Buscar en el panel</label>
+          <input id="global-search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-results"
+                 aria-keyshortcuts="/ Control+k Meta+k" placeholder="Buscar…" inputmode="search" autocomplete="off" spellcheck="false" disabled>
+          <button id="search-clear" class="icon-button" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden><span data-icon="close"></span></button>
+          <kbd aria-hidden="true">/</kbd>
+        </div>
+        <button id="search-close" class="button" type="button" aria-label="Cerrar búsqueda">Cerrar</button>
+      </div>
+      <div id="search-popup" tabindex="-1" hidden>
+        <div id="search-results" role="listbox" aria-label="Resultados de búsqueda" hidden></div>
+        <p id="search-note" class="meta"></p>
+      </div>
+      <span id="search-status" class="sr-only" role="status" aria-atomic="true"></span>
+    </div>
+    <dialog id="search-dialog" aria-label="Buscar en el panel"></dialog>
+  </div>
   <div class="top-actions">
     <button id="open-health" class="button" aria-label="Salud del servidor" aria-haspopup="dialog" aria-controls="health-dialog"><span data-icon="pulse"></span>Salud<i id="health-dot" class="signal" aria-hidden="true"></i></button>
     <button id="open-incidents" class="button" aria-controls="tab-incidents" aria-label="Abrir incidencias" hidden><span data-icon="alert"></span><span id="header-incidents-count">— abiertas</span><span id="header-critical" class="badge bad" hidden></span></button>
@@ -155,7 +176,7 @@
       </dl>
       <article class="card directory">
         <div class="card-bar"><h2><span data-icon="users"></span>Directorio <span id="players-count" class="count">—</span></h2>
-          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar por nombre, Steam64, UID o grupo</span><input id="search" type="search" placeholder="Nombre, Steam64, UID o grupo"><kbd aria-hidden="true">/</kbd></label>
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar por nombre, Steam64, UID o grupo</span><input id="search" type="search" placeholder="Nombre, Steam64, UID o grupo"></label>
         </div>
         <p class="meta sort-note">Primero, quienes llevan más tiempo en línea.</p>
         <div class="table-wrap" role="region" aria-label="Directorio de jugadores" tabindex="0"><table aria-label="Directorio de jugadores">
@@ -317,9 +338,10 @@
 
     <section id="tab-tasks" class="view" role="tabpanel" aria-labelledby="nav-tasks" hidden>
       <div class="view-title">
-        <h1>Tareas de <span id="tasks-server"></span></h1>
+        <h1 id="tasks-server">Tareas</h1>
         <div class="task-row">
           <span id="tasks-progress" class="meta" aria-live="polite" aria-atomic="true"></span>
+          <button id="tasks-query" class="button" type="button" hidden><span></span><span data-icon="close"></span></button>
           <div id="tasks-filter" class="entry-filters" role="group" aria-label="Filtrar por asignación" hidden>
             <button type="button" value="all" aria-pressed="true">Todas</button>
             <button type="button" value="me" aria-pressed="false">Mías</button>
@@ -610,7 +632,7 @@
 
 <footer class="statusline">
   <button id="shortcuts" aria-haspopup="dialog" aria-controls="shortcut-dialog"><span data-icon="keyboard"></span>Atajos <kbd>?</kbd></button>
-  <button id="quick-search" hidden><kbd>/</kbd>Buscar jugador</button>
+  <button id="quick-search" hidden><kbd>/</kbd>Buscar en el panel</button>
   <span class="poll"><span data-icon="refresh"></span><span id="poll-label"></span></span>
   <span class="clock"><span data-icon="clock"></span><span class="server-time-label">Hora del servidor</span><span id="clock" title="Hora del servidor">—</span></span>
 </footer>
@@ -620,7 +642,7 @@
     <div class="task-row"><span id="task-number" class="meta mono"></span><span id="task-tag"></span></div>
     <div class="task-row">
       <button id="task-edit" class="button small" aria-haspopup="dialog" hidden>Editar</button>
-      <button id="task-delete" class="icon-button" aria-haspopup="dialog" aria-label="Borrar tarea" title="Borrar tarea" hidden><span data-icon="remove"></span></button>
+      <button id="task-delete" class="button small danger" aria-haspopup="dialog" hidden><span data-icon="remove"></span>Borrar</button>
       <button class="icon-button" data-close aria-label="Cerrar tarea"><span data-icon="close"></span></button>
     </div>
   </div>

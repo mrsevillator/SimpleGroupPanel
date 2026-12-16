@@ -36,6 +36,10 @@ UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
+#: Id reservado del tablero de tareas «Panel» (`central/tasks.PANEL_BOARD_ID`):
+#: ningún servidor puede llamarse así.
+RESERVED_SERVER_ID = "_panel"
+
 DEFAULT_AGENT_STALE_SECONDS = 30.0
 DEFAULT_COMMAND_WAIT_SECONDS = 15.0
 DEFAULT_COMMAND_TTL_SECONDS = 60.0
@@ -319,6 +323,11 @@ def _parse_servers(raw: Any) -> tuple[ServerSpec, ...]:
         server_id = _text(item.get("id"), f"{where}.id")
         if not server_id:
             raise ConfigError(f"{where}.id está vacío")
+        if server_id == RESERVED_SERVER_ID:
+            raise ConfigError(
+                f"{where}.id {server_id!r} está reservado para el tablero de "
+                "tareas «Panel»"
+            )
         if server_id in seen:
             raise ConfigError(f"servers repite el id {server_id!r}")
         seen.add(server_id)

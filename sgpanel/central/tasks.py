@@ -31,6 +31,11 @@ from typing import Any, Callable
 
 from .. import audit
 
+#: Id reservado del tablero «Panel»: tareas generales, sin servidor. Empieza
+#: por `_` para no parecerse a un id de servidor; `central/config.py` rechaza
+#: un servidor con este id, así que sus tareas nunca se mezclan con las de uno.
+PANEL_BOARD_ID = "_panel"
+
 #: Columnas fijas, en el orden del tablero.
 COLUMNS: tuple[tuple[str, str], ...] = (
     ("pendiente", "Pendiente"),

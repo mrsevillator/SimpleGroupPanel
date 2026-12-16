@@ -2,8 +2,10 @@
 
 Solo existen en modo central: en standalone y en el agente no se montan.
 
-- Todas cuelgan de `/api/servers/{server_id}/` y resuelven el servidor con
-  `_server_or_404`; una tarea o un adjunto de otro servidor es un 404.
+- Todas cuelgan de `/api/servers/{server_id}/` y resuelven el tablero con
+  `_board_or_404`: un servidor del central o el tablero «Panel»
+  (`PANEL_BOARD_ID`, tareas que no son de ningún servidor). Una tarea o un
+  adjunto de otro tablero es un 404.
 - Leer exige `tasks.view`; crear, editar, mover, asignar, comentar y adjuntar
   exigen `tasks.edit`. Borrar una tarea o un comentario exige ser su autor o
   dueño (la tarea además exige `tasks.edit`).
@@ -34,6 +36,7 @@ from .routes import _server_or_404
 from .tasks import (
     COLUMNS,
     LABELS,
+    PANEL_BOARD_ID,
     TaskStore,
     TaskValidationError,
     validate_assignee,
@@ -59,6 +62,17 @@ def _central(request: Request) -> Any:
 
 def _store(request: Request) -> TaskStore:
     return _central(request).tasks
+
+
+def _board_or_404(request: Request, server_id: str) -> str:
+    """Id del tablero: el del tablero «Panel» o el de un servidor que existe.
+
+    `PANEL_BOARD_ID` no puede ser el id de un servidor real (la config lo
+    rechaza), así que nunca pisa ni lee las tareas de un servidor.
+    """
+    if server_id == PANEL_BOARD_ID:
+        return PANEL_BOARD_ID
+    return _server_or_404(request, server_id).id
 
 
 def _account(principal: Principal) -> str:
@@ -160,7 +174,7 @@ async def api_tasks_list(
     principal: Principal = Depends(require_perm(VIEW_PERM)),
 ) -> JSONResponse:
     """Tablero del servidor: columnas, etiquetas, asignables y tareas ordenadas."""
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     if assignee is not None:
         if assignee == "none":
             filter_value: str | None = "none"
@@ -172,7 +186,7 @@ async def api_tasks_list(
         filter_value = None
     assignees, directory, assignables = _people(request)
     tasks = _store(request).list_tasks(
-        server.id,
+        board,
         _viewer(principal),
         assignee=filter_value,
         directory=directory,
@@ -198,8 +212,8 @@ async def api_task_attachment(
     principal: Principal = Depends(require_perm(VIEW_PERM)),
 ) -> Response:
     """Bytes del adjunto con su tipo detectado y cabeceras seguras."""
-    server = _server_or_404(request, server_id)
-    attachment = _store(request).get_attachment(server.id, attachment_id)
+    board = _board_or_404(request, server_id)
+    attachment = _store(request).get_attachment(board, attachment_id)
     if attachment is None:
         raise HTTPException(404, "adjunto no encontrado")
     return Response(
@@ -221,10 +235,10 @@ async def api_task_detail(
     principal: Principal = Depends(require_perm(VIEW_PERM)),
 ) -> JSONResponse:
     """Tarea y sus comentarios, del más antiguo al más nuevo."""
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     _, directory, assignables = _people(request)
     detail = _store(request).task_detail(
-        server.id,
+        board,
         task_id,
         _viewer(principal),
         directory=directory,
@@ -246,7 +260,7 @@ async def api_task_create(
 ) -> JSONResponse:
     """Crea una tarea (por defecto en `pendiente`, al final de la columna)."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     body = await form_or_json(request)
     _, directory, assignables = _people(request)
     try:
@@ -265,7 +279,7 @@ async def api_task_create(
     _check_rate(request, principal, moment)
     account = _account(principal)
     task = _store(request).create_task(
-        server.id,
+        board,
         title=title,
         body=description,
         label=label,
@@ -284,7 +298,7 @@ async def api_task_create(
     _audit(
         request,
         principal,
-        server.id,
+        board,
         "task_create",
         target=str(task["id"]),
         detail=detail,
@@ -302,12 +316,12 @@ async def api_task_update(
 ) -> JSONResponse:
     """Edita cualquiera de `title`, `body`, `label` o `assignee`."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     existing = store.get_task(
-        server.id,
+        board,
         task_id,
         _viewer(principal),
         directory=directory,
@@ -336,7 +350,7 @@ async def api_task_update(
     _check_rate(request, principal, moment)
     try:
         task = store.update_task(
-            server.id,
+            board,
             task_id,
             changes=changes,
             assignables=assignables,
@@ -351,7 +365,7 @@ async def api_task_update(
     _audit(
         request,
         principal,
-        server.id,
+        board,
         "task_edit",
         target=str(task_id),
         detail=f"task_id={task_id}",
@@ -363,7 +377,7 @@ async def api_task_update(
             _audit(
                 request,
                 principal,
-                server.id,
+                board,
                 "task_assign",
                 target=str(task_id),
                 detail=f"task_id={task_id} assignee={new_assignee or 'none'}",
@@ -381,12 +395,12 @@ async def api_task_assign(
 ) -> JSONResponse:
     """Asigna o desasigna la tarea (`assignee`: Steam64 o `null`)."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     existing = store.get_task(
-        server.id,
+        board,
         task_id,
         _viewer(principal),
         directory=directory,
@@ -407,7 +421,7 @@ async def api_task_assign(
     _check_rate(request, principal, moment)
     try:
         task = store.assign_task(
-            server.id,
+            board,
             task_id,
             assignee=assignee,
             assignables=assignables,
@@ -424,7 +438,7 @@ async def api_task_assign(
         _audit(
             request,
             principal,
-            server.id,
+            board,
             "task_assign",
             target=str(task_id),
             detail=f"task_id={task_id} assignee={new_assignee or 'none'}",
@@ -442,13 +456,13 @@ async def api_task_move(
 ) -> JSONResponse:
     """Mueve la tarea a una columna (antes de `before_id` o al final)."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     if (
         store.get_task(
-            server.id,
+            board,
             task_id,
             _viewer(principal),
             directory=directory,
@@ -468,7 +482,7 @@ async def api_task_move(
         raise HTTPException(422, "before_id inválido")
     if before_id is not None:
         before_task = store.get_task(
-            server.id,
+            board,
             before_id,
             _viewer(principal),
             directory=directory,
@@ -480,7 +494,7 @@ async def api_task_move(
     _check_rate(request, principal, moment)
     try:
         task = store.move_task(
-            server.id,
+            board,
             task_id,
             column=column,
             before_id=before_id,
@@ -496,7 +510,7 @@ async def api_task_move(
     _audit(
         request,
         principal,
-        server.id,
+        board,
         "task_move",
         target=str(task_id),
         detail=f"task_id={task_id} column={task['column']}",
@@ -514,19 +528,19 @@ async def api_task_delete(
 ) -> JSONResponse:
     """Borra la tarea (autor o dueño), con sus comentarios y adjuntos."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     store = _store(request)
-    task = store.get_task(server.id, task_id, _viewer(principal))
+    task = store.get_task(board, task_id, _viewer(principal))
     if task is None:
         raise HTTPException(404, "tarea no encontrada")
     if not task["can_delete"]:
         raise HTTPException(403, "solo el autor o un dueño puede borrar la tarea")
-    if not store.delete_task(server.id, task_id):
+    if not store.delete_task(board, task_id):
         raise HTTPException(404, "tarea no encontrada")
     _audit(
         request,
         principal,
-        server.id,
+        board,
         "task_delete",
         target=str(task_id),
         detail=f"task_id={task_id}",
@@ -543,10 +557,10 @@ async def api_task_comment_create(
 ) -> JSONResponse:
     """Añade un comentario con texto, adjuntos o los dos."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     body = await form_or_json(request)
     store = _store(request)
-    if store.get_task(server.id, task_id, _viewer(principal)) is None:
+    if store.get_task(board, task_id, _viewer(principal)) is None:
         raise HTTPException(404, "tarea no encontrada")
     try:
         text = validate_comment_text(body.get("text"))
@@ -565,7 +579,7 @@ async def api_task_comment_create(
         raise HTTPException(422, "el comentario está vacío")
     account = _account(principal)
     comment = store.add_comment(
-        server.id,
+        board,
         task_id,
         author=account,
         author_name=_author_name(principal, account),
@@ -589,20 +603,20 @@ async def api_task_comment_delete(
 ) -> JSONResponse:
     """Borra un comentario (autor o dueño, con `tasks.edit`) y sus adjuntos."""
     require_csrf(request)
-    server = _server_or_404(request, server_id)
+    board = _board_or_404(request, server_id)
     store = _store(request)
-    comment = store.comment_row(server.id, task_id, comment_id)
+    comment = store.comment_row(board, task_id, comment_id)
     if comment is None:
         raise HTTPException(404, "comentario no encontrado")
     account = _account(principal)
     if not (principal.owner or comment["author"] == account):
         raise HTTPException(403, "solo el autor o un dueño puede borrar el comentario")
-    if not store.delete_comment(server.id, task_id, comment_id):
+    if not store.delete_comment(board, task_id, comment_id):
         raise HTTPException(404, "comentario no encontrado")
     _audit(
         request,
         principal,
-        server.id,
+        board,
         "task_comment_delete",
         target=str(task_id),
         detail=f"task_id={task_id} comment_id={comment_id}",

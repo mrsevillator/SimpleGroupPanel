@@ -139,6 +139,8 @@ key_env = "SGPANEL_CHATTY_KEY"
 # [[servers]] del central (varios servidores). Cada uno puede llevar el UUID que
 # CFTools le asigna; sin esa clave, ese servidor no tiene nada de CFTools y sus
 # rutas responden `configured: false`.
+# El id `_panel` está reservado para el tablero de tareas «Panel» (tareas
+# generales, sin servidor): un servidor con ese id hace fallar el arranque.
 # [[servers]]
 # id = "nexo-1"
 # name = "Nexo Chernarus"

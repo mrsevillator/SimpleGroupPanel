@@ -338,7 +338,7 @@
 
     <section id="tab-tasks" class="view" role="tabpanel" aria-labelledby="nav-tasks" hidden>
       <div class="view-title">
-        <h1>Tareas de <span id="tasks-server"></span></h1>
+        <h1 id="tasks-server">Tareas</h1>
         <div class="task-row">
           <span id="tasks-progress" class="meta" aria-live="polite" aria-atomic="true"></span>
           <button id="tasks-query" class="button" type="button" hidden><span></span><span data-icon="close"></span></button>
@@ -627,7 +627,7 @@
     <div class="task-row"><span id="task-number" class="meta mono"></span><span id="task-tag"></span></div>
     <div class="task-row">
       <button id="task-edit" class="button small" aria-haspopup="dialog" hidden>Editar</button>
-      <button id="task-delete" class="icon-button" aria-haspopup="dialog" aria-label="Borrar tarea" title="Borrar tarea" hidden><span data-icon="remove"></span></button>
+      <button id="task-delete" class="button small danger" aria-haspopup="dialog" hidden><span data-icon="remove"></span>Borrar</button>
       <button class="icon-button" data-close aria-label="Cerrar tarea"><span data-icon="close"></span></button>
     </div>
   </div>

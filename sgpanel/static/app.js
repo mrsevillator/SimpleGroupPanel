@@ -9,6 +9,12 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const state = { me: null, data: null, health: null, error: "", tab: "", filter: "", selected: null, bans: null, bansRcon: null, map: null };
 let servers = [], server = null, receivedAt = 0;
+// Ámbito exclusivo de Tareas. La lista y sus métricas solo contienen servidores reales.
+const panelBoard = { id: "_panel", name: "Panel" };
+function findServer(id, me = state.me) {
+  if (id === panelBoard.id) return has("tasks.view", me) ? panelBoard : null;
+  return servers.find((item) => item.id === id);
+}
 const serverStatuses = {
   online: "En línea", agent_down: "Agente sin conexión", server_down: "Servidor caído", unknown: "Sin datos",
 };
@@ -48,6 +54,9 @@ function fpsTrend(id) {
 // El cliente portable solo sabe montar Chernarus (worlds_chernarusplus_data.pbo, gamemap.py:72).
 function portableWorld() { return !server || !server.map || /^chernarus/i.test(server.map); }
 function serverPath(resource, id = server?.id) {
+  if (id === panelBoard.id && resource !== "tasks" && !resource.startsWith("tasks/")) {
+    throw new Error("Selecciona un servidor para esta acción.");
+  }
   return (id ? "/api/servers/" + encodeURIComponent(id) : "/api") + "/" + resource;
 }
 async function loadServers(me = state.me) {
@@ -68,7 +77,7 @@ async function loadServers(me = state.me) {
   if (!id) {
     try { id = localStorage.getItem("sgp-server"); } catch { /* Almacenamiento deshabilitado. */ }
   }
-  const selected = servers.find((item) => item.id === id);
+  const selected = findServer(id, me);
   if (server && !selected) {
     // Un cambio de configuración invalida también las confirmaciones de órdenes abiertas.
     location.reload();
@@ -79,7 +88,7 @@ async function loadServers(me = state.me) {
     if (s.status !== "online" || !me.perms.includes("players.view")) fpsHistory.delete(s.id);
     else if (Object.hasOwn(s, "fps")) sampleFps(s.id, s.fps?.avg, SERVER_POLL_MS);
   }
-  renderServers();
+  renderServers(me);
   globalSearch.refresh();
 }
 let pollingServers = false;
@@ -101,16 +110,18 @@ function renderServerAge() {
     node.textContent = seconds == null ? "Sin foto" : "Hace " + age(seconds + elapsed);
   });
 }
-function renderServers() {
+function renderServers(me = state.me) {
   const select = $("#server-select");
-  put(select, servers.map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.id)}</option>`).join(""));
+  const options = servers.map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.id)}</option>`).join("");
+  put(select, has("tasks.view", me) ?
+    `<optgroup label="Tareas generales"><option value="${panelBoard.id}">${panelBoard.name}</option></optgroup><optgroup label="Servidores">${options}</optgroup>` : options);
   select.value = server.id;
-  $("#be-scope").hidden = false;
-  $("#be-server").textContent = server.name || server.id;
+  $("#be-scope").hidden = server === panelBoard;
+  $("#be-server").textContent = server === panelBoard ? "" : server.name || server.id;
   setCount("#server-count", servers.length);
   const status = (s) => `<span class="server-status ${esc(s.status)}">${esc(serverStatuses[s.status])}</span>`;
   const online = (n) => n == null ? "Sin recuento" : reading(n) + (n === 1 ? " jugador" : " jugadores");
-  put($("#server-current"), status(server));
+  put($("#server-current"), server === panelBoard ? "Servidores" : status(server));
   put($("#server-list"), servers.map((s) => `
     <button class="server-row-button" data-server="${esc(s.id)}" data-focus="server:${esc(s.id)}" aria-current="${s.id === server.id}">
       <span class="server-name">${esc(s.name || s.id)}${s.id === server.id ? icon("check") : ""}</span>
@@ -133,9 +144,10 @@ function renderServerNote() {
   notice($("#server-note"), message && !["chat", "sessions", "audit", "tasks"].includes(state.tab) ? (server.name || server.id) + " · " + message : "");
 }
 function selectServer(id) {
-  const selected = servers.find((item) => item.id === id);
+  const selected = findServer(id);
   if (!selected || server.id === id) return;
   globalSearch.close();
+  const scopeChanged = server === panelBoard || selected === panelBoard;
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
@@ -149,7 +161,13 @@ function selectServer(id) {
   clearOwnPicker();
   put($("#self-updated"), "");
   put($("#self-mount"), "");
-  syncGroupsTab();
+  if (scopeChanged) {
+    const previousTab = state.tab;
+    renderNavigation();
+    switchTab(server === panelBoard ? "tasks" : state.tab, false);
+    if (state.tab !== previousTab) window.scrollTo(0, 0);
+  }
+  if (server !== panelBoard) syncGroupsTab();
   state.error = state.filter = $("#search").value = "";
   notice($("#state-error"), "");
   notice($("#bans-status"), "");
@@ -167,14 +185,14 @@ function selectServer(id) {
   camera.size = 0;
   $("#map-coords").textContent = "X — · Z —";
   clearServerEvents();
-  if (allowedView("events")) resetEventHistory();
+  if (eventHistory) resetEventHistory();
   indexPlayers();
   eventsError = "";
   renderEventStatus();
   updateMap(null, null, false);
   renderServers();
   renderHealth();
-  if (has("players.view")) { renderPlayers(); renderGroups(); }
+  if (allowedView("players")) { renderPlayers(); renderGroups(); }
   renderIncidentCounts();
   if (state.tab === "tasks") loadView("tasks");
   refresh();
@@ -197,9 +215,14 @@ const views = [
   ["audit", "Auditoría", "log", "audit.view", "Administración"],
 ];
 const viewKeys = { self: "p", players: "j", groups: "g", map: "m", events: "e", ranking: "r", tasks: "k", incidents: "i", bans: "b", lists: "w", chat: "c", chatty: "t", access: "a", sessions: "s", audit: "u" };
-const has = (perm) => state.me?.perms.includes(perm) === true;
+const centralViews = ["sessions", "audit", "access"];
+const has = (perm, me = state.me) => me?.perms.includes(perm) === true;
 const isPassword = () => !state.me.steam64 && state.me.session.idle_minutes === 0;
 function allowedView(name) {
+  if (server === panelBoard && name !== "tasks" && !centralViews.includes(name)) return false;
+  return permittedView(name);
+}
+function permittedView(name) {
   const view = views.find(([id]) => id === name);
   if (!state.me || !view) return false;
   if (name === "ranking") return !!server;
@@ -245,12 +268,36 @@ function configureAccount(me) {
   put($("#audit-action-list"), Object.entries(auditActions)
     .filter(([key]) => server ? !key.startsWith("inventory_") && !localActions.includes(key) : !key.startsWith("task_"))
     .map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(""));
+  renderNavigation();
+  // Preparar una sola vez las vistas disponibles al volver a un servidor real.
+  if (permittedView("chat")) setupChat();
+  if (permittedView("events")) setupEventHistory();
+  if (permittedView("chatty")) window.Chatty?.setup();
+  $(".account").hidden = false;
+  renderAccountIdentity(me);
+  put($("#account-steam"), steamProfileLink(me.steam64, "account-steam"));
+  $("#account-role").hidden = !me.owner;
+  $("#account-role").textContent = "Dueño";
+  $("#my-sessions").hidden = false;
+  const initial = server === panelBoard ? "tasks" :
+    allowedView("events") && restoreEventLink() ? "events" :
+    allowedView("players") ? "players" : $(".tab")?.dataset.tab;
+  $("#startup-status").hidden = !!initial;
+  if (initial) switchTab(initial, initial === "tasks");
+  else $("#startup-status").textContent = "Tu cuenta no tiene acceso a las vistas de este panel.";
+  for (const key of ["sgp-permission-message", "sgp-applied-edit"]) {
+    const message = sessionStorage.getItem(key);
+    if (message) { sessionStorage.removeItem(key); toast(message, key === "sgp-permission-message"); }
+  }
+}
+function renderNavigation() {
   let section = "";
+  const available = views.filter(([id]) => allowedView(id));
   // En el central, Accesos es global: va al final, dentro de «Panel central».
-  const navViews = server ? [...views.filter(([id]) => id !== "access"), ...views.filter(([id]) => id === "access")] : views;
-  const nav = navViews.filter(([id]) => allowedView(id)).map(([id, label, glyph, , category]) => {
+  const navViews = server ? [...available.filter(([id]) => id !== "access"), ...available.filter(([id]) => id === "access")] : available;
+  const nav = navViews.map(([id, label, glyph, , category]) => {
     if (id === "lists") label = listTitle();
-    if (server && ["sessions", "audit", "access"].includes(id)) category = "Panel central";
+    if (server === panelBoard || (server && centralViews.includes(id))) category = "Panel central";
     const heading = category !== section ? '<span class="nav-label" aria-hidden="true">' + category + "</span>" : "";
     section = category;
     const count = id === "incidents" ? ' <span id="nav-incidents-count" class="count">—</span>' :
@@ -259,31 +306,16 @@ function configureAccount(me) {
   }).join("");
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
-  if (allowedView("chat")) setupChat();
-  if (allowedView("events")) setupEventHistory();
-  if (allowedView("chatty")) window.Chatty?.setup();
   $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
-  put($("#shortcut-list"), views.filter(([id]) => allowedView(id)).map(([id, label]) =>
+  $(".statusline .clock").hidden = server === panelBoard;
+  const hideHealth = !!server && !allowedView("players");
+  $(".header-health").hidden = hideHealth;
+  $("#open-health").hidden = hideHealth || server?.status === "unknown";
+  $("#open-incidents").hidden = !allowedView("incidents");
+  put($("#shortcut-list"), available.map(([id, label]) =>
     `<div data-shortcut="${id}"><dt>${id === "lists" ? listTitle() : label}</dt><dd><kbd>g</kbd> <kbd>${viewKeys[id]}</kbd></dd></div>`).join("") +
     "<div><dt>Buscar en el panel</dt><dd><kbd>/</kbd>, <kbd>Ctrl</kbd> + <kbd>K</kbd> o <kbd>⌘</kbd> + <kbd>K</kbd></dd></div>" +
     "<div><dt>Mostrar atajos</dt><dd><kbd>?</kbd></dd></div>");
-  $(".account").hidden = false;
-  renderAccountIdentity(me);
-  put($("#account-steam"), steamProfileLink(me.steam64, "account-steam"));
-  $("#account-role").hidden = !me.owner;
-  $("#account-role").textContent = "Dueño";
-  $("#my-sessions").hidden = false;
-  $(".header-health").hidden = !!server && !has("players.view");
-  $("#open-incidents").hidden = !has("incidents.view");
-  const initial = allowedView("events") && restoreEventLink() ? "events" :
-    allowedView("players") ? "players" : $(".tab")?.dataset.tab;
-  $("#startup-status").hidden = !!initial;
-  if (initial) switchTab(initial, false);
-  else $("#startup-status").textContent = "Tu cuenta no tiene acceso a las vistas de este panel.";
-  for (const key of ["sgp-permission-message", "sgp-applied-edit"]) {
-    const message = sessionStorage.getItem(key);
-    if (message) { sessionStorage.removeItem(key); toast(message, key === "sgp-permission-message"); }
-  }
 }
 const icons = {
   tasks: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/>',
@@ -624,8 +656,10 @@ function renderHealth() {
   dot.className = "signal";
   const pill = $("#server-heartbeat");
   pill.hidden = !health || server?.status === "agent_down";
-  $("#open-health").hidden = server?.status === "unknown" || (!!server && !has("players.view"));
-  if (server && !Object.hasOwn(server, "fps")) {
+  const hideHealth = !!server && !allowedView("players");
+  $(".header-health").hidden = hideHealth;
+  $("#open-health").hidden = hideHealth || server?.status === "unknown";
+  if (server && server !== panelBoard && !Object.hasOwn(server, "fps")) {
     const trend = $("#server-list [aria-current=true] .server-fps");
     if (trend) put(trend, health ? fpsTrend(server.id) : "");
   }
@@ -812,7 +846,7 @@ function incidentSeverity(severity) {
   return severity === "critical" ? badge("Crítica", "bad") : severity === "warning" ? badge("Aviso", "warn") : badge(severity);
 }
 function renderIncidentCounts() {
-  if (!has("incidents.view")) return;
+  if (!allowedView("incidents")) return;
   const counts = state.data?.incidents || inbox.counts;
   const total = counts ? counts.open_critical + counts.open_warning : null;
   const open = total == null ? "Incidencias" : number.format(total) + (total === 1 ? " abierta" : " abiertas");
@@ -1158,7 +1192,7 @@ function groupDetail(g) {
 const unavailable = "No disponible";
 const validSteam = (steam) => typeof steam === "string" && /^7656119\d{10}$/.test(steam);
 function canOpenCard(steam) {
-  return validSteam(steam) && (has("players.view") || (!server && steam === state.me?.steam64));
+  return validSteam(steam) && (allowedView("players") || (!server && steam === state.me?.steam64));
 }
 function playerLink(steam, label, focus, entry, query) {
   const name = query ? eventHighlight(label, query) : esc(label || "Sin nombre");
@@ -4205,8 +4239,10 @@ function renderImageStatus() {
 }
 async function readBitmap(path) {
   const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default" });
-  if (response.status === 401 && path === serverPath("map/image")) expiredSession();
-  if (response.status === 403 && path === serverPath("map/image")) toast(permissionMessage("Imagen del mapa."), true);
+  if (server !== panelBoard && path === serverPath("map/image")) {
+    if (response.status === 401) expiredSession();
+    if (response.status === 403) toast(permissionMessage("Imagen del mapa."), true);
+  }
   if (response.status !== 200) return { status: response.status };
   return { bitmap: await createImageBitmap(await response.blob()) };
 }
@@ -4541,11 +4577,14 @@ async function checkChatMentions(session) {
     if (session === chatSession && error.status === 403) clearInterval(chatTimer);
   } finally { session.pending = false; }
 }
-function startChatPolling(open) {
+function syncChatPolling() {
+  // Abierto lee mensajes, cerrado lee menciones y sin pestaña se detienen ambos.
+  const open = allowedView("chat") ? state.tab === "chat" : null;
+  if ((chatSession?.open ?? null) === open) return;
   clearInterval(chatTimer);
   const session = chatSession = { open, first: null, last: null, people: null };
+  if (open !== false && $("#toast button")) put($("#toast"), "");
   if (open) {
-    if ($("#toast button")) put($("#toast"), "");
     $("#tab-chat").setAttribute("aria-busy", "true");
     $("#chat-empty").textContent = "Cargando mensajes…";
     $("#chat-empty").hidden = false;
@@ -4555,6 +4594,11 @@ function startChatPolling(open) {
   $("#chat-archive").replaceChildren();
   $("#chat-messages").replaceChildren();
   closeChatOptions();
+  if (open === null) {
+    chatMentions = null;
+    $("#tab-chat").removeAttribute("aria-busy");
+    return;
+  }
   const poll = () => open ? loadChat(session) : checkChatMentions(session);
   poll();
   chatTimer = setInterval(poll, open ? CHAT_POLL_MS : 10000);
@@ -5451,9 +5495,10 @@ async function loadEntries(list, sequence, signal) {
 
 const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, tasks: 0, lists: 0 };
 async function loadView(name, force = false) {
+  if (!allowedView(name)) return;
   if (name === "chatty") return window.Chatty?.load(force);
   if (name === "events") return loadEventHistory();
-  if (!allowedView(name) || !Object.hasOwn(viewRequests, name)) return;
+  if (!Object.hasOwn(viewRequests, name)) return;
   if (name === "self" && !server) return;
   if (name === "tasks" && !taskBoard.canLoad()) return;
   const panel = $("#tab-" + name);
@@ -5481,13 +5526,14 @@ async function loadView(name, force = false) {
     if (name === "tasks") return await taskBoard.load(sequence);
     if (name === "ranking") return await loadRanking(sequence, poll.controller.signal);
     if (name === "lists") return await Promise.all(entryLists.filter((list) => has(list.perm)).map((list) => loadEntries(list, sequence, poll.controller.signal)));
-    let path = name === "audit" || name === "sessions" ? historyPath(name) : serverPath(name);
-    if (name === "self") {
+    let path;
+    if (name === "audit" || name === "sessions") path = historyPath(name);
+    else if (name === "access") path = "/api/users";
+    else if (name === "incidents") path = incidentsPath(incidentFilter(), $("#incident-severity").value);
+    else if (name === "self") {
       path = serverPath("me/card");
       if (!$("#self-mount").hasChildNodes()) put($("#self-mount"), '<p class="muted" role="status">Cargando personaje…</p>');
-    }
-    if (name === "access") path = "/api/users";
-    if (name === "incidents") path = incidentsPath(incidentFilter(), $("#incident-severity").value);
+    } else path = serverPath(name);
     if (server && name === "bans") {
       $("#bans-status").className = "notice";
       notice($("#bans-status"), "Consultando los bans al agente…");
@@ -5583,7 +5629,7 @@ async function refresh(retryImage = false) {
           renderAccountIdentity(me);
         }
         requestedId = server?.id;
-        if (server?.status === "unknown") {
+        if (server === panelBoard || server?.status === "unknown") {
           state.data = state.health = null;
         } else {
           const snapshot = await request(serverPath("state"));
@@ -5601,15 +5647,15 @@ async function refresh(retryImage = false) {
       notice($("#state-error"), state.error);
       if (!state.me) { $("#startup-status").hidden = true; return; }
       // Panel local y centrales anteriores: el latido solo mide el servidor seleccionado.
-      if (!server || !Object.hasOwn(server, "fps")) {
+      if (server !== panelBoard && (!server || !Object.hasOwn(server, "fps"))) {
         const heartbeat = state.health?.server;
         const live = has("players.view") && (!server || server.status === "online") && heartbeat?.status === "online";
         sampleFps(server?.id ?? null, live ? heartbeat.fps_avg : null, POLL_MS);
       }
       syncGroupsTab();
-      if (server) loadGameClock(retryMissingImage);
+      if (server && server !== panelBoard) loadGameClock(retryMissingImage);
       renderHealth();
-      if (has("players.view")) { indexPlayers(); renderPlayers(); renderGroups(); }
+      if (allowedView("players")) { indexPlayers(); renderPlayers(); renderGroups(); }
       globalSearch.refresh();
       renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
@@ -5648,18 +5694,19 @@ function switchTab(name, load = true) {
   const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : name === "tasks" ? TASK_POLL_MS : POLL_MS;
   $("#poll-label").textContent = "Cada " + age(interval / 1000);
   renderServerNote();
-  if (has("players.view")) renderHealth();
+  if (allowedView("players")) renderHealth();
+  // Al cambiar de ámbito la vista anterior puede haber perdido su botón.
+  for (const [id] of views) $("#tab-" + id).hidden = id !== name;
   for (const button of $$(".tab")) {
     const active = button.dataset.tab === name;
     button.setAttribute("aria-selected", String(active));
     button.tabIndex = active ? 0 : -1;
-    $("#" + button.getAttribute("aria-controls")).hidden = !active;
     if (active && $(".tabs").getAttribute("aria-orientation") === "horizontal") {
       button.scrollIntoView({ inline: "nearest", block: "nearest" });
     }
   }
   if (load) window.scrollTo(0, 0);
-  if (allowedView("chat") && chatSession?.open !== (name === "chat")) startChatPolling(name === "chat");
+  syncChatPolling();
   if (name !== "chatty") window.Chatty?.stop();
   activeTip = null;
   if (name === "map") scheduleMap();
@@ -6307,6 +6354,7 @@ const taskBoard = (() => {
   const filters = $("#tasks-filter"), picker = $("#task-picker"), accounts = $("#task-accounts");
   const queryButton = $("#tasks-query");
   const filterKey = () => "sgp-tasks-filter-" + server.id;
+  const boardTitle = () => server === panelBoard ? "Tareas del Panel" : "Tareas de " + (server.name || server.id);
   const noAccess = "Ya no tiene acceso a las tareas";
   const editable = () => has("tasks.edit");
   const visible = () => state.tab === "tasks" && !document.hidden;
@@ -6436,7 +6484,7 @@ const taskBoard = (() => {
       if (saved === "me" || saved === "none") filter = saved;
     } catch { /* Almacenamiento deshabilitado. */ }
     preferredFilter = filter;
-    $("#tasks-server").textContent = server.name || server.id;
+    $("#tasks-server").textContent = boardTitle();
     $("#tasks-readonly").hidden = true;
     $("#task-new").hidden = $("#tasks-retry").hidden = true;
     $("#tasks-progress").textContent = "";
@@ -6462,7 +6510,7 @@ const taskBoard = (() => {
       nextRead = performance.now() + TASK_POLL_MS;
       result.tasks.sort((a, b) => a.position - b.position);
       const changed = JSON.stringify(result) !== JSON.stringify(data);
-      $("#tasks-server").textContent = server.name || server.id;
+      $("#tasks-server").textContent = boardTitle();
       if (changed) {
         data = result;
         if (visible()) render();

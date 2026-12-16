@@ -1,11 +1,30 @@
-"""Chat de administración del central (BRIEF v2.1 §2).
+"""Chat de administración del central (BRIEF v2.1 §2), con dos canales.
 
-Un único chat para todos los servidores, persistido en la base del central
+Un chat por canal para todos los servidores, persistido en la base del central
 (`cfg.db_path`):
 
 - `chat_messages`: id, instante, autor (Steam64 o `nexobot`), nombre visible en
-  el momento de escribir, marca de bot, texto y menciones (JSON con ids);
-- `chat_reads`: hasta qué `id` ha leído cada cuenta (solo avanza).
+  el momento de escribir, marca de bot, texto, menciones (JSON con ids) y
+  `channel` (`admins` o `nexobot`, por defecto `admins`);
+- `chat_reads`: hasta qué `id` ha leído cada cuenta en el canal `admins` (solo
+  avanza), con el esquema original `steam64 TEXT PRIMARY KEY, last_read_id`;
+- `chat_channel_reads`: lo mismo para los demás canales (`nexobot`), con clave
+  `(steam64, channel)`.
+
+Canales (BRIEF §3): `admins` es el chat entre administradores (el bot nunca
+responde ahí) y `nexobot` es la conversación con el bot. La columna `channel`
+se añade con `ALTER TABLE` a las BD existentes y las filas antiguas se migran
+de forma idempotente: los mensajes del bot y los que lo mencionan pasan a
+`nexobot`, el resto se queda en `admins`. Si se vuelve al código anterior
+(BRIEF-R2): `chat_messages.channel` se ignora (los INSERT nuevos toman el
+valor por defecto `admins` y las lecturas no filtran por canal) y no se pierde
+ningún mensaje; `chat_reads` conserva su esquema original, de modo que el
+antiguo `INSERT INTO chat_reads (steam64, last_read_id) ... ON CONFLICT(steam64)
+DO UPDATE` sigue funcionando y la lectura de `admins` se conserva. Las marcas
+de lectura de `nexobot` viven en `chat_channel_reads`, que el código anterior
+ignora (esas cuentas vuelven a tener `nexobot` sin leer, sin error). Una BD
+que se hubiera quedado con el `chat_reads` de R1 (con columna `channel`) se
+convierte de vuelta en `_migrate`.
 
 Los mensajes se guardan para siempre. El nombre del autor se congela al
 escribir (`names.resolve`: nombre de DayZ, si no el de Steam, si no el id), de
@@ -31,6 +50,11 @@ from .. import audit
 BOT_ID = "nexobot"
 BOT_NAME = "NexoBot"
 
+#: Canales del chat (BRIEF §3).
+CHANNELS = ("admins", "nexobot")
+DEFAULT_CHANNEL = "admins"
+BOT_CHANNEL = "nexobot"
+
 #: Límites del contrato (§2).
 MAX_TEXT_CHARS = 2000
 MAX_MESSAGES_PER_MINUTE = 20
@@ -46,7 +70,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     author_name TEXT NOT NULL DEFAULT '',
     bot         INTEGER NOT NULL DEFAULT 0,
     text        TEXT NOT NULL,
-    mentions    TEXT NOT NULL DEFAULT '[]'
+    mentions    TEXT NOT NULL DEFAULT '[]',
+    channel     TEXT NOT NULL DEFAULT 'admins'
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_at ON chat_messages(at);
 
@@ -54,15 +79,94 @@ CREATE TABLE IF NOT EXISTS chat_reads (
     steam64      TEXT PRIMARY KEY,
     last_read_id INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS chat_channel_reads (
+    steam64      TEXT NOT NULL,
+    channel      TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (steam64, channel)
+);
 """
 
 
+def _channel(value: Any) -> str:
+    """Canal válido (`admins` o `nexobot`); si no, `ValueError`."""
+    text = str(value if value is not None else DEFAULT_CHANNEL)
+    if text not in CHANNELS:
+        raise ValueError(f"canal inválido: {text!r}")
+    return text
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Migra BD anteriores a los dos canales. Idempotente (BRIEF §3).
+
+    - `chat_messages.channel`: se añade con `ALTER TABLE` (valor por defecto
+      `admins`) y se crea el índice `(channel, id)`. Los mensajes del bot y los
+      que mencionan al bot pasan a `nexobot`; una segunda pasada no encuentra
+      nada que mover.
+    - `chat_reads`: conserva `steam64 PRIMARY KEY` para `admins`; las lecturas
+      de otros canales van a `chat_channel_reads`. Si la BD se quedó con el
+      esquema de R1 (columna `channel`), se convierte de vuelta: las filas
+      `admins` a `chat_reads` original y las demás a `chat_channel_reads`.
+    """
+    if "channel" not in _columns(conn, "chat_messages"):
+        conn.execute(
+            "ALTER TABLE chat_messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'admins'"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel "
+        "ON chat_messages(channel, id)"
+    )
+    rows = conn.execute(
+        "SELECT id, bot, mentions FROM chat_messages WHERE channel = ?",
+        (DEFAULT_CHANNEL,),
+    ).fetchall()
+    for row in rows:
+        move = int(row["bot"] or 0) == 1
+        if not move:
+            try:
+                ids = json.loads(row["mentions"] or "[]")
+            except (TypeError, ValueError):
+                ids = []
+            move = isinstance(ids, list) and BOT_ID in {str(item) for item in ids}
+        if move:
+            conn.execute(
+                "UPDATE chat_messages SET channel = ? WHERE id = ?",
+                (BOT_CHANNEL, int(row["id"])),
+            )
+    if "channel" in _columns(conn, "chat_reads"):
+        conn.execute("ALTER TABLE chat_reads RENAME TO chat_reads_r1")
+        conn.execute(
+            "CREATE TABLE chat_reads ("
+            "steam64 TEXT PRIMARY KEY, "
+            "last_read_id INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT INTO chat_reads (steam64, last_read_id) "
+            "SELECT steam64, last_read_id FROM chat_reads_r1 WHERE channel = ?",
+            (DEFAULT_CHANNEL,),
+        )
+        conn.execute(
+            "INSERT INTO chat_channel_reads (steam64, channel, last_read_id) "
+            "SELECT steam64, channel, last_read_id FROM chat_reads_r1 WHERE channel != ? "
+            "ON CONFLICT(steam64, channel) DO UPDATE SET "
+            "last_read_id = MAX(chat_channel_reads.last_read_id, excluded.last_read_id)",
+            (DEFAULT_CHANNEL,),
+        )
+        conn.execute("DROP TABLE chat_reads_r1")
+
+
 def init_db(db_path: str | Path) -> None:
-    """Crea las tablas del chat. Idempotente."""
+    """Crea las tablas del chat y migra a los dos canales. Idempotente."""
     audit.init_db(db_path)
     conn = audit.connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
@@ -86,6 +190,7 @@ def _message(row: Any) -> dict[str, Any]:
         },
         "text": str(row["text"]),
         "mentions": [str(item) for item in mentions],
+        "channel": str(row["channel"] or DEFAULT_CHANNEL),
     }
 
 
@@ -150,15 +255,18 @@ class ChatStore:
         mentions: Iterable[str] = (),
         bot: bool = False,
         at: float | None = None,
+        channel: str = DEFAULT_CHANNEL,
     ) -> dict[str, Any]:
         """Guarda un mensaje y lo devuelve con la forma del contrato."""
+        target_channel = _channel(channel)
         stamp = float(self._clock() if at is None else at)
         clean_mentions = sorted({str(item) for item in mentions if str(item)})
         conn = audit.connect(self.db_path)
         try:
             cursor = conn.execute(
-                "INSERT INTO chat_messages (at, author, author_name, bot, text, mentions) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO chat_messages "
+                "(at, author, author_name, bot, text, mentions, channel) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     stamp,
                     str(author),
@@ -166,6 +274,7 @@ class ChatStore:
                     1 if bot else 0,
                     str(text),
                     json.dumps(clean_mentions, ensure_ascii=False),
+                    target_channel,
                 ),
             )
             conn.commit()
@@ -178,22 +287,45 @@ class ChatStore:
             "author": {"id": str(author), "name": str(author_name or ""), "bot": bool(bot)},
             "text": str(text),
             "mentions": clean_mentions,
+            "channel": target_channel,
         }
 
-    def mark_read(self, steam64: str, last_id: int) -> int:
-        """Avanza `last_read_id`; nunca retrocede. Devuelve el valor guardado."""
+    def mark_read(
+        self, steam64: str, last_id: int, channel: str = DEFAULT_CHANNEL
+    ) -> int:
+        """Avanza `last_read_id` en ese canal; nunca retrocede.
+
+        `admins` se guarda en `chat_reads` (esquema original, compatible con
+        la vuelta atrás); el resto de canales en `chat_channel_reads`.
+        """
+        target_channel = _channel(channel)
         target = max(0, int(last_id))
         conn = audit.connect(self.db_path)
         try:
-            conn.execute(
-                "INSERT INTO chat_reads (steam64, last_read_id) VALUES (?, ?) "
-                "ON CONFLICT(steam64) DO UPDATE SET "
-                "last_read_id = MAX(chat_reads.last_read_id, excluded.last_read_id)",
-                (str(steam64), target),
-            )
-            row = conn.execute(
-                "SELECT last_read_id FROM chat_reads WHERE steam64 = ?", (str(steam64),)
-            ).fetchone()
+            if target_channel == DEFAULT_CHANNEL:
+                conn.execute(
+                    "INSERT INTO chat_reads (steam64, last_read_id) VALUES (?, ?) "
+                    "ON CONFLICT(steam64) DO UPDATE SET "
+                    "last_read_id = MAX(chat_reads.last_read_id, excluded.last_read_id)",
+                    (str(steam64), target),
+                )
+                row = conn.execute(
+                    "SELECT last_read_id FROM chat_reads WHERE steam64 = ?",
+                    (str(steam64),),
+                ).fetchone()
+            else:
+                conn.execute(
+                    "INSERT INTO chat_channel_reads (steam64, channel, last_read_id) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(steam64, channel) DO UPDATE SET "
+                    "last_read_id = MAX(chat_channel_reads.last_read_id, excluded.last_read_id)",
+                    (str(steam64), target_channel, target),
+                )
+                row = conn.execute(
+                    "SELECT last_read_id FROM chat_channel_reads "
+                    "WHERE steam64 = ? AND channel = ?",
+                    (str(steam64), target_channel),
+                ).fetchone()
             conn.commit()
         finally:
             conn.close()
@@ -206,27 +338,35 @@ class ChatStore:
         after_id: int | None = None,
         before_id: int | None = None,
         limit: int = DEFAULT_LIMIT,
+        channel: str = DEFAULT_CHANNEL,
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Página de mensajes en orden ascendente y si quedan más en esa dirección."""
+        """Página de mensajes del canal en orden ascendente y si quedan más."""
+        target_channel = _channel(channel)
         size = max(1, min(int(limit), MAX_LIMIT))
+        fields = "id, at, author, author_name, bot, text, mentions, channel"
         conn = audit.connect(self.db_path)
         try:
             if after_id is not None:
                 rows = conn.execute(
-                    "SELECT id, at, author, author_name, bot, text, mentions "
-                    "FROM chat_messages WHERE id > ? ORDER BY id ASC LIMIT ?",
-                    (int(after_id), size + 1),
+                    f"SELECT {fields} FROM chat_messages "
+                    "WHERE channel = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (target_channel, int(after_id), size + 1),
                 ).fetchall()
                 has_more = len(rows) > size
                 rows = rows[:size]
             else:
-                clause = "WHERE id < ?" if before_id is not None else ""
-                params: tuple[Any, ...] = (int(before_id), size + 1) if before_id is not None else (size + 1,)
-                rows = conn.execute(
-                    "SELECT id, at, author, author_name, bot, text, mentions "
-                    f"FROM chat_messages {clause} ORDER BY id DESC LIMIT ?",
-                    params,
-                ).fetchall()
+                if before_id is not None:
+                    rows = conn.execute(
+                        f"SELECT {fields} FROM chat_messages "
+                        "WHERE channel = ? AND id < ? ORDER BY id DESC LIMIT ?",
+                        (target_channel, int(before_id), size + 1),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT {fields} FROM chat_messages "
+                        "WHERE channel = ? ORDER BY id DESC LIMIT ?",
+                        (target_channel, size + 1),
+                    ).fetchall()
                 has_more = len(rows) > size
                 rows = rows[:size]
                 rows = list(reversed(rows))
@@ -234,33 +374,67 @@ class ChatStore:
             conn.close()
         return [_message(row) for row in rows], has_more
 
-    def latest_id(self) -> int:
+    def latest_id(self, channel: str | None = None) -> int:
+        """Último `id` del canal (o de todos los canales si `channel` es None)."""
         conn = audit.connect(self.db_path)
         try:
-            row = conn.execute("SELECT MAX(id) AS last FROM chat_messages").fetchone()
+            if channel is None:
+                row = conn.execute("SELECT MAX(id) AS last FROM chat_messages").fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT MAX(id) AS last FROM chat_messages WHERE channel = ?",
+                    (_channel(channel),),
+                ).fetchone()
         finally:
             conn.close()
         return int(row["last"] or 0) if row is not None else 0
 
-    def last_read_id(self, steam64: str) -> int:
+    def last_read_id(self, steam64: str, channel: str = DEFAULT_CHANNEL) -> int:
+        target_channel = _channel(channel)
         conn = audit.connect(self.db_path)
         try:
-            row = conn.execute(
-                "SELECT last_read_id FROM chat_reads WHERE steam64 = ?", (str(steam64),)
-            ).fetchone()
+            if target_channel == DEFAULT_CHANNEL:
+                row = conn.execute(
+                    "SELECT last_read_id FROM chat_reads WHERE steam64 = ?",
+                    (str(steam64),),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT last_read_id FROM chat_channel_reads "
+                    "WHERE steam64 = ? AND channel = ?",
+                    (str(steam64), target_channel),
+                ).fetchone()
         finally:
             conn.close()
         return int(row["last_read_id"] or 0) if row is not None else 0
 
-    def unread_mentions(self, steam64: str) -> dict[str, int]:
-        """`{mentions, last_read_id, latest_id}` para esa cuenta (§3)."""
+    def unread_mentions(self, steam64: str) -> dict[str, Any]:
+        """`{mentions, last_read_id, latest_id, unread}` para esa cuenta (§3).
+
+        `mentions`, `last_read_id` y `latest_id` conservan su forma anterior y
+        miran el canal `admins` (y el último id global). `unread` añade los
+        mensajes sin leer de cada canal (`admins`/`nexobot`): posteriores a la
+        última lectura de ese canal y escritos por otra cuenta.
+        """
         account = str(steam64)
         last_read = self.last_read_id(account)
         conn = audit.connect(self.db_path)
         try:
             rows = conn.execute(
-                "SELECT author, mentions FROM chat_messages WHERE id > ?", (last_read,)
+                "SELECT author, mentions FROM chat_messages "
+                "WHERE channel = ? AND id > ?",
+                (DEFAULT_CHANNEL, last_read),
             ).fetchall()
+            unread: dict[str, int] = {}
+            for name in CHANNELS:
+                read_id = self.last_read_id(account, name)
+                count_row = conn.execute(
+                    "SELECT COUNT(*) AS total FROM chat_messages "
+                    "WHERE channel = ? AND id > ? AND author != ?",
+                    (name, read_id, account),
+                ).fetchone()
+                unread[name] = int(count_row["total"] or 0) if count_row is not None else 0
+            latest_row = conn.execute("SELECT MAX(id) AS last FROM chat_messages").fetchone()
         finally:
             conn.close()
         mentions = 0
@@ -276,15 +450,16 @@ class ChatStore:
         return {
             "mentions": mentions,
             "last_read_id": last_read,
-            "latest_id": self.latest_id(),
+            "latest_id": int(latest_row["last"] or 0) if latest_row is not None else 0,
+            "unread": unread,
         }
 
-    def recent(self, limit: int) -> list[dict[str, Any]]:
-        """Últimos `limit` mensajes en orden ascendente (contexto de NexoBot)."""
+    def recent(self, limit: int, channel: str = DEFAULT_CHANNEL) -> list[dict[str, Any]]:
+        """Últimos `limit` mensajes del canal en orden ascendente (contexto del bot)."""
         size = max(0, int(limit))
         if size == 0:
             return []
-        rows, _ = self.messages(limit=min(size, MAX_LIMIT))
+        rows, _ = self.messages(limit=min(size, MAX_LIMIT), channel=channel)
         return rows
 
     # -- límite de frecuencia ---------------------------------------------

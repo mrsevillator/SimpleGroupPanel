@@ -163,16 +163,27 @@ def _cfg(tmp_path: Path, server: ModelServer | None, **nexobot: Any):
 
 
 def _bot_messages(client) -> list[dict[str, Any]]:
-    messages = client.get("/api/chat/messages").json()["messages"]
+    messages = client.get(
+        "/api/chat/messages", params={"channel": "nexobot"}
+    ).json()["messages"]
     return [item for item in messages if item["author"]["id"] == BOT_ID]
 
 
 def _wait_bot(client, timeout: float = 10.0) -> dict[str, Any]:
     assert wait_until(lambda: bool(_bot_messages(client)), timeout), "NexoBot no respondió"
     assert wait_until(
-        lambda: client.get("/api/chat/messages").json()["bot_busy"] is False, timeout
+        lambda: client.get("/api/chat/messages", params={"channel": "nexobot"}).json()[
+            "bot_busy"
+        ]
+        is False,
+        timeout,
     ), "NexoBot siguió ocupado"
     return _bot_messages(client)[-1]
+
+
+def _send(client, text: str):
+    """Mensaje en el canal `nexobot` (el único donde el bot responde)."""
+    return post(client, "/api/chat/messages", {"text": text, "channel": "nexobot"})
 
 
 # -- responde a una mención ------------------------------------------------
@@ -183,12 +194,15 @@ def test_answers_a_mention_and_publishes_as_nexobot(tmp_path: Path) -> None:
         server.replies.append(content("Hola, soy NexoBot."))
         cfg = _cfg(tmp_path, server)
         with central_client(cfg, principal(owner=True)) as client:
-            sent = post(client, "/api/chat/messages", {"text": "@NexoBot hola"})
+            sent = post(
+                client, "/api/chat/messages", {"text": "@NexoBot hola", "channel": "nexobot"}
+            )
             assert sent.status_code == 200, sent.text
 
             message = _wait_bot(client)
             assert message["text"] == "Hola, soy NexoBot."
             assert message["author"] == {"id": BOT_ID, "name": "NexoBot", "bot": True}
+            assert message["channel"] == "nexobot"
             listing = client.get("/api/chat/messages").json()
             assert listing["bot_busy"] is False
 
@@ -220,7 +234,7 @@ def test_agent_file_is_read_on_every_answer(tmp_path: Path) -> None:
             assert DEFAULT_AGENT_TEXT.strip() in agent_file.read_text(encoding="utf-8")
 
             agent_file.write_text("Instrucciones nuevas del dueño.", encoding="utf-8")
-            post(client, "/api/chat/messages", {"text": "@NexoBot primera"})
+            _send(client, "@NexoBot primera")
             _wait_bot(client)
 
     assert server.requests[0]["body"]["messages"][0]["content"] == "Instrucciones nuevas del dueño."
@@ -267,7 +281,7 @@ def test_read_file_tool_round_uses_the_real_agent_executor(tmp_path: Path) -> No
                         content("El fichero empieza por: hola mundo"),
                     ]
                 )
-                assert post(client, "/api/chat/messages", {"text": "@NexoBot lee nota.txt"}).status_code == 200
+                assert _send(client, "@NexoBot lee nota.txt").status_code == 200
                 message = _wait_bot(client)
                 assert message["text"].startswith("El fichero empieza")
             finally:
@@ -307,7 +321,7 @@ def test_tool_error_returns_to_the_model(tmp_path: Path) -> None:
             stop = threading.Event()
             thread = _start_agent(client.app.state.central, executor, stop)
             try:
-                post(client, "/api/chat/messages", {"text": "@NexoBot lee fuera"})
+                _send(client, "@NexoBot lee fuera")
                 message = _wait_bot(client)
                 assert message["text"] == "No puedo leer ese fichero."
             finally:
@@ -323,23 +337,30 @@ def test_tool_error_returns_to_the_model(tmp_path: Path) -> None:
 # -- topes y errores -------------------------------------------------------
 
 
-def test_round_cap_publishes_a_clear_error(tmp_path: Path) -> None:
+def test_round_cap_asks_for_a_final_answer_without_tools(tmp_path: Path) -> None:
     with model_server() as server:
-        server.replies.extend([tool_call("list_servers", {}) for _ in range(5)])
+        # El modelo pide herramientas sin parar, también en la petición final
+        # sin herramientas: no puede contestar y sale el error nuevo.
+        server.replies.extend([tool_call("list_servers", {}) for _ in range(6)])
         cfg = _cfg(tmp_path, server, max_tool_rounds=2)
         with central_client(cfg, principal(owner=True)) as client:
-            post(client, "/api/chat/messages", {"text": "@NexoBot dame servidores"})
+            _send(client, "@NexoBot dame servidores")
             message = _wait_bot(client)
 
-    assert message["text"].startswith("No he podido contestar:")
-    assert "rondas" in message["text"]
-    assert len(server.requests) == 3  # dos rondas de herramientas y el intento que ya no cabe
+    assert message["text"].startswith("No he podido terminar la consulta:")
+    assert "más pasos" in message["text"]
+    # Dos rondas de herramientas y la petición final sin herramientas.
+    assert len(server.requests) == 4
+    final = server.requests[-1]["body"]
+    assert "tools" not in final and "tool_choice" not in final
+    system = [item for item in final["messages"] if item.get("role") == "system"]
+    assert any("Ya no puedes usar más herramientas" in item["content"] for item in system)
 
 
 def test_network_error_is_published_without_internals(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path, None, timeout_seconds=2)
     with central_client(cfg, principal(owner=True)) as client:
-        post(client, "/api/chat/messages", {"text": "@NexoBot hola"})
+        _send(client, "@NexoBot hola")
         message = _wait_bot(client)
 
     assert message["text"] == "No he podido contestar: no se pudo conectar con el modelo"
@@ -351,7 +372,7 @@ def test_bot_never_triggers_itself(tmp_path: Path) -> None:
         server.replies.append(content("@NexoBot aquí estoy, sin repetirme."))
         cfg = _cfg(tmp_path, server)
         with central_client(cfg, principal(owner=True)) as client:
-            post(client, "/api/chat/messages", {"text": "@NexoBot hola"})
+            _send(client, "@NexoBot hola")
             _wait_bot(client)
             time.sleep(0.3)
             assert len(_bot_messages(client)) == 1
@@ -365,7 +386,17 @@ def test_bot_message_enqueue_helper_refuses_itself(tmp_path: Path) -> None:
 
     cfg = make_central_config(tmp_path)
     bot = NexoBot(cfg, central_config.load(cfg), None)  # type: ignore[arg-type]
-    assert bot.on_message({"author": {"id": BOT_ID}, "mentions": [BOT_ID], "text": "@NexoBot"}) is False
+    assert (
+        bot.on_message(
+            {
+                "author": {"id": BOT_ID},
+                "mentions": [BOT_ID],
+                "text": "@NexoBot",
+                "channel": "nexobot",
+            }
+        )
+        is False
+    )
     assert bot._queued() == 0
 
 
@@ -380,7 +411,7 @@ def test_no_authorization_header_is_sent_to_a_redirect(
         origin.replies.append(("redirect", destination.url()))
         cfg = _cfg(tmp_path, origin)
         with central_client(cfg, principal(owner=True)) as client:
-            post(client, "/api/chat/messages", {"text": "@NexoBot hola"})
+            _send(client, "@NexoBot hola")
             message = _wait_bot(client)
 
     assert destination.requests == [], "el Bearer se reenvió al destino de la redirección"

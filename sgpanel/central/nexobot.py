@@ -1,11 +1,13 @@
 """NexoBot: el agente de IA del chat del central (BRIEF v2.1 §4).
 
-Un solo trabajo a la vez, en un hilo propio, con las menciones en cola FIFO:
+Un solo trabajo a la vez, en un hilo propio, con los mensajes del canal
+`nexobot` en cola FIFO (BRIEF §3):
 
-- se dispara **solo** cuando un mensaje menciona a `nexobot`;
+- se dispara con **cualquier** mensaje de una persona en el canal `nexobot`
+  (no hace falta mencionarlo); el canal `admins` se ignora siempre;
 - lo que escribe él mismo no lo vuelve a disparar;
 - el contexto es el fichero de agente (`system`), la lista de servidores con su
-  estado y los últimos `context_messages` mensajes del chat;
+  estado y los últimos `context_messages` mensajes del canal `nexobot`;
 - herramientas (tool calls OpenAI): `list_servers`, `server_state`,
   `list_files`, `search_files` y `read_file`. Las tres últimas encolan `fs_*`
   por la cola del central y esperan el resultado del agente, igual que las
@@ -34,7 +36,7 @@ import urllib.request
 from typing import Any, Mapping
 
 from .. import users as users_mod
-from .chat import BOT_ID, BOT_NAME, mention_ids
+from .chat import BOT_CHANNEL, BOT_ID, BOT_NAME, mention_ids
 
 logger = logging.getLogger("sgpanel.nexobot")
 
@@ -43,6 +45,18 @@ MAX_REPLY_CHARS = 4000
 
 #: Prefijo de la línea de error publicada en el chat (BRIEF §4).
 ERROR_PREFIX = "No he podido contestar: "
+
+#: Mensaje `system` que se añade antes de la petición final sin herramientas.
+FINAL_TOOLS_PROMPT = (
+    "Ya no puedes usar más herramientas: responde ahora con lo que has obtenido; "
+    "si falta algo, dilo."
+)
+
+#: Error cuando la petición final (sin herramientas) no da texto utilizable.
+FINAL_ERROR = (
+    "No he podido terminar la consulta: necesitaba más pasos de los permitidos. "
+    "Prueba a pedirlo más concreto."
+)
 
 #: Tope de `tool_calls` que se ejecutan en una sola ronda (BRIEF §A4).
 MAX_TOOL_CALLS_PER_ROUND = 8
@@ -408,6 +422,8 @@ class NexoBot:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._busy = False
+        self._phase: str | None = None
+        self._tool: str | None = None
         self._author = ""
         self.ensure_agent_file()
 
@@ -421,6 +437,27 @@ class NexoBot:
         """`true` mientras hay una respuesta en preparación (en curso o en cola)."""
         with self._lock:
             return self._busy or not self._queue.empty()
+
+    @property
+    def phase(self) -> str | None:
+        """Fase real del bot (BRIEF §2): `queued`, `thinking`, `tools` o `None`."""
+        with self._lock:
+            if self._busy:
+                return self._phase or "thinking"
+            if not self._queue.empty():
+                return "queued"
+            return None
+
+    @property
+    def tool(self) -> str | None:
+        """Nombre de la herramienta en curso (solo con fase `tools`), nunca argumentos."""
+        with self._lock:
+            return self._tool if self._phase == "tools" else None
+
+    def _set_phase(self, phase: str | None, tool: str | None = None) -> None:
+        with self._lock:
+            self._phase = phase
+            self._tool = tool if phase == "tools" else None
 
     @property
     def chatty_enabled(self) -> bool:
@@ -462,13 +499,17 @@ class NexoBot:
 
     # -- cola -------------------------------------------------------------
     def on_message(self, message: dict[str, Any]) -> bool:
-        """Encola la mención si toca. `False` si no se dispara."""
+        """Encola el mensaje si va en el canal `nexobot`. `False` si no se dispara.
+
+        En `admins` el bot nunca responde, aunque lo mencionen (BRIEF §3); en
+        `nexobot` todo mensaje de una persona va dirigido al bot.
+        """
         if not self.enabled:
             return False
         author = message.get("author") or {}
         if str(author.get("id") or "") == BOT_ID:
             return False
-        if BOT_ID not in (message.get("mentions") or []):
+        if str(message.get("channel") or "") != BOT_CHANNEL:
             return False
         self.start()
         self._queue.put(message)
@@ -490,6 +531,8 @@ class NexoBot:
             message = self._queue.get()
             with self._lock:
                 self._busy = True
+                self._phase = "thinking"
+                self._tool = None
             # Quién disparó la mención: lo exige el gate de permisos de las
             # herramientas de Chatty (run_tool no puede fiarse del modelo).
             self._author = str((message.get("author") or {}).get("id") or "")
@@ -497,7 +540,9 @@ class NexoBot:
                 try:
                     text = self.answer(message)
                 except NexoBotError as exc:
-                    text = ERROR_PREFIX + str(exc)
+                    detail = str(exc)
+                    # FINAL_ERROR ya es un texto completo para el usuario.
+                    text = detail if detail.startswith("No he podido ") else ERROR_PREFIX + detail
                 except Exception:  # noqa: BLE001 - el hilo no puede morir por una respuesta rara
                     logger.exception("NexoBot falló al responder")
                     text = ERROR_PREFIX + "error inesperado"
@@ -512,11 +557,13 @@ class NexoBot:
                 self._author = ""
                 with self._lock:
                     self._busy = False
+                    self._phase = None
+                    self._tool = None
                 self._queue.task_done()
 
     # -- publicación ------------------------------------------------------
     def publish(self, text: str) -> dict[str, Any]:
-        """Publica un mensaje de NexoBot en el chat (nunca se dispara a sí mismo)."""
+        """Publica un mensaje de NexoBot en el canal `nexobot` (nunca se dispara a sí mismo)."""
         clean = self._trim(text)
         mentions: list[str] = []
         try:
@@ -529,6 +576,7 @@ class NexoBot:
             text=clean,
             mentions=mentions,
             bot=True,
+            channel=BOT_CHANNEL,
         )
 
     @staticmethod
@@ -554,8 +602,10 @@ class NexoBot:
         rounds = 0
         executed = 0
         added_bytes = 0
-        budget = max(1, int(self.config.max_tool_rounds)) * TOOL_CALLS_PER_ROUND_BUDGET
+        max_rounds = int(self.config.max_tool_rounds)
+        budget = max(1, max_rounds) * TOOL_CALLS_PER_ROUND_BUDGET
         while True:
+            self._set_phase("thinking")
             body = self._request(messages)
             message = self._message_of(body)
             content = str(message.get("content") or "").strip()
@@ -564,8 +614,10 @@ class NexoBot:
                 if not content:
                     raise NexoBotError("el modelo no devolvió texto")
                 return content
-            if rounds >= int(self.config.max_tool_rounds):
-                raise NexoBotError("se agotaron las rondas de herramientas")
+            if rounds >= max_rounds:
+                # Tope de rondas: no se ejecutan estas llamadas. Se pide una
+                # última respuesta sin herramientas con lo ya obtenido.
+                return self._final_answer(messages, added_bytes)
             assistant_message = {
                 "role": "assistant",
                 "content": content,
@@ -574,25 +626,68 @@ class NexoBot:
             # P1-4/R2: el tope cuenta todo lo que crece `messages` (el propio
             # `assistant` con sus `tool_calls` y cada resultado con su
             # `tool_call_id`), no solo el texto de las herramientas.
-            added_bytes += _message_bytes(assistant_message)
-            if added_bytes > MAX_TOOL_RESULTS_BYTES:
-                raise NexoBotError("demasiado resultado de herramientas en la respuesta")
+            assistant_size = _message_bytes(assistant_message)
+            if added_bytes + assistant_size > MAX_TOOL_RESULTS_BYTES:
+                return self._final_answer(messages, added_bytes)
             messages.append(assistant_message)
+            added_bytes += assistant_size
             # P1-4: como mucho `MAX_TOOL_CALLS_PER_ROUND` por ronda y un
             # presupuesto total por respuesta. Las sobrantes no se ejecutan: se
             # contestan al modelo con un error para que sepa que no hubo efecto.
             allowed = max(0, min(MAX_TOOL_CALLS_PER_ROUND, budget - executed))
+            overflow = False
             for index, call in enumerate(tool_calls):
                 if index < allowed and executed < budget:
+                    _call_id, name, _raw_args = self._call_parts(call)
+                    self._set_phase("tools", name or None)
+                    try:
+                        tool_message = self._tool_message(call)
+                    finally:
+                        self._set_phase("thinking")
                     executed += 1
-                    tool_message = self._tool_message(call)
                 else:
                     tool_message = self._limit_message(call)
-                added_bytes += _message_bytes(tool_message)
-                if added_bytes > MAX_TOOL_RESULTS_BYTES:
-                    raise NexoBotError("demasiado resultado de herramientas en la respuesta")
+                size = _message_bytes(tool_message)
+                if added_bytes + size > MAX_TOOL_RESULTS_BYTES:
+                    # El resultado no cabe en el presupuesto de bytes: se
+                    # contesta con el aviso de límite (para que el historial
+                    # siga siendo válido) y se pasa a la respuesta final.
+                    tool_message = self._limit_message(call)
+                    size = _message_bytes(tool_message)
+                    if added_bytes + size > MAX_TOOL_RESULTS_BYTES:
+                        return self._final_answer(messages, added_bytes)
+                    overflow = True
+                added_bytes += size
                 messages.append(tool_message)
+            if overflow:
+                return self._final_answer(messages, added_bytes)
             rounds += 1
+
+    def _final_answer(
+        self, messages: list[dict[str, Any]], added_bytes: int
+    ) -> str:
+        """Última petición sin herramientas; devuelve su texto o error útil.
+
+        Se omite `tools` y `tool_choice` del todo (en vez de mandar
+        `"tool_choice": "none"`): es la forma que aceptan todos los backends
+        compatibles con OpenAI, incluidos los que rechazan `tool_choice` o el
+        valor `"none"`; sin herramientas en la petición el modelo no puede
+        pedirlas. El mensaje `system` solo se añade si cabe en el tope de bytes
+        del historial.
+        """
+        final_messages = list(messages)
+        prompt = {"role": "system", "content": FINAL_TOOLS_PROMPT}
+        if added_bytes + _message_bytes(prompt) <= MAX_TOOL_RESULTS_BYTES:
+            final_messages.append(prompt)
+        self._set_phase("thinking")
+        body = self._request(final_messages, allow_tools=False)
+        message = self._message_of(body)
+        content = str(message.get("content") or "").strip()
+        if not content:
+            # Vacía o solo con `tool_calls` (el modelo vuelve a pedir
+            # herramientas): no hay texto que publicar.
+            raise NexoBotError(FINAL_ERROR)
+        return content
 
     def _context(self, trigger: dict[str, Any] | None) -> list[dict[str, Any]]:
         """`system` (agente), servidores y los últimos mensajes del chat."""
@@ -609,7 +704,9 @@ class NexoBot:
         server_block = "Servidores configurados:\n" + ("\n".join(lines) if lines else "(ninguno)")
         history = []
         try:
-            history = self.central.chat.recent(int(self.config.context_messages))
+            history = self.central.chat.recent(
+                int(self.config.context_messages), channel=BOT_CHANNEL
+            )
         except Exception:  # noqa: BLE001
             history = []
         chat_lines = [
@@ -635,13 +732,16 @@ class NexoBot:
         except Exception:  # noqa: BLE001
             return ""
 
-    def _request(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        payload = {
+    def _request(
+        self, messages: list[dict[str, Any]], *, allow_tools: bool = True
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
-            "tools": tools_for(self.chatty_enabled),
-            "tool_choice": "auto",
         }
+        if allow_tools:
+            payload["tools"] = tools_for(self.chatty_enabled)
+            payload["tool_choice"] = "auto"
         body = self.transport.post(
             self.config.url,
             payload,

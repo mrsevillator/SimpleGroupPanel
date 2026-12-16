@@ -601,13 +601,31 @@ def test_p1_4_total_budget_is_max_tool_rounds_times_four(tmp_path: Path) -> None
 
 
 def test_p1_4_tool_results_have_a_byte_cap(tmp_path: Path) -> None:
-    transport = ScriptedTransport([_tool_calls(1) for _ in range(10)])
+    transport = ScriptedTransport(
+        [_tool_calls(1) for _ in range(3)]
+        + [{"choices": [{"message": {"role": "assistant", "content": "fin"}}]}]
+    )
     bot, _central = _bot(tmp_path, transport, max_tool_rounds=8)
-    bot.run_tool = lambda name, args: {"blob": "x" * 200_000}  # type: ignore[method-assign]
+    calls = [0]
 
-    with pytest.raises(NexoBotError) as caught:
-        bot.answer({"author": {"name": "Admin"}, "text": "@NexoBot hola"})
-    assert "resultado de herramientas" in str(caught.value)
+    def huge(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls[0] += 1
+        return {"blob": "x" * 200_000}
+
+    bot.run_tool = huge  # type: ignore[method-assign]
+
+    # Al superar el tope de bytes no se lanza error: se pide una respuesta final
+    # sin herramientas con lo que ya hay.
+    assert bot.answer({"author": {"name": "Admin"}, "text": "@NexoBot hola"}) == "fin"
+    assert calls[0] < 10, "el tope de bytes no cortó las rondas de herramientas"
+    final = transport.payloads[-1]
+    assert "tools" not in final and "tool_choice" not in final
+    added = final["messages"][3:]  # sin contar el contexto inicial
+    size = sum(
+        len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
+        for item in added
+    )
+    assert size <= nexobot_mod.MAX_TOOL_RESULTS_BYTES
 
 
 def test_round2_tool_message_growth_is_capped_with_tool_calls(tmp_path: Path) -> None:
@@ -631,13 +649,24 @@ def test_round2_tool_message_growth_is_capped_with_tool_calls(tmp_path: Path) ->
         ]
     }
     transport = ScriptedTransport(
-        [round_reply for _ in range(8)] + [{"choices": [{"message": {"content": "fin"}}]}]
+        [round_reply, round_reply, round_reply]
+        + [{"choices": [{"message": {"role": "assistant", "content": "fin"}}]}]
     )
     bot, _central = _bot(tmp_path, transport, max_tool_rounds=8)
 
-    with pytest.raises(NexoBotError) as caught:
-        bot.answer({"author": {"name": "Admin"}, "text": "@NexoBot hola"})
-    assert "resultado de herramientas" in str(caught.value)
+    # El resultado de la herramienta es diminuto, pero el `assistant` con su
+    # `content` gigante ya agota el tope a la tercera ronda.
+    assert bot.answer({"author": {"name": "Admin"}, "text": "@NexoBot hola"}) == "fin"
+    final = transport.payloads[-1]
+    assert "tools" not in final and "tool_choice" not in final
+    assistants = [item for item in final["messages"] if item.get("role") == "assistant"]
+    assert len(assistants) == 2, "la tercera ronda no debía caber en el tope de bytes"
+    added = final["messages"][3:]
+    size = sum(
+        len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
+        for item in added
+    )
+    assert size <= nexobot_mod.MAX_TOOL_RESULTS_BYTES
 
 
 # -- item 9: que el hilo de NexoBot no muera -------------------------------
@@ -657,7 +686,12 @@ def test_a9_publish_failure_does_not_kill_the_worker(tmp_path: Path) -> None:
     bot.publish = flaky_publish  # type: ignore[method-assign]
     for index in ("uno", "dos"):
         bot.on_message(
-            {"author": {"id": OWNER, "name": "Owner"}, "text": f"@NexoBot {index}", "mentions": [BOT_ID]}
+            {
+                "author": {"id": OWNER, "name": "Owner"},
+                "text": f"@NexoBot {index}",
+                "mentions": [BOT_ID],
+                "channel": "nexobot",
+            }
         )
 
     assert wait_until(lambda: len(published) >= 2, timeout=10)

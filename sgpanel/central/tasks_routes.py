@@ -579,14 +579,17 @@ async def api_task_comment_create(
     if not text and not attachments:
         raise HTTPException(422, "el comentario está vacío")
     account = _account(principal)
+    _, directory, _ = _people(request)
     comment = store.add_comment(
         board,
         task_id,
         author=account,
-        author_name=_author_name(principal, account),
+        # Si falta el nombre, dejarlo vacío para que se resuelva con el directorio.
+        author_name=(principal.name or "").strip(),
         text=text,
         attachments=attachments,
         viewer=_viewer(principal),
+        directory=directory,
         at=moment,
     )
     if comment is None:

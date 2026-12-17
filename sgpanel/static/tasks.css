@@ -97,7 +97,7 @@
 #task-detail[open] { display: flex; flex-direction: column; overflow: hidden; }
 #task-detail > .dialog-pad { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 #task-detail .dialog-bar, #task-compose { flex: none; background: var(--rail); }
-#task-detail .dialog-bar { flex-wrap: wrap; gap: var(--s2) var(--s3); }
+#task-detail .dialog-bar { flex-wrap: wrap; gap: var(--s2) var(--s3); z-index: 2; }
 #task-detail .dialog-bar > .task-row:last-child { margin-left: auto; }
 .task-state { margin: var(--s4) 0; }
 .task-state, .task-assignment {
@@ -145,6 +145,7 @@
 }
 #task-column, #task-editor :is(input, select) { min-height: calc(1.45em + 16px); }
 #task-compose textarea { resize: vertical; min-height: 65px; }
+#task-options { max-width: 320px; }
 #task-compose .task-row:last-child { justify-content: space-between; }
 #task-pending { padding-top: 6px; }
 #task-pending:empty { display: none; }
@@ -178,6 +179,7 @@
   .task-preview { width: 118px; }
   .task-preview button { width: 34px; min-height: 34px; }
   #task-compose, #task-detail .dialog-pad { padding: var(--s4); }
+  #task-options { max-width: none; }
   .task-comment .task-copy, .task-thumbs { margin-left: 0; }
   #task-compose textarea, #task-editor :is(input, textarea, select), #task-column,
   #task-assignee, #task-form-assignee { font-size: 16px; }

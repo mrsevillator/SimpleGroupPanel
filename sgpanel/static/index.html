@@ -290,12 +290,12 @@
                 <button type="button" data-minutes="0">Todo</button>
               </div>
               <div id="events-sets" role="group" aria-label="Grupos de categorías">
-                <button type="button" data-set="all">Todas</button>
-                <button type="button" data-set="quiet">Sin objetos</button>
-                <button type="button" data-set="combat">Combate</button>
+                <button type="button" data-set="all" aria-pressed="true">Todas</button>
+                <button type="button" data-set="quiet" aria-pressed="false">Sin objetos</button>
+                <button type="button" data-set="combat" aria-pressed="false">Combate</button>
               </div>
-              <fieldset id="events-categories" class="presets"><legend class="sr-only">Categorías y totales del servidor</legend></fieldset>
-              <span class="meta">Totales del servidor<span class="event-hint"> · Alt + clic para aislar una categoría</span></span>
+              <fieldset id="events-categories" class="presets"><legend class="sr-only">Categorías a incluir (sin marcar se ven todas)</legend></fieldset>
+              <span class="meta"><span id="events-all">Todas las categorías · </span>Totales del servidor<span class="event-hint"> · Alt + clic para aislar una categoría</span></span>
             </div>
           </details>
         </form>
@@ -464,8 +464,8 @@
           <div class="chat-editor">
             <label id="chat-label" for="chat-text" class="sr-only">Mensaje para Administradores</label>
             <textarea id="chat-text" rows="2" placeholder="Escribe un mensaje…" aria-describedby="chat-help chat-count chat-error"
-              aria-autocomplete="list" aria-haspopup="listbox" aria-controls="chat-options"></textarea>
-            <div id="chat-options" role="listbox" aria-label="Mencionar a un participante" hidden></div>
+              aria-autocomplete="list" aria-haspopup="listbox" aria-controls="chat-options" aria-expanded="false"></textarea>
+            <div id="chat-options" class="mention-options" role="listbox" aria-label="Mencionar a un participante" hidden></div>
           </div>
           <p id="chat-error" class="notice error" role="alert" hidden></p>
           <div class="chat-actions">
@@ -664,11 +664,16 @@
     <h3>Comentarios <span id="task-comment-count" class="count"></span></h3>
     <div id="task-comments"></div>
   </div>
+  <div id="task-options" class="mention-options" role="listbox" aria-label="Mencionar a una persona" hidden></div>
   <form id="task-compose" hidden>
     <label class="field" for="task-text">Añadir comentario</label>
-    <textarea id="task-text" rows="3" maxlength="2000" placeholder="Escribe, pega o arrastra una captura…" aria-describedby="task-limits"></textarea>
+    <textarea id="task-text" rows="3" maxlength="2000" placeholder="Escribe, pega o arrastra una captura…" aria-describedby="task-limits"
+      aria-autocomplete="list" aria-haspopup="listbox" aria-controls="task-options" aria-expanded="false"></textarea>
     <div id="task-pending" class="task-row"></div>
-    <p class="meta" id="task-limits">Hasta 4 capturas · PNG, JPEG o WebP · 2 MiB por imagen</p>
+    <p class="meta" id="task-limits">
+      @ para mencionar<span class="sr-only">. Usa las flechas para elegir, Enter o Tab para insertar y Esc para cerrar.</span>
+      · Hasta 4 capturas · PNG, JPEG o WebP · 2 MiB por imagen
+    </p>
     <p id="task-compose-error" class="notice error" role="alert" hidden></p>
     <div class="task-row">
       <input id="task-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>

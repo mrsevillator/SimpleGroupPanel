@@ -1984,7 +1984,8 @@ function openDetail(kind, id, opener, returnFocus = opener) {
   }
   if ($("#detail").open && opener?.closest("#incident-detail")) $("#incident-detail").close();
   $("#detail").append($("#detail-body"));
-  const name = opener?.matches("[data-card]") ? opener.textContent : opener?.item?.name;
+  let name = opener?.matches("[data-card]") ? opener.textContent : opener?.item?.name;
+  if (opener?.matches("mark > [data-card]")) name = name.replace(/^@/, "");
   state.selected = { kind, id, entry, name };
   renderDetail();
   showDialog($("#detail"), returnFocus);
@@ -3486,6 +3487,11 @@ const eventCategories = {
   hit: ["Golpes", "Golpe", "warn"], build: ["Construcción", "Construcción", "build"], item: ["Objetos", "Objeto"],
   interaction: ["Interacciones", "Interacción"], other: ["Otros", "Otro"],
 };
+const eventSets = {
+  all: [],
+  quiet: Object.keys(eventCategories).filter((key) => key !== "item"),
+  combat: ["death", "hit"],
+};
 const serverEventLimit = 5000; // Capacidad del anillo de ServerLog.
 const eventClock = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const eventRows = new Map(), hiddenEventCategories = new Set();
@@ -3587,9 +3593,9 @@ async function loadServerEvents(sequence) {
   }
   renderEventStatus();
 }
-function addEventCategories(filters, controls, prefix) {
+function addEventCategories(filters, controls, prefix, checked = true) {
   filters.insertAdjacentHTML("beforeend", Object.entries(eventCategories).map(([key, [label]]) =>
-    `<label class="preset" data-category="${key}"><input type="checkbox" class="sr-only" value="${key}" aria-controls="${controls}" checked><span>${label} <b id="${prefix}${key}">—</b></span></label>`
+    `<label class="preset" data-category="${key}"><input type="checkbox" class="sr-only" value="${key}" aria-controls="${controls}"${checked ? " checked" : ""}><span>${label} <b id="${prefix}${key}">—</b></span></label>`
   ).join(""));
 }
 function setupServerEvents() {
@@ -3819,16 +3825,24 @@ function setEventPlayer(steam, name) {
   player.setAttribute("aria-label", "Quitar filtro de jugador · " + (name || steam));
   put(player, icon("user") + "Solo " + esc(name || steam) + icon("close"));
 }
-function resetEventHistory() {
-  clearEventPin();
-  eventRetryAt = 0;
+function resetEventFilters() {
   $("#events-query").reset();
   $("#events-player").hidden = true;
   delete $("#events-player").dataset.steam;
   $("#events-player").removeAttribute("title");
   $("#events-player").removeAttribute("aria-label");
   put($("#events-player"), "");
+}
+function resetEventHistory() {
+  clearEventPin();
+  eventRetryAt = 0;
+  resetEventFilters();
   clearEventPages();
+}
+function updateEventClear() {
+  // También se pueden limpiar las casillas si se han marcado todas a mano.
+  $("#events-clear").disabled = $("#events-player").hidden && !$$("#events-query input").some((input) =>
+    input.type === "checkbox" ? input.checked : input.value || !input.validity.valid);
 }
 function clearEventPages() {
   clearTimeout(eventSearchTimer);
@@ -3840,21 +3854,26 @@ function clearEventPages() {
   if (q) filters.set("q", q);
   if (!player.hidden) filters.set("steam64", player.dataset.steam);
   const categories = $$("#events-categories input:checked").map((input) => input.value);
-  if (categories.length < Object.keys(eventCategories).length) filters.set("categories", categories.join(","));
+  if (categories.length && categories.length < Object.keys(eventCategories).length) filters.set("categories", categories.join(","));
   const since = $("#events-since"), until = $("#events-until");
   // datetime-local expresa hora local y el último minuto se incluye entero.
   const start = Date.parse(since.value) / 1000, end = Date.parse(until.value) / 1000 + 59;
   if (since.value) filters.set("since", String(start));
   if (until.value) filters.set("until", String(end));
   let problem = "";
-  if (!categories.length) problem = "Selecciona al menos una categoría.";
-  else if (!since.validity.valid || !until.validity.valid) problem = "Completa la fecha y la hora.";
+  if (!since.validity.valid || !until.validity.valid) problem = "Completa la fecha y la hora.";
   else if (start > end) problem = "La fecha de inicio debe ser anterior a la de fin.";
   eventHistory.invalid = !!problem;
   const count = filters.size - Number(filters.has("since") && filters.has("until"));
   $("#events-filters summary").textContent = "Filtros" + (count ? " · " + count + (count === 1 ? " activo" : " activos") : "");
-  $("#events-categories").classList.toggle("filtered", !!count);
-  $("#events-clear").disabled = !count && !problem;
+  $("#events-categories").classList.toggle("filtered", count > 0);
+  $("#events-all").hidden = filters.has("categories");
+  const included = filters.has("categories") ? categories : [];
+  for (const button of $$("#events-sets button")) {
+    const keys = eventSets[button.dataset.set];
+    button.setAttribute("aria-pressed", keys.length === included.length && keys.every((key) => included.includes(key)));
+  }
+  updateEventClear();
   $("#events-share").hidden = !count || !!problem;
   $("#tab-events").removeAttribute("aria-busy");
   $("#events-new").hidden = $("#events-pager").hidden = true;
@@ -4063,7 +4082,7 @@ async function copyEventText(text) {
 }
 function setupEventHistory() {
   const categories = $("#events-categories"), player = $("#events-player"), search = $("#events-search");
-  addEventCategories(categories, "events-body", "events-count-");
+  addEventCategories(categories, "events-body", "events-count-", false);
   const compact = matchMedia("(max-width: 700px)");
   const layout = () => { $("#events-filters").open = !compact.matches; };
   layout();
@@ -4084,6 +4103,7 @@ function setupEventHistory() {
     event.preventDefault();
     if (eventSearchTimer) apply();
   };
+  $("#events-query").oninput = updateEventClear;
   $("#events-query").onchange = ({ target }) => {
     if (target !== search) apply();
   };
@@ -4101,10 +4121,8 @@ function setupEventHistory() {
   };
   $("#events-sets").onclick = ({ target }) => {
     if (!target.matches("button")) return;
-    const group = target.dataset.set;
-    for (const input of $$("input", categories)) {
-      input.checked = group === "all" || (group === "quiet" ? input.value !== "item" : ["death", "hit"].includes(input.value));
-    }
+    const keys = eventSets[target.dataset.set];
+    for (const input of $$("input", categories)) input.checked = keys.includes(input.value);
     apply();
   };
   categories.onclick = (event) => {
@@ -4114,7 +4132,7 @@ function setupEventHistory() {
     for (const input of $$("input", categories)) input.checked = input === label.control;
     apply();
   };
-  $("#events-clear").onclick = () => { $("#events-query").reset(); player.hidden = true; apply(); search.focus(); };
+  $("#events-clear").onclick = () => { resetEventFilters(); apply(); search.focus(); };
   $("#events-share").onclick = () => { syncEventLink(); copyEventText(location.href); };
   player.onclick = () => { player.hidden = true; apply(); search.focus(); };
   $("#detail-overview").addEventListener("click", ({ target }) => {
@@ -4548,7 +4566,7 @@ function setupMap() {
   });
 }
 // Cada apertura o cambio de canal invalida las respuestas de la vista anterior.
-let chatSession, chatTimer, chatMentions = null, chatChannel = "admins", chatReadVersion = 0;
+let chatSession, chatTimer, chatOptions, chatMentions = null, chatChannel = "admins", chatReadVersion = 0;
 const chatDrafts = { admins: { text: "" }, nexobot: { text: "" } };
 const chatDate = new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "short" });
 const chatTime = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" });
@@ -4704,7 +4722,7 @@ function startChatPolling(open, previous) {
   }
   $("#chat-archive").replaceChildren();
   $("#chat-messages").replaceChildren();
-  closeChatOptions();
+  chatOptions.close();
   if (open === null) {
     chatMentions = null;
     $("#tab-chat").removeAttribute("aria-busy");
@@ -4843,13 +4861,13 @@ async function loadChatPeople(session) {
       selectChatChannel("admins");
     } else if (changed) {
       showChatTabs(session);
-      if (session.completing) showChatOptions();
+      if (chatOptions.completing) chatOptions.show();
     }
     if (moveFocus) $("#chat-text").focus();
   } catch { /* El historial sigue disponible. Se reintenta sin borrar la última lista válida. */ }
   finally {
     session.loadingPeople = false;
-    if (session === chatSession && session.refreshPeople && session.completing) loadChatPeople(session);
+    if (session === chatSession && session.refreshPeople && chatOptions.completing) loadChatPeople(session);
   }
 }
 async function loadChat(session, older = false) {
@@ -4934,41 +4952,92 @@ async function loadChat(session, older = false) {
   }
 }
 
-function closeChatOptions() {
-  chatSession.completing = false;
-  $("#chat-options").hidden = true;
-  $("#chat-text").removeAttribute("aria-activedescendant");
-}
-function selectChatOption(index) {
-  const list = $("#chat-options"), options = list.children;
-  const option = options[(index + options.length) % options.length];
-  list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
-  option.setAttribute("aria-selected", "true");
-  $("#chat-text").setAttribute("aria-activedescendant", option.id);
-  option.scrollIntoView({ block: "nearest" });
-}
-function showChatOptions() {
-  if (chatSession.channel !== "admins") return;
-  const input = $("#chat-text"), list = $("#chat-options");
-  const prefix = input.value.slice(0, input.selectionStart);
-  const at = prefix.lastIndexOf("@"), query = prefix.slice(at + 1).toLowerCase();
-  closeChatOptions();
-  if (at < 0 || input.selectionStart !== input.selectionEnd || query.includes("\n") ||
-      (at && /[\p{L}\p{N}_]/u.test(prefix[at - 1]))) return;
-  chatSession.completing = true;
-  const matches = (chatSession.people || []).filter((p) => !p.bot && p.id !== "nexobot" && p.name.toLowerCase().includes(query));
-  if (!matches.length) return;
-  list.replaceChildren(...matches.map((person, i) => {
-    const option = document.createElement("div");
-    option.id = "chat-option-" + i;
-    option.setAttribute("role", "option");
-    option.setAttribute("aria-selected", "false");
-    option.dataset.name = person.name;
-    option.textContent = person.name;
-    return option;
-  }));
-  list.hidden = false;
-  selectChatOption(0);
+// Cada editor conserva su lista y su selección. El foco sigue en el texto.
+function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, onShow } = {}) {
+  let completing = false;
+  function close() {
+    completing = false;
+    list.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+  function select(index) {
+    const options = list.children;
+    const option = options[(index + options.length) % options.length];
+    list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+    option.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-activedescendant", option.id);
+    option.scrollIntoView({ block: "nearest" });
+  }
+  function show() {
+    close();
+    const prefix = input.value.slice(0, input.selectionStart);
+    const at = prefix.lastIndexOf("@"), query = prefix.slice(at + 1).toLowerCase();
+    if (at < 0 || input.selectionStart !== input.selectionEnd || query.includes("\n") ||
+        (at && /[\p{L}\p{N}_]/u.test(prefix[at - 1]))) return;
+    const people = getPeople();
+    if (!people) return;
+    completing = true;
+    // setRangeText no impone el límite. Contar también la @, el espacio y el texto tras el cursor.
+    const tail = input.value.length - input.selectionStart;
+    const matches = people.filter(({ name }) => name.toLowerCase().includes(query) &&
+      (input.maxLength < 0 || at + name.length + 2 + tail <= input.maxLength));
+    if (!matches.length) return;
+    list.replaceChildren(...matches.map((person, i) => {
+      const option = document.createElement("div");
+      option.id = list.id + "-" + i;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", "false");
+      option.dataset.name = person.name;
+      option.append(renderOption ? renderOption(person) : person.name);
+      return option;
+    }));
+    list.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    onShow?.();
+    select(0);
+  }
+  function choose(option) {
+    const end = input.selectionStart;
+    if (end !== input.selectionEnd || end <= 0) return close();
+    const start = input.value.lastIndexOf("@", end - 1);
+    if (start < 0) return close();
+    input.setRangeText("@" + option.dataset.name + " ", start, end, "end");
+    close();
+    onChoose?.();
+    input.focus();
+  }
+  list.addEventListener("mousedown", (event) => {
+    if (event.target.closest("[role=option]")) event.preventDefault();
+  });
+  list.addEventListener("click", (event) => {
+    const option = event.target.closest("[role=option]");
+    if (option) choose(option);
+  });
+  // Al arrastrar la barra, el navegador puede pasar el foco a la lista.
+  list.tabIndex = -1;
+  list.addEventListener("focus", () => input.focus({ preventScroll: true }));
+  input.addEventListener("blur", (event) => {
+    if (event.relatedTarget !== list) close();
+  });
+  input.addEventListener("selectionchange", () => {
+    if (input.selectionStart !== input.selectionEnd) close();
+  });
+  input.addEventListener("input", show);
+  input.addEventListener("click", show);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || list.hidden) return;
+    const key = event.key, current = list.querySelector('[aria-selected="true"]');
+    if (key === "Escape") { event.preventDefault(); close(); return; }
+    if (key === "ArrowUp" || key === "ArrowDown") {
+      event.preventDefault();
+      select([...list.children].indexOf(current) + (key === "ArrowDown" ? 1 : -1));
+    } else if (!event.shiftKey && (key === "Enter" || key === "Tab")) {
+      event.preventDefault();
+      choose(current);
+    } else if (["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(key)) close();
+  });
+  return { close, show, get completing() { return completing; } };
 }
 function updateChatDraft() {
   const input = $("#chat-text"), draft = chatDrafts[chatSession.channel];
@@ -4983,7 +5052,7 @@ function updateChatDraft() {
   $("#chat-send").disabled = draft.sending || !draft.text.trim() || length > 2000;
 }
 function setupChat() {
-  const log = $("#chat-scroll"), input = $("#chat-text"), list = $("#chat-options");
+  const log = $("#chat-scroll"), input = $("#chat-text");
   const form = $("#chat-form"), send = $("#chat-send");
   try {
     if (sessionStorage.getItem("sgp-chat-channel") === "nexobot") chatChannel = "nexobot";
@@ -5004,45 +5073,18 @@ function setupChat() {
     chatToEnd();
     log.focus({ preventScroll: true });
   });
-  function choose(option) {
-    const end = input.selectionStart;
-    input.setRangeText("@" + option.dataset.name + " ", input.value.lastIndexOf("@", end - 1), end, "end");
-    closeChatOptions();
-    updateChatDraft();
-    input.focus();
-  }
-  list.addEventListener("mousedown", (event) => event.preventDefault());
-  list.addEventListener("click", (event) => {
-    const option = event.target.closest("[role=option]");
-    if (option) choose(option);
-  });
-  input.addEventListener("blur", closeChatOptions);
+  chatOptions = setupMentionOptions(input, $("#chat-options"), () => {
+    if (chatSession.channel !== "admins") return null;
+    return (chatSession.people || []).filter((p) => !p.bot && p.id !== "nexobot");
+  }, { onChoose: updateChatDraft });
   input.addEventListener("input", (event) => {
     updateChatDraft();
-    showChatOptions();
     // El filtro es local. Al iniciar otra mención se incorporan altas o cambios de nombre.
-    if (event.data === "@" && chatSession.completing) loadChatPeople(chatSession);
+    if (event.data === "@" && chatOptions.completing) loadChatPeople(chatSession);
   });
-  input.addEventListener("click", showChatOptions);
   input.addEventListener("keydown", (event) => {
-    if (event.isComposing) return;
-    const key = event.key;
-    if (!list.hidden) {
-      const current = list.querySelector('[aria-selected="true"]');
-      if (key === "Escape") { event.preventDefault(); closeChatOptions(); return; }
-      if (key === "ArrowUp" || key === "ArrowDown") {
-        event.preventDefault();
-        selectChatOption([...list.children].indexOf(current) + (key === "ArrowDown" ? 1 : -1));
-        return;
-      }
-      if (!event.shiftKey && (key === "Enter" || key === "Tab")) {
-        event.preventDefault();
-        choose(current);
-        return;
-      }
-      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) closeChatOptions();
-    }
-    if (key === "Enter" && !event.shiftKey) {
+    if (event.isComposing || event.defaultPrevented) return;
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (!event.repeat && !send.disabled) form.requestSubmit();
     }
@@ -5054,7 +5096,7 @@ function setupChat() {
     draft.sending = true;
     draft.error = "";
     updateChatDraft();
-    closeChatOptions();
+    chatOptions.close();
     input.focus();
     try {
       await request("/api/chat/messages", { text, channel });
@@ -5830,6 +5872,7 @@ async function refresh(retryImage = false) {
 }
 function switchTab(name, load = true) {
   if (!allowedView(name)) return;
+  if (state.tab === "tasks" && name !== "tasks") $("#task-detail").close();
   if (name !== "map") pendingEventPin = null;
   if (name !== "events") eventHistory?.polling?.abort();
   if (server && state.tab === "self" && name !== "self") {
@@ -6522,6 +6565,25 @@ const taskBoard = (() => {
   let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
   let missingControls = null, filter = "all", draftAssignee;
   let taskQuery = "", preferredFilter = "all", pendingRender = false, nextRead = 0;
+  let mentionNames = [];
+  const mentionList = $("#task-options"), bar = $("#task-detail .dialog-bar");
+  const taskOptions = setupMentionOptions(text, mentionList, () => data?.assignees || [], {
+    renderOption: assigneeInfo, onShow: positionOptions,
+  });
+
+  // La lista queda fuera del formulario desplazable para que no recorte las sugerencias.
+  function positionOptions() {
+    if (mentionList.hidden) return;
+    const field = text.getBoundingClientRect(), drawer = detail.getBoundingClientRect();
+    const top = Math.max(field.top, compose.getBoundingClientRect().top) - 6;
+    mentionList.style.left = field.left - drawer.left - detail.clientLeft + "px";
+    mentionList.style.width = field.width + "px";
+    mentionList.style.bottom = drawer.bottom - top + "px";
+    mentionList.style.setProperty("--mention-space", Math.max(0, top - bar.getBoundingClientRect().bottom) + "px");
+  }
+  const resizeOptions = new ResizeObserver(positionOptions);
+  for (const node of [detail, bar, compose, text]) resizeOptions.observe(node);
+  compose.addEventListener("scroll", positionOptions);
 
   // Compartir la lectura y la invalidación del tablero, sin activar su sondeo
   // ni construir tarjetas en una pestaña oculta por cada búsqueda.
@@ -6626,6 +6688,7 @@ const taskBoard = (() => {
   function reset() {
     if (writing) writing.controls.forEach((node) => { node.disabled = false; });
     writing = drag = data = selected = null;
+    mentionNames = [];
     mover.close();
     closeDetail();
     clearDraft();
@@ -6669,7 +6732,15 @@ const taskBoard = (() => {
       const changed = JSON.stringify(result) !== JSON.stringify(data);
       $("#tasks-server").textContent = boardTitle();
       if (changed) {
+        const peopleChanged = JSON.stringify(result.assignees) !== JSON.stringify(data?.assignees);
         data = result;
+        if (peopleChanged) {
+          // Los nombres largos tienen prioridad, sin reordenar el selector de asignación.
+          mentionNames = (data.assignees || []).map(({ steam64, name }) => ({ id: steam64, name }))
+            .sort((a, b) => b.name.length - a.name.length);
+          lastComments = null;
+          if (taskOptions.completing) taskOptions.show();
+        }
         if (visible()) render();
         else pendingRender = true;
         if (editor.open) showDraftAssignee(draftAssignee);
@@ -7117,7 +7188,7 @@ const taskBoard = (() => {
     const node = el("article", "task-comment");
     const header = el("div", "task-row");
     const author = authorName(comment.author);
-    header.append(avatar(author), el("strong", "", author), stamp(comment.created_at));
+    header.append(avatar(author, comment.author.avatar_url), el("strong", "", author), stamp(comment.created_at));
     if (editable() && comment.can_delete) {
       const remove = action("Borrar comentario", "task-remove", () => {
         confirmDelete(remove, "Borrar comentario", "Se borrarán este comentario y sus capturas. Esta acción no se puede deshacer.", () => {
@@ -7132,7 +7203,11 @@ const taskBoard = (() => {
       header.append(remove);
     }
     node.append(header);
-    if (comment.text) node.append(el("p", "task-copy", comment.text));
+    if (comment.text) {
+      const copy = el("p", "task-copy");
+      put(copy, highlightMentions(comment.text, mentionNames, "task:" + comment.id, false));
+      node.append(copy);
+    }
     const images = el("div", "task-row task-thumbs");
     for (const [index, attachment] of comment.attachments.entries()) {
       const image = el("img");
@@ -7218,6 +7293,7 @@ const taskBoard = (() => {
   }
 
   function clearDraft() {
+    taskOptions.close();
     missingControls?.forEach((node) => { node.disabled = false; });
     missingControls = null;
     pending = [];

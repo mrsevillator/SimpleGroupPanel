@@ -123,6 +123,7 @@
   <div class="top-actions">
     <button id="open-health" class="button" aria-label="Salud del servidor" aria-haspopup="dialog" aria-controls="health-dialog"><span data-icon="pulse"></span>Salud<i id="health-dot" class="signal" aria-hidden="true"></i></button>
     <button id="open-incidents" class="button" aria-controls="tab-incidents" aria-label="Abrir incidencias" hidden><span data-icon="alert"></span><span id="header-incidents-count">— abiertas</span><span id="header-critical" class="badge bad" hidden></span></button>
+    <button id="open-mentions" class="button" aria-label="Menciones sin leer" aria-describedby="header-mentions-count" aria-haspopup="dialog" aria-controls="task-mentions" hidden><span aria-hidden="true">@</span><span id="header-mentions-count" class="count"></span></button>
     <button id="refresh" class="icon-button" aria-label="Actualizar vista" title="Actualizar vista"><span data-icon="refresh"></span></button>
   </div>
   <fieldset class="theme-switch">
@@ -348,6 +349,9 @@
             <button type="button" value="none" aria-pressed="false">Sin asignar</button>
           </div>
           <span id="tasks-readonly" class="badge" hidden>Solo lectura</span>
+          <button id="tasks-mentions" class="button" type="button" aria-haspopup="dialog" aria-controls="task-mentions">
+            <span aria-hidden="true">@</span>Menciones<span id="tasks-mentions-count" class="count" hidden></span>
+          </button>
           <button id="task-new" class="button accent" aria-haspopup="dialog" hidden><span data-icon="plus"></span>Nueva tarea</button>
         </div>
       </div>
@@ -636,6 +640,15 @@
   <span class="poll"><span data-icon="refresh"></span><span id="poll-label"></span></span>
   <span class="clock"><span data-icon="clock"></span><span class="server-time-label">Hora del servidor</span><span id="clock" title="Hora del servidor">—</span></span>
 </footer>
+
+<dialog id="task-mentions" class="modal" aria-labelledby="task-mentions-title">
+  <div class="dialog-bar">
+    <h2 id="task-mentions-title">Menciones sin leer</h2>
+    <button class="icon-button" data-close aria-label="Cerrar menciones"><span data-icon="close"></span></button>
+  </div>
+  <p id="task-mentions-status" class="meta" role="status" hidden></p>
+  <ol id="task-mentions-list"></ol>
+</dialog>
 
 <dialog id="task-detail" class="drawer" aria-labelledby="task-title">
   <div class="dialog-bar">

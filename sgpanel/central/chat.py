@@ -199,8 +199,8 @@ def mention_ids(text: str, participants: Iterable[tuple[str, str]]) -> list[str]
 
     Casa sin distinguir mayúsculas y **gana la coincidencia más larga** (los
     nombres pueden tener espacios): se prueban los nombres de más a menos
-    caracteres en cada `@`. Tras el nombre no puede venir una letra, cifra o
-    `_`, así `@Ana` no casa dentro de `@Anabel`.
+    caracteres en cada `@`. Ni antes de la arroba ni después del nombre puede
+    haber letra, cifra o `_`: `@Ana` no casa en `hola@Ana.es` ni en `@Anabel`.
     """
     candidates = sorted(
         ((str(pid), str(name).strip()) for pid, name in participants if str(name).strip()),
@@ -216,6 +216,9 @@ def mention_ids(text: str, participants: Iterable[tuple[str, str]]) -> list[str]
         mark = lowered.find("@", index)
         if mark < 0:
             break
+        if mark and (lowered[mark - 1].isalnum() or lowered[mark - 1] == "_"):
+            index = mark + 1
+            continue
         rest = lowered[mark + 1 :]
         matched = False
         for pid, name in candidates:

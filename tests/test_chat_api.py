@@ -234,6 +234,17 @@ def test_mentions_match_names_with_spaces_and_the_longest_wins(tmp_path: Path) -
         assert none["mentions"] == []
 
 
+def test_mentions_skip_emails_and_embedded_names(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed(cfg, chat_users=(PLAYER,))
+    with central_client(cfg, principal(owner=True, steam64=OTHER)) as client:
+        text = "soporte@Ana.es, ñ@Ana, 4@Ana y _@Ana"
+        assert _send(client, text).json()["message"]["mentions"] == []
+        assert _send(client, text + " (@ana)").json()["message"]["mentions"] == [PLAYER]
+    with central_client(cfg, principal("chat.use", steam64=PLAYER)) as client:
+        assert client.get("/api/chat/unread").json()["mentions"] == 1
+
+
 # -- no leídos y lectura ---------------------------------------------------
 
 

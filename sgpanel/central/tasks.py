@@ -6,9 +6,13 @@ Persistido en la base del central (`cfg.db_path`), con una tabla por concepto:
   columna, etiqueta opcional, asignado opcional (`assignee`, vacío = sin
   asignar) y autor congelado al crear (`created_by` + `created_by_name`, como
   en el chat);
-- `task_comments`: comentarios de cada tarea, con su autor congelado;
+- `task_comments`: comentarios de cada tarea, con su autor congelado y la
+  lista JSON `mentions` de Steam64 mencionados con `@Nombre` (NULL si los
+  escribió una versión que no analizaba menciones);
 - `task_attachments`: capturas (PNG, JPEG o WebP) como BLOB, colgando de un
-  comentario y de su tarea para poder borrarlas en cascada.
+  comentario y de su tarea para poder borrarlas en cascada;
+- `task_mention_alerts`: un aviso por comentario y mencionado (salvo el autor),
+  con su marca de lectura por cuenta.
 
 Las columnas y etiquetas son un catálogo cerrado. La posición la calcula y la
 mantiene el servidor: al crear se va al final de la columna y al mover se
@@ -22,12 +26,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .. import audit
 
@@ -96,9 +101,22 @@ CREATE TABLE IF NOT EXISTS task_comments (
     author      TEXT NOT NULL,
     author_name TEXT NOT NULL DEFAULT '',
     text        TEXT NOT NULL DEFAULT '',
+    mentions    TEXT DEFAULT NULL,
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id, id);
+
+CREATE TABLE IF NOT EXISTS task_mention_alerts (
+    comment_id INTEGER NOT NULL,
+    steam64    TEXT NOT NULL,
+    server_id  TEXT NOT NULL,
+    task_id    INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    read_at    REAL,
+    PRIMARY KEY (comment_id, steam64)
+);
+CREATE INDEX IF NOT EXISTS idx_task_mention_alerts_unread
+    ON task_mention_alerts(steam64, read_at);
 
 CREATE TABLE IF NOT EXISTS task_attachments (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,7 +141,9 @@ def init_db(db_path: str | Path) -> None:
     """Crea las tablas de tareas. Idempotente (como `chat.init_db`).
 
     En una base anterior a la asignación añade `tasks.assignee` antes de
-    ejecutar el esquema (que ya crea el índice sobre esa columna).
+    ejecutar el esquema (que ya crea el índice sobre esa columna). En una base
+    anterior a las menciones añade `task_comments.mentions`; las alertas viven
+    en la tabla nueva `task_mention_alerts`, que el código antiguo ignora.
     """
     audit.init_db(db_path)
     conn = audit.connect(db_path)
@@ -133,6 +153,11 @@ def init_db(db_path: str | Path) -> None:
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT ''"
             )
+        comment_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(task_comments)")
+        }
+        if comment_columns and "mentions" not in comment_columns:
+            conn.execute("ALTER TABLE task_comments ADD COLUMN mentions TEXT DEFAULT NULL")
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
@@ -351,6 +376,19 @@ def _attachment(row: Any, server_id: str) -> dict[str, Any]:
     }
 
 
+def _comment_mentions(row: Any) -> list[str] | None:
+    """NULL conserva el resaltado por nombre. Una lista vacía es un análisis sin menciones."""
+    try:
+        if row["mentions"] is None:
+            return None
+        raw = json.loads(row["mentions"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if str(item)]
+
+
 def _comment(
     row: Any,
     attachments: list[dict[str, Any]],
@@ -367,6 +405,7 @@ def _comment(
             "avatar_url": str(info.get("avatar_url") or ""),
         },
         "text": str(row["text"]),
+        "mentions": _comment_mentions(row),
         "created_at": int(row["created_at"]),
         "attachments": attachments,
         "can_delete": _can_delete(row["author"], viewer),
@@ -512,7 +551,7 @@ class TaskStore:
                 assignables,
             )
             comment_rows = conn.execute(
-                "SELECT id, author, author_name, text, created_at "
+                "SELECT id, author, author_name, text, mentions, created_at "
                 "FROM task_comments WHERE task_id = ? ORDER BY created_at ASC, id ASC",
                 (rid,),
             ).fetchall()
@@ -585,6 +624,42 @@ class TaskStore:
             "author": str(row["author"]),
             "author_name": str(row["author_name"] or ""),
         }
+
+    def unread_mentions(self, steam64: str) -> list[dict[str, Any]]:
+        """Alertas sin leer de esa cuenta, más recientes primero.
+
+        Cada fila trae ya el título de la tarea y el autor/texto del
+        comentario; el filtrado por tablero vivo y la forma del contrato son
+        cosa de las rutas.
+        """
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT a.comment_id, a.server_id, a.task_id, a.created_at, "
+                "t.title AS task_title, c.author AS author, "
+                "c.author_name AS author_name, c.text AS text "
+                "FROM task_mention_alerts a "
+                "JOIN tasks t ON t.id = a.task_id "
+                "JOIN task_comments c ON c.id = a.comment_id "
+                "WHERE a.steam64 = ? AND a.read_at IS NULL "
+                "ORDER BY a.created_at DESC, a.comment_id DESC",
+                (str(steam64),),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "comment_id": int(row["comment_id"]),
+                "server_id": str(row["server_id"]),
+                "task_id": int(row["task_id"]),
+                "task_title": str(row["task_title"]),
+                "author": str(row["author"]),
+                "author_name": str(row["author_name"] or ""),
+                "text": str(row["text"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
 
     # -- escritura --------------------------------------------------------
 
@@ -895,6 +970,7 @@ class TaskStore:
                 "(SELECT id FROM task_comments WHERE task_id = ?)",
                 (rid,),
             )
+            conn.execute("DELETE FROM task_mention_alerts WHERE task_id = ?", (rid,))
             conn.execute("DELETE FROM task_comments WHERE task_id = ?", (rid,))
             conn.execute(
                 "DELETE FROM tasks WHERE id = ? AND server_id = ?",
@@ -917,13 +993,19 @@ class TaskStore:
         author: str,
         author_name: str = "",
         text: Any = "",
+        mentions: Iterable[str] = (),
         attachments: Any = None,
         viewer: tuple[str, bool, bool] | None = None,
         directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
-        """Añade un comentario con sus adjuntos; `None` si la tarea no es de ahí."""
+        """Añade un comentario con sus adjuntos; `None` si la tarea no es de ahí.
+
+        `mentions` son los Steam64 mencionados en el texto: se guardan en el
+        comentario y crean una alerta por cada uno salvo el autor.
+        """
         clean_text = validate_comment_text(text)
+        clean_mentions = sorted({str(item) for item in mentions or () if str(item)})
         # Las rutas ya llaman a `validate_attachments`; aquí se aceptan los
         # pares `(bytes, mime)` ya validados.
         clean_attachments: list[tuple[bytes, str]] = []
@@ -955,11 +1037,28 @@ class TaskStore:
                 conn.rollback()
                 return None
             cursor = conn.execute(
-                "INSERT INTO task_comments (task_id, author, author_name, text, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (rid, str(author), str(author_name or ""), clean_text, stamp),
+                "INSERT INTO task_comments "
+                "(task_id, author, author_name, text, mentions, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    rid,
+                    str(author),
+                    str(author_name or ""),
+                    clean_text,
+                    json.dumps(clean_mentions),
+                    stamp,
+                ),
             )
             comment_id = int(cursor.lastrowid or 0)
+            for target in clean_mentions:
+                if target == str(author):
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_mention_alerts "
+                    "(comment_id, steam64, server_id, task_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (comment_id, target, str(server_id), rid, float(stamp)),
+                )
             stored: list[dict[str, Any]] = []
             for data, mime in clean_attachments:
                 attachment_cursor = conn.execute(
@@ -988,6 +1087,7 @@ class TaskStore:
                 "author": author,
                 "author_name": author_name,
                 "text": clean_text,
+                "mentions": json.dumps(clean_mentions),
                 "created_at": stamp,
             },
             stored,
@@ -1012,6 +1112,7 @@ class TaskStore:
             if row is None:
                 conn.rollback()
                 return False
+            conn.execute("DELETE FROM task_mention_alerts WHERE comment_id = ?", (cid,))
             conn.execute("DELETE FROM task_attachments WHERE comment_id = ?", (cid,))
             conn.execute("DELETE FROM task_comments WHERE id = ?", (cid,))
             conn.commit()
@@ -1021,6 +1122,35 @@ class TaskStore:
         finally:
             conn.close()
         return True
+
+    def mark_task_mentions_read(
+        self,
+        server_id: str,
+        task_id: int,
+        steam64: str,
+        at: float | None = None,
+        *,
+        up_to_comment_id: int = MAX_RECORD_ID,
+    ) -> None:
+        """Marca hasta el último comentario visto, o toda la tarea en clientes antiguos."""
+        rid = _record_id(task_id)
+        if rid is None:
+            return
+        stamp = float(self._clock() if at is None else at)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE task_mention_alerts SET read_at = ? "
+                "WHERE steam64 = ? AND server_id = ? AND task_id = ? "
+                "AND read_at IS NULL AND comment_id <= ?",
+                (stamp, str(steam64), str(server_id), rid, up_to_comment_id),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     # -- límite de frecuencia ---------------------------------------------
 

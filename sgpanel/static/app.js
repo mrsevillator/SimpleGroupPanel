@@ -143,7 +143,7 @@ function renderServerNote() {
   const message = messages[server.status];
   notice($("#server-note"), message && !["chat", "sessions", "audit", "tasks"].includes(state.tab) ? (server.name || server.id) + " · " + message : "");
 }
-function selectServer(id) {
+function selectServer(id, loadTasks = true) {
   const selected = findServer(id);
   if (!selected || server.id === id) return;
   globalSearch.close();
@@ -194,7 +194,7 @@ function selectServer(id) {
   renderHealth();
   if (allowedView("players")) { renderPlayers(); renderGroups(); }
   renderIncidentCounts();
-  if (state.tab === "tasks") loadView("tasks");
+  if (loadTasks && state.tab === "tasks") loadView("tasks");
   refresh();
 }
 const views = [
@@ -270,6 +270,7 @@ function configureAccount(me) {
     .map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(""));
   renderNavigation();
   // Preparar una sola vez las vistas disponibles al volver a un servidor real.
+  if (permittedView("tasks")) taskBoard.startMentions();
   if (permittedView("chat")) setupChat();
   if (permittedView("events")) setupEventHistory();
   if (permittedView("chatty")) window.Chatty?.setup();
@@ -301,11 +302,13 @@ function renderNavigation() {
     const heading = category !== section ? '<span class="nav-label" aria-hidden="true">' + category + "</span>" : "";
     section = category;
     const count = id === "incidents" ? ' <span id="nav-incidents-count" class="count">—</span>' :
-      id === "chat" ? ' <span id="nav-chat-count" class="count" hidden></span>' : "";
-    return heading + `<button id="nav-${id}" class="tab" data-tab="${id}" role="tab" aria-selected="false" aria-controls="tab-${id}" tabindex="-1">${icon(glyph)}${label}${count}</button>`;
+      id === "chat" || id === "tasks" ? ` <span id="nav-${id}-count" class="count" hidden></span>` : "";
+    const tab = `<button id="nav-${id}" class="tab" data-tab="${id}" role="tab" aria-selected="false" aria-controls="tab-${id}" tabindex="-1">${icon(glyph)}${label}${count}</button>`;
+    return heading + tab;
   }).join("");
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
+  if (permittedView("tasks")) taskBoard.renderMentionCount();
   $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
   $(".statusline .clock").hidden = server === panelBoard;
   const hideHealth = !!server && !allowedView("players");
@@ -481,9 +484,11 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
   // El POST puede contestar 202 solo con command_id, o 200 con el resultado del agente.
   if (response.ok && server && path.startsWith("/api/servers/") && payload?.command_id) return payload;
   // Crear, editar, asignar, mover y comentar devuelven directamente la tarea o el comentario.
-  const taskRoute = /^\/api\/servers\/[^/]+\/tasks(?:\/|$)/.test(path);
+  const taskRoute = path === "/api/tasks/mentions" || /^\/api\/servers\/[^/]+\/tasks(?:\/|$)/.test(path);
   if (response.ok && method === "POST" && /^\/api\/servers\/[^/]+\/tasks(?:\/\d+(?:\/(?:assign|move|comments))?)?$/.test(path) &&
       payload?.ok !== false && Number.isInteger(payload?.id)) return payload;
+  if (response.ok && method === "POST" && /^\/api\/servers\/[^/]+\/tasks\/\d+\/mentions\/read$/.test(path) &&
+      payload?.ok !== false && Number.isInteger(payload?.unread) && payload.unread >= 0) return payload;
   // El envío de chat devuelve el mensaje guardado sin el indicador ok.
   if (response.ok && method === "POST" && path === "/api/chat/messages" && payload?.ok !== false && payload?.message?.id != null) return payload;
   if (!response.ok || !payload || payload.ok === false || (method !== "GET" && payload.ok !== true)) {
@@ -6516,6 +6521,7 @@ function setup() {
   $("#refresh").addEventListener("click", () => {
     for (const node of $$(".profile-cftools")) if (node.profile) node.profile.nextRead = 0;
     if (chatSession?.open) loadChat(chatSession);
+    taskBoard.checkTaskMentions();
     refresh(true);
   });
   $("#logout").addEventListener("click", async () => {
@@ -6570,6 +6576,162 @@ const taskBoard = (() => {
   const taskOptions = setupMentionOptions(text, mentionList, () => data?.assignees || [], {
     renderOption: assigneeInfo, onShow: positionOptions,
   });
+
+  // Las alertas pertenecen a la cuenta. Cambiar de servidor reinicia el tablero, no el sondeo.
+  const mentionsDialog = $("#task-mentions"), alertsList = $("#task-mentions-list");
+  let unread = null, alerts = [], mentionTimer, checkingMentions, readVersion = 0;
+  const knownMentions = new Set(), marking = new Set();
+  function renderMentionCount() {
+    const nav = $("#nav-tasks"), shortcut = $("#open-mentions");
+    const count = unread === 1 ? "1 mención sin leer" : (unread || 0) + " menciones sin leer";
+    nav.title = unread ? "Tareas, " + count : "Tareas";
+    nav.setAttribute("aria-label", nav.title);
+    shortcut.hidden = !unread;
+    shortcut.title = "Ver " + count;
+    setCount("#header-mentions-count", unread);
+    for (const id of ["#nav-tasks-count", "#tasks-mentions-count"]) {
+      setCount(id, unread);
+      $(id).hidden = !unread;
+    }
+    if (mentionsDialog.open) renderMentions();
+  }
+  function renderMentions() {
+    const focus = document.activeElement;
+    const status = unread === null ? "Cargando menciones…" : !unread ? "No tienes menciones sin leer." :
+      unread > alerts.length ? `Se muestran las ${alerts.length} más recientes de ${unread}.` : "";
+    message($("#task-mentions-status"), status);
+    alertsList.replaceChildren(...alerts.map((item) => {
+      const row = el("li"), button = action("", "task-mention", () => openMention(item));
+      button.id = "task-mention-" + item.comment_id;
+      button.setAttribute("aria-haspopup", "dialog");
+      const name = authorName(item.author), time = stamp(item.created_at);
+      time.title = time.textContent;
+      time.textContent = "Hace " + age(Math.max(0, Date.now() / 1000 - item.created_at));
+      const body = el("span", "task-mention-body"), header = el("span", "task-row");
+      header.append(el("strong", "", name), findServer(item.server_id)?.name || item.server_id, time);
+      body.append(header, el("strong", "", item.task_title), el("span", "muted", item.excerpt));
+      button.append(avatar(name, item.author.avatar_url), body);
+      row.append(button);
+      return row;
+    }));
+    if (!focus.isConnected) recoverFocus(document.getElementById(focus.id) || mentionsDialog.querySelector("[data-close]"));
+  }
+  function showMentions(event) {
+    renderMentions();
+    alertsList.scrollTop = 0;
+    showDialog(mentionsDialog, event?.currentTarget || $("#open-mentions"));
+    checkTaskMentions();
+  }
+  $("#tasks-mentions").onclick = showMentions;
+  $("#open-mentions").onclick = showMentions;
+  async function openMention(item) {
+    // El cierre de la lista puede disparar el aviso antes de que se abra la ficha.
+    knownMentions.add(item.comment_id);
+    mentionsDialog.close();
+    if (!permittedView("tasks") || !findServer(item.server_id)) {
+      toast("El tablero ya no está disponible.", true);
+      checkTaskMentions();
+      return;
+    }
+    if (writing) return toast("Espera a que se guarden los cambios.", true);
+    const previousTab = state.tab;
+    selectServer(item.server_id, false);
+    switchTab("tasks", false);
+    if (state.tab !== previousTab) window.scrollTo(0, 0);
+    // La carga normal descarta respuestas de otro servidor y conserva los filtros del usuario.
+    if (!await loadView("tasks") || !visible() || $("dialog[open]")) return;
+    const task = data.tasks.find((entry) => entry.id === item.task_id);
+    if (!task) {
+      message(boardError, "La tarea ya no está disponible.");
+      checkTaskMentions();
+      return;
+    }
+    openDetail(task, $("#task-open-" + task.id) || $("#tasks-mentions"), item.comment_id);
+  }
+  function startMentions() {
+    mentionTimer = setInterval(checkTaskMentions, TASK_POLL_MS);
+    document.addEventListener("close", announceMentions, true);
+    checkTaskMentions();
+  }
+  function announceMentions() {
+    // El aviso caduca en segundos. Esperar a que se pueda ver y pulsar.
+    if (document.hidden || $("dialog[open]")) return;
+    const added = alerts.filter((item) => !knownMentions.has(item.comment_id));
+    if (!added.length) return;
+    for (const item of added) knownMentions.add(item.comment_id);
+    const [latest] = added, single = added.length === 1;
+    toast(single ? `${authorName(latest.author)} te ha mencionado en «${latest.task_title}»` :
+      `Tienes ${added.length} menciones nuevas`, false, {
+      label: single ? "Abrir tarea" : "Ver menciones",
+      run() {
+        put($("#toast"), "");
+        if (single) openMention(latest);
+        else showMentions();
+      },
+    });
+  }
+  function checkTaskMentions() {
+    if (!mentionTimer || marking.size || !permittedView("tasks")) return;
+    return checkingMentions ||= pollMentions();
+  }
+  async function pollMentions() {
+    const version = readVersion;
+    try {
+      const result = await request("/api/tasks/mentions");
+      if (version !== readVersion || !Number.isInteger(result.unread) || result.unread < 0 || !Array.isArray(result.items)) return;
+      if (unread === null) {
+        for (const item of result.items) knownMentions.add(item.comment_id);
+      }
+      unread = result.unread;
+      alerts = result.items;
+      renderMentionCount();
+      announceMentions();
+    } catch (error) {
+      // Un fallo transitorio conserva la última lista. Un 403 también detiene la relectura al volver.
+      if (error.status === 403) {
+        clearInterval(mentionTimer);
+        mentionTimer = null;
+        mentionsDialog.close();
+        $("#tasks-mentions").hidden = true;
+        alerts = [];
+        unread = 0;
+        renderMentionCount();
+      } else if (mentionsDialog.open) message($("#task-mentions-status"), "No se pudieron actualizar las menciones.");
+    } finally {
+      checkingMentions = null;
+      if (version !== readVersion) checkTaskMentions();
+    }
+  }
+  async function readTaskMentions(comments, sequence, changed) {
+    const boardId = server.id, taskId = selected;
+    const matches = (item) => item.server_id === boardId && item.task_id === taskId;
+    if (!mentionTimer || marking.has(taskId)) return;
+    if (!alerts.some(matches)) {
+      // Apertura directa antes del sondeo, o una tarea fuera de las 20 más recientes.
+      if (!changed || !comments.some((c) => c.author.steam64 !== state.me.steam64 && c.mentions?.includes(state.me.steam64))) return;
+      await checkTaskMentions();
+      if (!mentionTimer || sequence !== detailRequest || !detail.open || (!alerts.some(matches) && unread <= alerts.length)) return;
+    }
+    // Una alerta ausente puede haberse borrado o ser posterior al GET de la ficha.
+    if (!comments.length) return checkTaskMentions();
+    const latest = alerts.find(matches);
+    const stale = latest && !comments.some((comment) => comment.id === latest.comment_id);
+    const maxId = comments.reduce((max, comment) => Math.max(max, comment.id), 0);
+    const version = ++readVersion;
+    marking.add(taskId);
+    try {
+      const result = await request(serverPath("tasks/" + taskId + "/mentions/read", boardId), { up_to_comment_id: maxId });
+      if (!mentionTimer) return;
+      alerts = alerts.filter((item) => !matches(item) || item.comment_id > maxId);
+      if (version === readVersion) unread = result.unread;
+      renderMentionCount();
+    } catch (error) {
+      if (detail.open && selected === taskId) message(detailStatus, "No se pudieron marcar las menciones como leídas. " + error.message, "error");
+    } finally {
+      marking.delete(taskId);
+      if (stale || version !== readVersion || unread !== alerts.length) checkTaskMentions();
+    }
+  }
 
   // La lista queda fuera del formulario desplazable para que no recorte las sugerencias.
   function positionOptions() {
@@ -6719,6 +6881,7 @@ const taskBoard = (() => {
   }
   document.addEventListener("visibilitychange", () => {
     schedule();
+    if (!document.hidden) checkTaskMentions();
     if (visible()) loadView("tasks");
   });
 
@@ -6750,6 +6913,7 @@ const taskBoard = (() => {
       message($("#tasks-status"));
       if (detail.open && !current()) taskMissing("La tarea ya no está disponible.");
       else if (detail.open) loadDetail();
+      return true;
     } catch (error) {
       if (sequence !== viewRequests.tasks || !canLoad()) return;
       const unavailable = [403, 404].includes(error.status);
@@ -7186,6 +7350,8 @@ const taskBoard = (() => {
   }
   function commentNode(comment) {
     const node = el("article", "task-comment");
+    node.id = "task-comment-" + comment.id;
+    if (comment.mentions?.includes(state.me.steam64)) node.classList.add("mentions-me");
     const header = el("div", "task-row");
     const author = authorName(comment.author);
     header.append(avatar(author, comment.author.avatar_url), el("strong", "", author), stamp(comment.created_at));
@@ -7205,7 +7371,9 @@ const taskBoard = (() => {
     node.append(header);
     if (comment.text) {
       const copy = el("p", "task-copy");
-      put(copy, highlightMentions(comment.text, mentionNames, "task:" + comment.id, false));
+      const names = Array.isArray(comment.mentions) ? mentionNames.filter(({ id }) => comment.mentions.includes(id)) : mentionNames;
+      put(copy, highlightMentions(comment.text, names, "task:" + comment.id, false));
+      if (comment.mentions == null && copy.querySelector("mark.mine")) node.classList.add("mentions-me");
       node.append(copy);
     }
     const images = el("div", "task-row task-thumbs");
@@ -7232,7 +7400,7 @@ const taskBoard = (() => {
   viewer.addEventListener("close", () => {
     if (!viewer.open) $("#task-image img").removeAttribute("src");
   });
-  function openDetail(task, opener) {
+  function openDetail(task, opener, commentId) {
     if (writing) return;
     selected = task.id;
     lastComments = null;
@@ -7243,7 +7411,7 @@ const taskBoard = (() => {
     message(detailStatus, "Cargando comentarios…");
     showDialog(detail, opener);
     detailBody.scrollTop = 0;
-    loadDetail();
+    loadDetail(commentId);
   }
   detail.addEventListener("close", () => {
     if (detail.open) return;
@@ -7252,7 +7420,7 @@ const taskBoard = (() => {
     clearDraft();
     $("#task-comments").replaceChildren();
   });
-  async function loadDetail() {
+  async function loadDetail(commentId) {
     const sequence = ++detailRequest;
     try {
       const { task, comments } = await request(serverPath("tasks/" + selected));
@@ -7267,13 +7435,18 @@ const taskBoard = (() => {
       if (detailStatus.dataset.kind === "moved") delete detailStatus.dataset.kind;
       else message(detailStatus);
       const snapshot = JSON.stringify(comments);
-      if (lastComments === snapshot) return;
-      lastComments = snapshot;
-      const focus = document.activeElement;
-      const list = $("#task-comments");
-      list.replaceChildren(...comments.map(commentNode));
-      if (!comments.length) list.append(el("p", "muted", "Todavía no hay comentarios."));
-      if (!focus.isConnected) recoverFocus(focus);
+      const changed = lastComments !== snapshot;
+      if (changed) {
+        const focus = document.activeElement;
+        const list = $("#task-comments");
+        list.replaceChildren(...comments.map(commentNode));
+        if (!comments.length) list.append(el("p", "muted", "Todavía no hay comentarios."));
+        lastComments = snapshot;
+        if (commentId) document.getElementById("task-comment-" + commentId)?.scrollIntoView({ block: "nearest" });
+        if (!focus.isConnected) recoverFocus(focus);
+      }
+      // Reintentar una lectura fallida aunque no haya que volver a pintar el hilo.
+      readTaskMentions(comments, sequence, changed);
     } catch (error) {
       if (sequence !== detailRequest || !detail.open) return;
       if (error.status === 403 || error.status === 404) {
@@ -7408,7 +7581,8 @@ const taskBoard = (() => {
     });
   };
 
-  return { reset, load, schedule, canLoad, prepareSearch, openResult, showMatches, get tasks() { return data?.tasks || []; } };
+  return { reset, load, schedule, canLoad, prepareSearch, openResult, showMatches, startMentions, checkTaskMentions, renderMentionCount,
+    get tasks() { return data?.tasks || []; } };
 })();
 
 setup();

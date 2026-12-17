@@ -109,6 +109,8 @@ kbd { background: var(--inset); border: 1px solid var(--line); }
 .top-actions button:hover:enabled, .operator .button:hover:enabled { background: var(--raised); border-color: var(--line); }
 .top-actions .button { padding-inline: 8px; }
 #open-incidents { color: var(--muted); }
+#open-mentions { color: var(--amber); }
+#header-mentions-count, #tasks-mentions-count { color: var(--amber); background: var(--amber-bg); }
 .header-health { min-width: 0; }
 .statusline {
   position: fixed; bottom: 0; left: var(--rail-width); right: 0; min-height: var(--foot);
@@ -847,7 +849,7 @@ tr[data-incident]:hover { background: var(--raised); }
 #incident-actions { position: sticky; bottom: 0; }
 
 /* Chat de administración */
-#nav-chat-count { margin-left: auto; color: var(--amber); background: var(--amber-bg); border: 1px solid currentColor; }
+#nav-chat-count, #nav-tasks-count { margin-left: auto; color: var(--amber); background: var(--amber-bg); border: 1px solid currentColor; }
 .toast .button { margin-left: var(--s2); }
 .shell:has(#tab-chat:not([hidden])) { display: flex; height: calc(100dvh - var(--bar)); min-height: 400px; }
 main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
@@ -1448,6 +1450,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   }
   .top-actions { grid-area: 3 / 2 / 4 / -1; justify-self: end; padding: 5px var(--gutter) 5px 0; gap: 1px; }
   .top-actions .button, .top-actions .icon-button { min-height: 35px; padding: 5px 6px; }
+  #open-mentions { min-width: 44px; min-height: 44px; }
   .header-health { text-align: right; }
   .central .header-health { display: none; }
   #heartbeat-metrics { display: inline; }
@@ -1489,6 +1492,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   #heartbeat-metrics { font-size: 11.5px; padding-left: 7px; margin-left: 1px; }
   .top-actions .button { font-size: 12px; gap: 4px; }
   .top-actions:has(#header-critical:not([hidden])) { flex-wrap: wrap; max-width: 218px; }
+  .top-actions:has(#open-mentions:not([hidden])) { flex-wrap: wrap; max-width: calc(100vw - 120px); }
   #header-critical { padding: 1px 5px; font-size: 11px; }
   .statusline { font-size: 11px; padding-inline: 9px; }
   .statusline kbd { display: none; }

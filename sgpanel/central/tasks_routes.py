@@ -14,6 +14,11 @@ Solo existen en modo central: en standalone y en el agente no se montan.
   evento en la auditoría `log_v3`.
 - El límite de 20 escrituras por minuto y usuario es sobre crear, editar,
   asignar, mover y comentar; la respuesta es 429.
+- `GET /api/tasks/mentions` devuelve las alertas de mención sin leer del que
+  pregunta (máximo 20 en `items` y `unread` total), y
+  `POST …/tasks/{task_id}/mentions/read` las marca leídas hasta el comentario
+  `up_to_comment_id` inclusive (toda la tarea si se omite). Se omiten las de
+  un tablero cuyo servidor ya no está en la config.
 """
 
 from __future__ import annotations
@@ -33,10 +38,12 @@ from ..deps import (
     require_perm,
 )
 from ..routes.orders import actor_text
+from .chat import mention_ids
 from .routes import _server_or_404
 from .tasks import (
     COLUMNS,
     LABELS,
+    MAX_RECORD_ID,
     PANEL_BOARD_ID,
     TaskStore,
     TaskValidationError,
@@ -55,6 +62,10 @@ VIEW_PERM = "tasks.view"
 EDIT_PERM = "tasks.edit"
 
 TASKS_BASE = "/api/servers/{server_id}/tasks"
+MENTIONS_PATH = "/api/tasks/mentions"
+#: Tamaño máximo de `items` en `GET /api/tasks/mentions` y del extracto.
+MENTIONS_LIMIT = 20
+MENTIONS_EXCERPT_CHARS = 140
 
 
 def _central(request: Request) -> Any:
@@ -138,6 +149,22 @@ def _check_rate(request: Request, principal: Principal, moment: float) -> None:
         raise HTTPException(429, "demasiadas escrituras (20 por minuto)")
 
 
+def _board_exists(request: Request, server_id: str) -> bool:
+    """¿Sigue existiendo el tablero? El «Panel» siempre; un servidor quitado no."""
+    if server_id == PANEL_BOARD_ID:
+        return True
+    return _central(request).spec.server(server_id) is not None
+
+
+def _unread_mentions(request: Request, account: str) -> list[dict[str, Any]]:
+    """Alertas sin leer de esa cuenta, sin las de tableros que ya no existen."""
+    return [
+        row
+        for row in _store(request).unread_mentions(account)
+        if _board_exists(request, row["server_id"])
+    ]
+
+
 def _audit(
     request: Request,
     principal: Principal,
@@ -165,6 +192,40 @@ def _audit(
 
 
 # -- lectura ------------------------------------------------------------------
+
+
+@router.get(MENTIONS_PATH)
+async def api_task_mentions(
+    request: Request,
+    principal: Principal = Depends(require_perm(VIEW_PERM)),
+) -> JSONResponse:
+    """Alertas de mención sin leer del que pregunta, más recientes primero."""
+    _, directory, _ = _people(request)
+    rows = _unread_mentions(request, _account(principal))
+    items: list[dict[str, Any]] = []
+    for row in rows[:MENTIONS_LIMIT]:
+        author = row["author"]
+        info = directory.get(author) or {}
+        excerpt = row["text"]
+        if len(excerpt) > MENTIONS_EXCERPT_CHARS:
+            excerpt = excerpt[: MENTIONS_EXCERPT_CHARS - 1] + "…"
+        items.append(
+            {
+                "comment_id": row["comment_id"],
+                "server_id": row["server_id"],
+                "task_id": row["task_id"],
+                "task_title": row["task_title"],
+                "author": {
+                    "steam64": author,
+                    "name": row["author_name"].strip()
+                    or str(info.get("name") or author),
+                    "avatar_url": str(info.get("avatar_url") or ""),
+                },
+                "excerpt": excerpt,
+                "created_at": int(row["created_at"]),
+            }
+        )
+    return JSONResponse({"unread": len(rows), "items": items})
 
 
 @router.get(TASKS_BASE)
@@ -579,7 +640,11 @@ async def api_task_comment_create(
     if not text and not attachments:
         raise HTTPException(422, "el comentario está vacío")
     account = _account(principal)
-    _, directory, _ = _people(request)
+    assignees, directory, _ = _people(request)
+    mentions = mention_ids(
+        text,
+        [(str(item["steam64"]), str(item.get("name") or "")) for item in assignees],
+    )
     comment = store.add_comment(
         board,
         task_id,
@@ -587,6 +652,7 @@ async def api_task_comment_create(
         # Si falta el nombre, dejarlo vacío para que se resuelva con el directorio.
         author_name=(principal.name or "").strip(),
         text=text,
+        mentions=mentions,
         attachments=attachments,
         viewer=_viewer(principal),
         directory=directory,
@@ -626,3 +692,27 @@ async def api_task_comment_delete(
         detail=f"task_id={task_id} comment_id={comment_id}",
     )
     return JSONResponse({"ok": True})
+
+
+@router.post(TASKS_BASE + "/{task_id}/mentions/read")
+async def api_task_mentions_read(
+    server_id: str,
+    task_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm(VIEW_PERM)),
+) -> JSONResponse:
+    """Marca leídas las alertas del que llama en esa tarea (idempotente)."""
+    require_csrf(request)
+    board = _board_or_404(request, server_id)
+    store = _store(request)
+    if store.get_task(board, task_id) is None:
+        raise HTTPException(404, "tarea no encontrada")
+    body = await form_or_json(request)
+    limit = body.get("up_to_comment_id", MAX_RECORD_ID)
+    if type(limit) is not int or not 0 <= limit <= MAX_RECORD_ID:
+        raise HTTPException(422, "up_to_comment_id inválido")
+    account = _account(principal)
+    store.mark_task_mentions_read(
+        board, task_id, account, at=now(request), up_to_comment_id=limit
+    )
+    return JSONResponse({"unread": len(_unread_mentions(request, account))})

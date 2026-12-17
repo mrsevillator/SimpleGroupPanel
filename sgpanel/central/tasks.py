@@ -351,12 +351,20 @@ def _attachment(row: Any, server_id: str) -> dict[str, Any]:
     }
 
 
-def _comment(row: Any, attachments: list[dict[str, Any]], viewer: tuple[str, bool, bool] | None) -> dict[str, Any]:
+def _comment(
+    row: Any,
+    attachments: list[dict[str, Any]],
+    viewer: tuple[str, bool, bool] | None,
+    directory: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any]:
+    author = str(row["author"])
+    info = (directory or {}).get(author) or {}
     return {
         "id": int(row["id"]),
         "author": {
-            "steam64": str(row["author"]),
-            "name": str(row["author_name"] or ""),
+            "steam64": author,
+            "name": str(row["author_name"] or "").strip() or str(info.get("name") or author),
+            "avatar_url": str(info.get("avatar_url") or ""),
         },
         "text": str(row["text"]),
         "created_at": int(row["created_at"]),
@@ -520,6 +528,7 @@ class TaskStore:
                         comment_row,
                         [_attachment(item, str(server_id)) for item in attachment_rows],
                         viewer,
+                        directory,
                     )
                 )
         finally:
@@ -910,6 +919,7 @@ class TaskStore:
         text: Any = "",
         attachments: Any = None,
         viewer: tuple[str, bool, bool] | None = None,
+        directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
         """Añade un comentario con sus adjuntos; `None` si la tarea no es de ahí."""
@@ -972,14 +982,18 @@ class TaskStore:
             raise
         finally:
             conn.close()
-        return {
-            "id": comment_id,
-            "author": {"steam64": str(author), "name": str(author_name or "")},
-            "text": clean_text,
-            "created_at": stamp,
-            "attachments": stored,
-            "can_delete": _can_delete(author, viewer),
-        }
+        return _comment(
+            {
+                "id": comment_id,
+                "author": author,
+                "author_name": author_name,
+                "text": clean_text,
+                "created_at": stamp,
+            },
+            stored,
+            viewer,
+            directory,
+        )
 
     def delete_comment(self, server_id: str, task_id: int, comment_id: int) -> bool:
         """Borra un comentario y sus adjuntos en una transacción."""

@@ -14,6 +14,7 @@ Todo se prueba por HTTP contra la app real con el `Principal` de test de
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from pathlib import Path
 
 from sgpanel import audit, users
@@ -162,7 +163,7 @@ def test_full_happy_path(tmp_path: Path) -> None:
         assert comment.status_code == 201, comment.text
         comment_body = comment.json()
         assert comment_body["text"] == "mirando"
-        assert comment_body["author"] == {"steam64": PLAYER, "name": "Central"}
+        assert comment_body["author"] == {"steam64": PLAYER, "name": "Central", "avatar_url": ""}
         assert comment_body["created_at"] == int(T0 + 60)
         assert comment_body["can_delete"] is True
         assert len(comment_body["attachments"]) == 1
@@ -195,6 +196,39 @@ def test_full_happy_path(tmp_path: Path) -> None:
         assert deleted.status_code == 200
         assert deleted.json() == {"ok": True}
         assert client.get(f"/api/servers/nexo-1/tasks/{task_id}").status_code == 404
+
+
+def test_comment_author_keeps_name_and_uses_current_avatar(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", "tasks.edit", avatar=AVATAR)
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        task_id = _create(client).json()["id"]
+        path = f"/api/servers/nexo-1/tasks/{task_id}"
+        response = post(client, path + "/comments", {"text": "hola"})
+        assert response.status_code == 201, response.text
+        assert response.json()["author"] == {"steam64": PLAYER, "name": "Central", "avatar_url": AVATAR}
+
+    # La foto se sigue resolviendo aunque el autor ya no sea asignable.
+    users.record_name_attempt(cfg.db_path, PLAYER, "Ana Nueva", T0, avatar_url=AVATAR_2, ok=True)
+    _sql(cfg, "UPDATE users SET disabled = 1 WHERE steam64 = ?", (PLAYER,))
+    with central_client(cfg, principal(owner=True)) as client:
+        assert PLAYER not in {person["steam64"] for person in _tasks(client)["assignees"]}
+        comment = client.get(path).json()["comments"][0]
+        assert comment["author"] == {"steam64": PLAYER, "name": "Central", "avatar_url": AVATAR_2}
+
+
+def test_comment_author_without_name_uses_directory(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", "tasks.edit", avatar=AVATAR)
+    who = replace(principal("tasks.view", "tasks.edit", steam64=PLAYER), name="")
+    with central_client(cfg, who) as client:
+        task_id = _create(client).json()["id"]
+        path = f"/api/servers/nexo-1/tasks/{task_id}"
+        expected = {"steam64": PLAYER, "name": "Ana", "avatar_url": AVATAR}
+        response = post(client, path + "/comments", {"text": "hola"})
+        assert response.status_code == 201, response.text
+        assert response.json()["author"] == expected
+        assert client.get(path).json()["comments"][0]["author"] == expected
 
 
 def test_comments_are_ordered_oldest_first_and_counts_follow(tmp_path: Path) -> None:

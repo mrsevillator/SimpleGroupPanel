@@ -708,15 +708,15 @@
     <label class="field" for="task-text">Añadir comentario</label>
     <textarea id="task-text" rows="3" maxlength="2000" placeholder="Escribe, pega o arrastra una captura…" aria-describedby="task-limits"
       aria-autocomplete="list" aria-haspopup="listbox" aria-controls="task-options" aria-expanded="false"></textarea>
-    <div id="task-pending" class="task-row"></div>
+    <div id="task-pending" class="task-pending task-row" role="list"></div>
     <p class="meta" id="task-limits">
       @ para mencionar<span class="sr-only">. Usa las flechas para elegir, Enter o Tab para insertar y Esc para cerrar.</span>
-      · Hasta 4 capturas · PNG, JPEG o WebP · 2 MiB por imagen
+      · Hasta 4 capturas · PNG, JPEG o WebP · 2 MiB por imagen (aprox. 3 MiB en total)
     </p>
     <p id="task-compose-error" class="notice error" role="alert" hidden></p>
     <div class="task-row">
       <input id="task-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
-      <button id="task-attach" class="button" type="button"><span data-icon="clip"></span>Adjuntar</button>
+      <button id="task-attach" class="button" type="button" data-attach><span data-icon="clip"></span>Adjuntar</button>
       <button class="button accent" type="submit"><span data-icon="send"></span>Comentar</button>
     </div>
   </form>
@@ -759,6 +759,22 @@
         <label for="task-form-assignee">Asignada a</label>
         <button id="task-form-assignee" type="button" aria-haspopup="dialog"></button>
         <button type="button" class="button" hidden>Asignarme</button>
+      </div>
+      <div id="task-images" role="group" aria-labelledby="task-images-label">
+        <div class="task-row">
+          <span id="task-images-label">Imágenes</span>
+          <span id="task-images-count" class="count" role="status" aria-atomic="true"><span>0 de 4</span><span class="sr-only"> imágenes</span></span>
+          <span id="task-images-note" class="meta">Se añaden en un comentario.</span>
+        </div>
+        <div id="task-drop" class="task-row">
+          <input id="task-form-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <button id="task-browse" class="button" type="button" data-attach
+            aria-describedby="task-images-hint task-images-count task-images-note"><span data-icon="clip"></span>Examinar…</button>
+          <div id="task-images-hint">Arrastra o pega aquí.
+            <p class="meta"><span>PNG, JPEG o WebP</span> <span>2 MiB por imagen</span> <span>Aprox. 3 MiB en total</span></p>
+          </div>
+        </div>
+        <div id="task-form-pending" class="task-pending task-row" role="list"></div>
       </div>
       <p class="notice error" role="alert" id="task-editor-error" hidden></p>
     </div>

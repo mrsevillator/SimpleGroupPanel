@@ -34,6 +34,7 @@ from ..config import STEAM64_RE
 from ..deps import (
     Principal,
     current_principal,
+    forbidden,
     form_or_json,
     get_config,
     now,
@@ -1316,6 +1317,134 @@ async def api_server_cftools_info(
     except CftoolsError as exc:
         raise _cftools_http(exc) from None
     return JSONResponse({"configured": True, **info})
+
+
+@router.get("/api/servers/{server_id}/cftools/bans-online")
+async def api_server_cftools_bans_online(
+    server_id: str,
+    request: Request,
+    principal: Principal = Depends(require_perm("players.ban")),
+) -> JSONResponse:
+    """Jugadores de la última foto con algún ban en la banlist de CFTools.
+
+    Exige `players.ban` y `players.view` porque incluye presencia y recuentos.
+    Cruza los jugadores de la última foto del servidor con la lista de baneos
+    (caché de 60 s en el cliente, nunca una llamada a CFTools por jugador). El
+    `steam64 -> cftools_id` sale solo de la tabla `cftools_identities`
+    (`identities.by_steam64`), sin `lookup` en esta ruta. No devuelve
+    posiciones (`map.view` no hace falta).
+
+    `players` trae solo a quien tiene al menos un ban (activo o inactivo).
+    Si la lista se cortó, los identificados sin coincidencia cuentan en
+    `unchecked`, nunca en `clean` (sin baneos confirmados con la lista completa).
+    `unknown`, a quienes no tienen `cftools_id` conocido. Sin `banlist_id` o
+    sin credenciales responde 200 con `configured: false`. Un fallo de CFTools
+    es 200 con `detail` y listas vacías; la espera de un 429 es 503, igual que
+    `/api/cftools/banlist`. Servidor inexistente: 404.
+    """
+    if not principal.has("players.view"):
+        raise forbidden("players.view")
+    server = _server_or_404(request, server_id)
+    central = _central(request)
+    client = central.cftools
+    moment = float(now(request))
+    if not client.knows_banlist():
+        return JSONResponse(
+            {
+                "configured": False,
+                "detail": None,
+                "checked_at": moment,
+                "truncated": False,
+                "unchecked": 0,
+                "players": [],
+                "clean": 0,
+                "unknown": 0,
+            }
+        )
+    snap = central.store.latest(server.id)
+    if snap is None:
+        raise HTTPException(404, "sin fotografía de ese servidor")
+    try:
+        snapshot = await _in_thread(client.list_all_bans, client.config.banlist_id)
+    except CftoolsError as exc:
+        _raise_if_waiting(exc)
+        snapshot = BanList([], bool(exc.too_large), exc.detail)
+    if snapshot.detail is not None:
+        return JSONResponse(
+            {
+                "configured": True,
+                "detail": snapshot.detail,
+                "checked_at": moment,
+                "truncated": snapshot.truncated,
+                "unchecked": 0,
+                "players": [],
+                "clean": 0,
+                "unknown": 0,
+            }
+        )
+    players = _photo_players(central, snap)
+    identities = getattr(central, "identities", None)
+    known_ids = (
+        identities.by_steam64(players.keys()) if identities is not None else {}
+    )
+    bans_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in snapshot.rows:
+        identifier = str(row.get("identifier") or "")
+        if identifier:
+            bans_by_id.setdefault(identifier, []).append(row)
+    listed: list[dict[str, Any]] = []
+    unmatched = 0
+    unknown = 0
+    for steam64, player in players.items():
+        cftools_id = known_ids.get(steam64, "")
+        if not cftools_id:
+            unknown += 1
+            continue
+        rows = bans_by_id.get(cftools_id) or []
+        if not rows:
+            unmatched += 1
+            continue
+        listed.append(
+            {
+                "steam64": steam64,
+                "name": str(player.get("name") or "").strip(),
+                "online": bool(player.get("online")),
+                "cftools_id": cftools_id,
+                "bans": [
+                    {
+                        "id": str(row.get("ban_id") or row.get("id") or ""),
+                        "reason": str(row.get("reason") or ""),
+                        "created_at": row.get("created_at"),
+                        "expires_at": row.get("expires_at"),
+                        "active": row.get("active") is True
+                        and _ban_active_at(row.get("expires_at"), moment),
+                    }
+                    for row in rows
+                ],
+            }
+        )
+    return JSONResponse(
+        {
+            "configured": True,
+            "detail": None,
+            "checked_at": moment,
+            "players": listed,
+            "truncated": snapshot.truncated,
+            "unchecked": unmatched if snapshot.truncated else 0,
+            "clean": 0 if snapshot.truncated else unmatched,
+            "unknown": unknown,
+        }
+    )
+
+
+def _ban_active_at(expires_at: Any, moment: float) -> bool:
+    """Revalida la fecha de un ban activo que pudo caducar en la caché."""
+    if expires_at is None:
+        return True
+    epoch = _epoch_of(expires_at) if isinstance(expires_at, str) else None
+    if epoch is None:
+        return True
+    return epoch > float(moment)
 
 
 # -- 4. whitelist y cola de prioridad ---------------------------------------

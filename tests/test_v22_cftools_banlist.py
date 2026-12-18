@@ -16,11 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from .central_helpers import OTHER, PLAYER, principal
-from .cftools_fake import CID, CID_OTHER, ban_entry, fake_cftools
+from .cftools_fake import BANLIST_OBJECT, CID, CID_OTHER, ban_entry, fake_cftools
 from .test_central_cftools_api import BANLIST, _cfg, _ticker, cftools_app
 
 BANLIST_URL = "/api/cftools/banlist"
-BANS_GET = f"/v1/banlist/{BANLIST}/bans"
+BANS_GET = f"/v1/banlist/{BANLIST_OBJECT}/bans"
 CSRF = {"X-CSRF-Token": "central-csrf"}
 
 
@@ -48,17 +48,19 @@ def test_without_a_banlist_id_the_route_says_configured_false(tmp_path: Path):
 
 
 def test_a_cftools_500_is_unknown_and_never_an_empty_list(tmp_path: Path):
-    """El 500 de hoy: `unknown: true` con su `detail`, no «no hay baneos».
+    """Un 500 de CFTools: `unknown: true` con su `detail`, no «no hay baneos».
 
     El fallo se cachea 60 s: dos lecturas seguidas no son dos peticiones.
     """
     cfg = _cfg(tmp_path)
     now = [1000.0]
-    with fake_cftools() as fake, cftools_app(
-        cfg, principal("players.ban"), fake, clock=_ticker(now)
-    ) as client:
-        first = client.get(BANLIST_URL)
-        second = client.get(BANLIST_URL)
+    with fake_cftools() as fake:
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
+        with cftools_app(
+            cfg, principal("players.ban"), fake, clock=_ticker(now)
+        ) as client:
+            first = client.get(BANLIST_URL)
+            second = client.get(BANLIST_URL)
 
     assert first.status_code == 200, first.text
     body = first.json()
@@ -80,6 +82,7 @@ def test_a_429_waits_like_the_bans_route(tmp_path: Path):
         fake.fail_once(
             "bans_get", 429, {"error": "rate-limited"}, {"Retry-After": "30"}
         )
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
         with cftools_app(
             cfg, principal("players.ban"), fake, clock=_ticker(now)
         ) as client:
@@ -271,12 +274,14 @@ def test_a_huge_list_is_truncated_by_entries_and_by_size(tmp_path: Path):
 def test_the_profile_route_does_not_swallow_the_banlist_route(tmp_path: Path):
     """`/api/cftools/banlist` no entra por `{steam64}`: nunca un 400 de Steam64."""
     cfg = _cfg(tmp_path)
-    with fake_cftools() as fake, cftools_app(cfg, principal("players.ban"), fake) as client:
-        response = client.get(BANLIST_URL)
+    with fake_cftools() as fake:
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
+        with cftools_app(cfg, principal("players.ban"), fake) as client:
+            response = client.get(BANLIST_URL)
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["unknown"] is True  # el 500 del falso, no un 400
+    assert body["unknown"] is True  # el 500 inyectado, no un 400
     assert "bans" in body
     assert "Steam64 inválido" not in response.text
     assert fake.calls_to("GET", "/v1/users/lookup") == []

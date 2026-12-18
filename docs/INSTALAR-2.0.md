@@ -110,9 +110,14 @@ enabled = true
 ```
 
 Si son otras variables las que tienen los valores, se cambian con `application_id_env` y
-`secret_env`. La sección admite además `banlist_id`, el UUID opcional de la banlist con la que el
-central puede banear por CFTools (vacío = sin baneos por CFTools); `check-config` rechaza cualquier
-otra clave. Con la función lista, `GET /api/me` del central devuelve `"cftools": true` y la ficha
+`secret_env`. La sección admite además `banlist_id`, la banlist opcional con la que el central
+puede banear y leer baneos por CFTools (vacío = sin baneos por CFTools). Admite dos formas: el
+UUID del grant que enseña CFTools (`00000000-0000-4000-8000-0000000000b1`; el central lo traduce
+una sola vez a su `object_id` con `GET /v1/@app/grants`) o directamente el `object_id` de 24
+hexadecimales en minúsculas (`0000000000000000000000b1`), que es el único con el que
+`GET /v1/banlist/{id}/bans` responde. Si se pone el UUID y la aplicación no tiene grant sobre esa
+banlist, la lectura falla con un aviso claro. `check-config` rechaza cualquier otra clave. Con la
+función lista, `GET /api/me` del central devuelve `"cftools": true` y la ficha
 enseña el botón; si falta cualquiera de las dos variables, queda apagada (la ruta responde 503 y el
 botón no aparece). Las credenciales no se escriben nunca en el TOML, en el log ni en una respuesta;
 las consultas se cachean (24 h si CFTools conoce la cuenta, 1 h si no) y el token se renueva solo
@@ -129,9 +134,13 @@ cftools_server_api_id = "00000000-0000-4000-8000-000000000002"
 ```
 
 Sin esa clave, las rutas de CFTools de ese servidor responden `configured: false` (estadísticas,
-ranking, información, whitelist y cola de prioridad). Los baneos necesitan además `banlist_id`: con
-él, `POST …/players/{steam64}/ban` va primero a CFTools y, si CFTools falla por red o 5xx, cae al
-agente con `fallback_reason`.
+ranking, información, whitelist y cola de prioridad). Los baneos necesitan además `banlist_id`
+(el UUID del grant o su `object_id` de 24 hex en minúsculas; ver arriba): con él,
+`POST …/players/{steam64}/ban` va primero a CFTools y, si CFTools falla por red o 5xx, cae al
+agente con `fallback_reason`. La ruta `GET /api/servers/{server_id}/cftools/bans-online` cruza los
+jugadores de la última foto con la banlist usando ese mismo `banlist_id`. Requiere
+`players.view` y `players.ban`. Si la lista supera las 5.000 entradas, el panel muestra
+las coincidencias leídas y deja sin comprobar a los identificados sin coincidencia.
 
 ### Iconos de objetos
 

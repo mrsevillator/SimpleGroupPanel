@@ -73,20 +73,20 @@ def public_sessions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _stored_identity(db_path, principal: Principal) -> tuple[str, str]:
-    """``(nombre de Steam, foto)`` del principal; de `users` si no vienen en él.
-
-    El `Principal` trae el nombre de la cookie validada (`users.name`) pero no la
-    foto; las dos se leen de una vez para no inventar lo que no está guardado.
-    """
+    """Nombre de la sesión y foto de `users`, con el perfil de Steam de respaldo."""
     if not principal.steam64:
         return (principal.name, "")
     try:
-        record = users.get(db_path, principal.steam64)
-    except sqlite3.OperationalError:  # `users` la crea el login; sin tabla no hay nada
-        return (principal.name, "")
-    if record is None:
-        return (principal.name, "")
-    return (principal.name or str(record["name"] or ""), str(record["avatar_url"] or ""))
+        record = users.get(db_path, principal.steam64) or {}
+    except sqlite3.OperationalError:  # `users` la crea el login
+        record = {}
+    name = principal.name or record.get("name") or ""
+    avatar = record.get("avatar_url") or ""
+    if not avatar:
+        profile = users.steam_profile(db_path, principal.steam64) or {}
+        avatar = profile.get("avatar_url") or ""
+        name = name or profile.get("name") or ""
+    return (name, avatar)
 
 
 def identity_names(

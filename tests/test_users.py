@@ -95,6 +95,8 @@ def test_catalogo_de_permisos_es_el_de_la_spec() -> None:
         # Kanban de tareas por servidor (Panel 2.0).
         "tasks.view",
         "tasks.edit",
+        # BRIEF player-notes: notas, Twitch y usuario del jugador.
+        "players.notes",
         "perms.grant",
     )
     assert len(set(users.PERMISSIONS)) == len(users.PERMISSIONS)

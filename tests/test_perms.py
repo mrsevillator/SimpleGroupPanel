@@ -48,6 +48,8 @@ def test_catalog_is_the_spec_table_in_order():
         # Kanban de tareas por servidor (Panel 2.0).
         "tasks.view",
         "tasks.edit",
+        # BRIEF player-notes: notas, Twitch y usuario del jugador.
+        "players.notes",
         "perms.grant",
     )
 

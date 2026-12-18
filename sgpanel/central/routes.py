@@ -34,6 +34,7 @@ from ..config import STEAM64_RE
 from ..deps import (
     Principal,
     current_principal,
+    forbidden,
     form_or_json,
     get_config,
     now,
@@ -58,6 +59,13 @@ from .icons import MAX_ICON_BYTES, IconInvalid, IconTooLarge
 from .store import _iso as snapshot_iso
 from .store import MAX_EVENT_QUERY, decode_before
 from .inventory import REFRESH_INTERVAL_SECONDS
+from .notes import (
+    NotesValidationError,
+    empty_notes,
+    validate_alias,
+    validate_notes,
+    validate_twitch,
+)
 
 router = APIRouter()
 
@@ -258,16 +266,37 @@ async def api_servers(
 # -- estado ------------------------------------------------------------------
 
 
-def _fill_players(central: Any, state: dict[str, Any]) -> None:
+def _fill_players(
+    central: Any,
+    state: dict[str, Any],
+    profiles: dict[str, dict[str, str]],
+    principal: Principal | None = None,
+) -> None:
     """Rellena `steam_name`/`avatar_url`/`name` de `state.players` (in situ).
 
-    `state.players[].steam_name`/`avatar_url` los pone el central (`users`),
+    `state.players[].steam_name`/`avatar_url` los pone el central (`users` y `steam_profiles`),
     igual que `Panel.build_state` (app.py:613); el nombre visible se recalcula
     con la regla única de `names.resolve` (DayZ primero, si no Steam). Lo
     comparten el estado del servidor y la ficha propia del BRIEF v2.1 §1.
+
+    Con `principal` que tenga `players.view`, cada jugador lleva además el
+    objeto `notes` de `player_notes` (vacío si no hay fila) y `can_edit_notes`
+    (`players.notes`); sin `players.view` no se añaden (BRIEF player-notes).
     """
-    profiles = central.steam_profiles()
-    for player in state.get("players") or []:
+    show_notes = False
+    can_edit_notes = False
+    if principal is not None:
+        show_notes = principal.has("players.view")
+        can_edit_notes = show_notes and principal.has("players.notes")
+    players = state.get("players") or []
+    notes_by_id: dict[str, dict[str, Any]] = {}
+    if show_notes:
+        notes_by_id = central.notes.fill(
+            str(player.get("steam64") or "")
+            for player in players
+            if isinstance(player, dict)
+        )
+    for player in players:
         if not isinstance(player, dict):
             continue
         steam64 = str(player.get("steam64") or "")
@@ -276,13 +305,21 @@ def _fill_players(central: Any, state: dict[str, Any]) -> None:
         player.update(
             names.resolve(dayz, profile.get("name", ""), profile.get("avatar_url", ""))
         )
+        if show_notes:
+            player["notes"] = notes_by_id.get(steam64) or empty_notes()
+            player["can_edit_notes"] = can_edit_notes
 
 
-def _fill_state(central: Any, server_id: str, snap: dict[str, Any]) -> dict[str, Any]:
+def _fill_state(
+    central: Any,
+    server_id: str,
+    snap: dict[str, Any],
+    principal: Principal | None = None,
+) -> dict[str, Any]:
     """Estado de la foto con lo que solo sabe el central: nombres, fotos y contadores."""
     raw = snap.get("state")
     state: dict[str, Any] = copy.deepcopy(raw) if isinstance(raw, dict) else {}
-    _fill_players(central, state)
+    _fill_players(central, state, central.steam_profiles(), principal)
     state["incidents"] = central.store.incident_counts(server_id)
     status = central.server_status(server_id)
     state["server_id"] = server_id
@@ -339,7 +376,7 @@ async def api_server_state(
     snap = central.store.latest(server.id)
     if snap is None:
         raise HTTPException(404, "sin fotografía de ese servidor")
-    state = _fill_state(central, server.id, snap)
+    state = _fill_state(central, server.id, snap, principal)
     _refresh_steam_profiles(request, _photo_steam64s(state.get("players")), now(request))
     if not principal.has("map.view"):
         strip_positions(state)
@@ -352,14 +389,25 @@ async def api_server_state(
 HIDDEN_NO_PERMISSION = "sin permiso"
 
 
-def _photo_players(central: Any, snap: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _photo_players(
+    central: Any,
+    snap: dict[str, Any],
+    profiles: dict[str, dict[str, str]] | None = None,
+    principal: Principal | None = None,
+) -> dict[str, dict[str, Any]]:
     """`steam64 -> entrada` de `state.players` de la foto, ya con los nombres.
+
+    `profiles` es opcional: sin él se leen los perfiles de Steam del central, y
+    las llamadas de dos argumentos (p. ej. la ruta de baneos de CFTools) siguen
+    funcionando.
 
     Es la entrada tal cual la publica el agente (`_fill_players` solo le añade
     los nombres): sus claves son las de la ficha de 1.x (`alive`, `online`,
     `group_id`/`group_name`/`role`, `last_event` con su `position`…). Lo que la
     foto no traiga no se inventa: no se completa con `sgpanel/card.py`.
     """
+    if profiles is None:
+        profiles = central.steam_profiles()
     raw = snap.get("state")
     rows = raw.get("players") if isinstance(raw, dict) else None
     try:
@@ -368,7 +416,7 @@ def _photo_players(central: Any, snap: dict[str, Any]) -> dict[str, dict[str, An
         # Una foto manipulada (anidamiento enorme) no puede tumbar la ficha.
         copied = []
     state: dict[str, Any] = {"players": copied}
-    _fill_players(central, state)
+    _fill_players(central, state, profiles, principal)
     found: dict[str, dict[str, Any]] = {}
     for player in state["players"]:
         if not isinstance(player, dict):
@@ -393,7 +441,8 @@ async def api_server_my_card(
     esta cuenta como alternativa suya, y eso son datos de otra persona que
     `players.view` no autoriza aquí.
 
-    Una alternativa declarada es una declaración sin verificar: se lista por su
+    Cada cuenta visible lleva su nombre y foto de Steam aunque no tenga
+    personaje en este servidor. Una alternativa sin verificar se lista por su
     Steam64, pero sus datos de juego (estado, grupo, último evento, posición)
     solo salen con `players.view`, y la posición además con `map.view`. Sin
     `players.view` la entrada sale con `player: null` y
@@ -409,7 +458,9 @@ async def api_server_my_card(
     snap = central.store.latest(server.id)
     if snap is None:
         raise HTTPException(503, "sin fotografía de ese servidor")
-    players = _photo_players(central, snap)
+    # Una sola lectura para los jugadores de la foto y las cuentas sin personaje.
+    profiles = central.steam_profiles()
+    players = _photo_players(central, snap, profiles, principal)
     sees_players = principal.has("players.view")
 
     def account(steam64: str, alt: bool) -> dict[str, Any]:
@@ -424,7 +475,14 @@ async def api_server_my_card(
             # que su `position` solo viaja con `map.view`. La propia no: la ficha
             # propia de 1.x enseña dónde estás sin pedir `map.view`.
             entry = strip_positions({"players": [entry]})["players"][0]
-        return {"steam64": steam64, "alt": alt, "player": entry}
+        profile = profiles.get(steam64, {})
+        return {
+            "steam64": steam64,
+            "alt": alt,
+            "player": entry,
+            "steam_name": names.clean_name(profile.get("name")),
+            "avatar_url": names.clean_avatar_url(profile.get("avatar_url")),
+        }
 
     accounts = [account(own, False)]
     accounts.extend(
@@ -1079,6 +1137,10 @@ async def api_server_player_identity(
     como `""`, nunca inventado. Si no hay perfil o está caducado, se lanza el
     refresco en segundo plano y se responde con lo que haya: esta ruta no
     espera a Steam.
+
+    Con `players.view` lleva además `notes` (notas, Twitch y usuario del
+    jugador, BRIEF player-notes) y `can_edit_notes` (`players.notes`); sin ese
+    permiso no se añaden claves.
     """
     if not STEAM64_RE.fullmatch(steam64):
         raise HTTPException(400, "Steam64 inválido")
@@ -1092,16 +1154,74 @@ async def api_server_player_identity(
     moment = now(request)
     profile = central.steam_profiles().get(steam64) or {}
     _refresh_steam_profiles(request, [steam64], moment)
-    return JSONResponse(
-        {
-            "steam64": steam64,
-            **names.resolve(
-                central.dayz_name(server.id, steam64),
-                profile.get("name", ""),
-                profile.get("avatar_url", ""),
-            ),
-        }
+    body: dict[str, Any] = {
+        "steam64": steam64,
+        **names.resolve(
+            central.dayz_name(server.id, steam64),
+            profile.get("name", ""),
+            profile.get("avatar_url", ""),
+        ),
+    }
+    if principal.has("players.view"):
+        body["notes"] = central.notes.get(steam64)
+        body["can_edit_notes"] = principal.has("players.notes")
+    return JSONResponse(body)
+
+
+# -- notas, Twitch y usuario del jugador (BRIEF player-notes) ----------------
+
+
+@router.put("/api/players/{steam64}/notes")
+async def api_player_notes_put(
+    steam64: str,
+    request: Request,
+    principal: Principal = Depends(require_perm("players.notes")),
+) -> JSONResponse:
+    """Guarda notas, Twitch y usuario (`players.view`, `players.notes` y CSRF).
+
+    Van ligados al Steam64, así que son los mismos en todos los servidores del
+    central. El cuerpo admite `notes`, `twitch` y `alias`, todos opcionales:
+    los ausentes no se tocan. Steam64 inválido o valor fuera del contrato es un
+    422 con el motivo en castellano. Devuelve el objeto `notes` guardado.
+    """
+    require_csrf(request)
+    if not principal.has("players.view"):
+        raise forbidden("players.view")
+    if not STEAM64_RE.fullmatch(steam64):
+        raise HTTPException(422, "Steam64 inválido")
+    body = await form_or_json(request)
+    changes: dict[str, str] = {}
+    try:
+        if "notes" in body:
+            changes["notes"] = validate_notes(body.get("notes"))
+        if "twitch" in body:
+            changes["twitch"] = validate_twitch(body.get("twitch"))
+        if "alias" in body:
+            changes["alias"] = validate_alias(body.get("alias"))
+    except NotesValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    central = _central(request)
+    if not changes:
+        return JSONResponse(central.notes.get(steam64))
+    moment = now(request)
+    saved, changed = central.notes.update(
+        steam64, changes, actor=str(principal.steam64 or ""), now=moment
     )
+    if not changed:
+        return JSONResponse(saved)
+    cfg = get_config(request)
+    audit.log_v3(
+        cfg.db_path,
+        "player_notes_update",
+        steam64=principal.steam64,
+        session_id=principal.session_id,
+        ip=principal.ip,
+        actor=actor_text(principal),
+        target=steam64,
+        detail="campos=" + ",".join(changed),
+        at=moment,
+    )
+    return JSONResponse(saved)
 
 
 @router.get("/api/servers/{server_id}/players/{steam64}/cftools")

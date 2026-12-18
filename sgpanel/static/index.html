@@ -532,14 +532,17 @@
           <span class="meta" id="chatty-present-meta"></span>
         </div>
         <div class="query-bar chatty-present-tools">
-          <label class="field">Canal<select id="chatty-present-channel"></select></label>
+          <div class="chatty-picker">
+            <button type="button" class="button" id="chatty-present-channel" aria-labelledby="chatty-present-channel chatty-present-title" aria-expanded="false" aria-controls="chatty-present-options" disabled>Canales: Todos</button>
+            <div class="chatty-options" id="chatty-present-options" role="group" aria-label="Canales de presentes" hidden></div>
+          </div>
           <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar cuenta de Twitch</span>
             <input id="chatty-present-search" type="search" maxlength="100" placeholder="Cuenta de Twitch" autocomplete="off"></label>
         </div>
         <div class="table-wrap" role="region" aria-label="Cuentas con el chat conectado" tabindex="0">
           <table aria-label="Cuentas con el chat conectado, aproximado">
-            <thead><tr><th scope="col">Cuenta</th><th scope="col">Desde</th><th scope="col">Última señal</th><th scope="col">Fuentes</th><th scope="col">Coincide</th></tr></thead>
-            <tbody id="chatty-present-body"><tr><td class="empty" colspan="5">Cargando presentes…</td></tr></tbody>
+            <thead><tr><th scope="col">Cuenta</th><th scope="col">Canal</th><th scope="col">Desde</th><th scope="col">Última señal</th><th scope="col">Fuentes</th><th scope="col">Coincide</th></tr></thead>
+            <tbody id="chatty-present-body"><tr><td class="empty" colspan="6">Cargando presentes…</td></tr></tbody>
           </table>
         </div>
         <p id="chatty-present-note" class="card-note">Lista aproximada: cuentas de Twitch con el chat conectado. Quien mira sin iniciar sesión o con el chat cerrado no aparece. Una coincidencia de nick no prueba nada.</p>
@@ -560,7 +563,10 @@
             <button type="button" data-minutes="1440">24 h</button>
             <button type="button" data-minutes="0">Todo</button>
           </div>
-          <label class="field">Canal<select id="chatty-feed-channel"><option value="">Todos los canales</option></select></label>
+          <div class="chatty-picker">
+            <button type="button" class="button" id="chatty-feed-channel" aria-labelledby="chatty-feed-channel chatty-feed-form" aria-expanded="false" aria-controls="chatty-feed-options" disabled>Canales: Todos</button>
+            <div class="chatty-options" id="chatty-feed-options" role="group" aria-label="Canales de chat y eventos" hidden></div>
+          </div>
           <label class="meta chatty-suspects"><input id="chatty-feed-suspects" type="checkbox"> Solo sospechosos</label>
           <fieldset id="chatty-kinds" class="chatty-kinds"><legend class="sr-only">Tipos de evento y sus totales</legend></fieldset>
         </form>
@@ -581,6 +587,12 @@
         <div class="card-bar">
           <h2 id="chatty-matches-title"><span data-icon="alert"></span>Coincidencias recientes</h2>
           <span class="meta">Indicio para revisar a mano, nunca una prueba</span>
+        </div>
+        <div class="query-bar">
+          <div class="chatty-picker">
+            <button type="button" class="button" id="chatty-matches-channel" aria-labelledby="chatty-matches-channel chatty-matches-title" aria-expanded="false" aria-controls="chatty-matches-options" disabled>Canales: Todos</button>
+            <div class="chatty-options" id="chatty-matches-options" role="group" aria-label="Canales de coincidencias" hidden></div>
+          </div>
         </div>
         <div class="table-wrap" role="region" aria-label="Coincidencias de nick" tabindex="0">
           <table aria-label="Coincidencias de nick entre presentes y jugadores">

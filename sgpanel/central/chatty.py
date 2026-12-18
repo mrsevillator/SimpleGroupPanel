@@ -63,6 +63,9 @@ MAX_EVENT_PAGE = 1000
 #: Longitud máxima de `q`.
 MAX_EVENT_QUERY = 100
 
+#: Valores de canal por búsqueda, antes de eliminar duplicados.
+MAX_FILTER_CHANNELS = 50
+
 #: Tope de texto guardado de un mensaje.
 MAX_TEXT_CHARS = 500
 
@@ -515,6 +518,21 @@ class ChattyStore:
         item["status"]["last_event_at"] = iso(last["last"]) if last and last["last"] else None
         return item
 
+    def has_channels(self, ids: list[int]) -> bool:
+        """Comprueba los ids distintos del filtro, incluidos los canales con historial."""
+        if not ids:
+            return True
+        ids = list(dict.fromkeys(ids))
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM chatty_channels WHERE id IN ({', '.join('?' * len(ids))})",
+                ids,
+            ).fetchone()
+            return row[0] == len(ids)
+        finally:
+            conn.close()
+
     def channel_row(self, channel_id: int) -> dict[str, Any] | None:
         """Fila cruda del canal (incluye `broadcaster_id` y los blobs de control)."""
         conn = self._conn()
@@ -594,6 +612,15 @@ class ChattyStore:
         finally:
             conn.close()
         return [dict(row) for row in rows]
+
+    def only_enabled_channel_id(self) -> int | None:
+        """La vista de todos tiene estado de directo propio si solo se sigue un canal."""
+        conn = self._conn()
+        try:
+            rows = conn.execute("SELECT id FROM chatty_channels WHERE enabled = 1 LIMIT 2").fetchall()
+            return int(rows[0]["id"]) if len(rows) == 1 else None
+        finally:
+            conn.close()
 
     def count_enabled(self) -> int:
         conn = self._conn()
@@ -1419,33 +1446,39 @@ class ChattyStore:
 
     def present(
         self,
-        channel_id: int,
+        channel_id: int | None = None,
         *,
+        channel_ids: Iterable[int] | None = None,
         q: str | None = None,
         limit: int = 500,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Página de presentes de un canal y su total (con `q` sin distinguir)."""
-        clauses = ["channel_id = ?", "left_at IS NULL"]
-        params: list[Any] = [int(channel_id)]
+        """Página global de presencias, con una fila por cuenta y canal."""
+        clauses = ["p.left_at IS NULL"]
+        params: list[Any] = []
+        ids = [int(channel_id)] if channel_id is not None else list(channel_ids or [])
+        if ids:
+            clauses.append(f"p.channel_id IN ({', '.join('?' * len(ids))})")
+            params.extend(ids)
         if q:
-            clauses.append("(instr(lower(user_login), lower(?)) > 0 OR "
-                           "instr(lower(user_name), lower(?)) > 0)")
+            clauses.append("(instr(lower(p.user_login), lower(?)) > 0 OR "
+                           "instr(lower(p.user_name), lower(?)) > 0)")
             params.extend([str(q), str(q)])
         where = " AND ".join(clauses)
         conn = self._conn()
         try:
             total = int(
                 conn.execute(
-                    f"SELECT COUNT(*) AS total FROM chatty_presence WHERE {where}", params
+                    f"SELECT COUNT(*) AS total FROM chatty_presence p WHERE {where}", params
                 ).fetchone()["total"]
                 or 0
             )
             rows = conn.execute(
-                "SELECT p.*, EXISTS(SELECT 1 FROM chatty_matches m "
+                "SELECT p.*, c.login AS channel_login, EXISTS(SELECT 1 FROM chatty_matches m "
                 "WHERE m.channel_id = p.channel_id AND m.viewer_login = p.user_login) "
                 "AS suspect FROM chatty_presence p "
-                f"WHERE {' AND '.join('p.' + item if not item.startswith('(') else item for item in clauses)} "
+                "LEFT JOIN chatty_channels c ON c.id = p.channel_id "
+                f"WHERE {where} "
                 "ORDER BY p.first_seen ASC, p.id ASC LIMIT ? OFFSET ?",
                 (*params, max(0, int(limit)), max(0, int(offset))),
             ).fetchall()
@@ -1453,6 +1486,8 @@ class ChattyStore:
             conn.close()
         out = [
             {
+                "channel_id": int(row["channel_id"]),
+                "channel_login": str(row["channel_login"] or ""),
                 "login": str(row["user_login"]),
                 "name": str(row["user_name"] or ""),
                 "since": float(row["first_seen"]),
@@ -1763,15 +1798,17 @@ class ChattyStore:
         self,
         *,
         channel_id: int | None = None,
+        channel_ids: Iterable[int] | None = None,
         steam64: str | None = None,
         since: float | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         clauses = ["1 = 1"]
         params: list[Any] = []
-        if channel_id is not None:
-            clauses.append("m.channel_id = ?")
-            params.append(int(channel_id))
+        ids = [int(channel_id)] if channel_id is not None else list(channel_ids or [])
+        if ids:
+            clauses.append(f"m.channel_id IN ({', '.join('?' * len(ids))})")
+            params.extend(ids)
         if steam64:
             clauses.append("m.steam64 = ?")
             params.append(str(steam64))

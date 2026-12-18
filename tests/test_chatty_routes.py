@@ -51,6 +51,7 @@ def test_sin_chatty_view_da_403(tmp_path: Path):
     with central_client(cfg, principal(owner=False)) as client:
         assert client.get("/api/chatty/channels").status_code == 403
         assert client.get("/api/chatty/events").status_code == 403
+        assert client.get("/api/chatty/present").status_code == 403
         assert client.get("/api/chatty/accounts").status_code == 403
         assert client.get("/api/chatty/matches").status_code == 403
 
@@ -235,7 +236,172 @@ def test_matches_filtra_por_canal_y_steam(tmp_path: Path):
         assert client.get("/api/chatty/matches", params={"steam64": "123"}).status_code == 400
 
 
+def test_matches_resuelve_perfiles_locales_sin_duplicar_ni_perder_filas(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        central = client.app.state.central
+        channel = _channel(client)["id"]
+        known, unknown, invalid = ("76561190000000001", "76561190000000002", "76561190000000003")
+        for i, steam in enumerate((known, unknown, invalid, "123", known)):
+            central.chatty_store.upsert_match(
+                channel_id=channel, steam64=steam, viewer_login=f"ana{i}", player_name="Ana",
+                name_source="dayz", score=1.0, at=1_800_000_000.0 + i,
+            )
+        central.identities.record_lookup("a" * 24, known, now=2)
+        central.identities.record_lookup("b" * 24, known, now=1)
+        central.identities.record_lookup("c" * 24, "123", now=3)
+        conn = audit.connect(central.identities.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO cftools_identities (cftools_id, steam64) VALUES (?, ?)",
+                ("g" * 24, invalid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        rows = client.get("/api/chatty/matches").json()["matches"]
+        assert [(row["viewer_login"], row["cftools_id"]) for row in rows] == [
+            ("ana4", "a" * 24), ("ana3", None), ("ana2", None), ("ana1", None), ("ana0", "a" * 24),
+        ]
+        page = client.get("/api/chatty/matches", params={"limit": 2}).json()["matches"]
+        assert page == rows[:2]
+
+
+def test_presentes_sin_filtro_con_un_solo_canal_activo_conserva_insignias(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        channel_id = _channel(client)["id"]
+        store = client.app.state.central.chatty_store
+        store.open_presence(channel_id, "ana", at=1_800_000_000.0)
+        explicit = client.get(f"/api/chatty/channels/{channel_id}/present").json()
+        for login in ("otro", "tercero"):
+            body = client.get("/api/chatty/present").json()
+            for key in ("channel_id", "mode", "live", "viewer_count", "viewers", "total"):
+                assert body[key] == explicit[key]
+            other = _channel(client, login)["id"]
+            aggregate = client.get("/api/chatty/present").json()
+            assert "mode" not in aggregate and "live" not in aggregate
+            store.remove_channel(other)
+
+
+def test_has_channels_acepta_ids_repetidos_y_comprueba_todos(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        store = client.app.state.central.chatty_store
+        a = _channel(client, "alba")["id"]
+        b = _channel(client, "bruno")["id"]
+        assert store.has_channels([a, a, b, b])
+        assert not store.has_channels([a, a, b, 999])
+        assert store.has_channels([])
+
+
+def _four_channels(client):
+    """Cuatro canales con datos intercalados y la misma cuenta en todos."""
+    store = client.app.state.central.chatty_store
+    ids = []
+    for index, name in enumerate(("alba", "bruno", "carla", "diego")):
+        channel_id = _channel(client, name)["id"]
+        ids.append(channel_id)
+        at = 1_800_000_000.0 + index
+        store.add_events([{
+            "channel_id": channel_id, "kind": "message", "at": at,
+            "user_login": "ana", "text": f"hola {name}", "dedup": f"irc:{name}",
+        }])
+        store.open_presence(channel_id, "ana", at=at)
+        store.upsert_match(
+            channel_id=channel_id, steam64="76561190000000002", viewer_login="ana",
+            player_name="Ana", name_source="steam_current", score=1.0, at=at,
+        )
+    return ids
+
+
+def test_filtro_de_canales_en_eventos_coincidencias_y_presentes(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        a, b, c, d = _four_channels(client)
+        for values, expected in (
+            ([], [d, c, b, a]),
+            ([str(b)], [b]),
+            ([str(a), str(c)], [c, a]),
+            ([f"{a}, {c}"], [c, a]),
+            ([f"{c},{a}", f"{b},{a}"], [c, b, a]),
+        ):
+            params = [("channel", value) for value in values]
+            feed = client.get("/api/chatty/events", params=params).json()
+            assert [row["channel"]["id"] for row in feed["events"]] == expected
+            assert feed["matched"] == feed["kinds"]["message"] == len(expected)
+            matches = client.get("/api/chatty/matches", params=params).json()
+            assert [row["channel"]["id"] for row in matches["matches"]] == expected
+            present = client.get("/api/chatty/present", params=params).json()
+            assert present["approximate"] and present["total"] == len(expected)
+            assert [row["channel_id"] for row in present["viewers"]] == expected[::-1]
+            logins = {a: "alba", b: "bruno", c: "carla", d: "diego"}
+            assert [row["channel_login"] for row in present["viewers"]] == [
+                logins[channel_id] for channel_id in expected[::-1]
+            ]
+
+        params = {"channel": [str(a), str(c)], "limit": 1}
+        legacy = client.get("/api/chatty/matches", params={"channel": f"{a}.0"}).json()
+        assert [row["channel"]["id"] for row in legacy["matches"]] == [a]
+        first = client.get("/api/chatty/events", params=params).json()
+        assert first["matched"] == 2 and first["events"][0]["channel"]["id"] == c
+        second = client.get("/api/chatty/events", params={**params, "before": first["next_before"]}).json()
+        assert second["next_before"] is None and second["events"][0]["channel"]["id"] == a
+        matches = client.get("/api/chatty/matches", params={**params, "steam64": "76561190000000002"}).json()
+        assert [row["channel"]["id"] for row in matches["matches"]] == [c]
+        present = client.get("/api/chatty/present", params={**params, "q": "ANA", "offset": 1}).json()
+        assert present["total"] == 2 and [row["channel_id"] for row in present["viewers"]] == [c]
+
+
+def test_cada_canal_se_valida_y_el_tope_se_aplica_antes_de_deduplicar(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        value = str(_channel(client)["id"])
+        fifty = ",".join([value] * 50)
+        for route in ("events", "download", "matches", "present"):
+            path = f"/api/chatty/{route}"
+            events = route in ("events", "download")
+            assert client.get(path, params={"channel": fifty}).status_code == 200
+            for too_many in ([value] * 51, [f"{fifty},{value}"], [fifty, value]):
+                assert client.get(path, params={"channel": too_many}).status_code == 422
+            bad = client.get(path, params={"channel": ["abc", value]})
+            assert bad.status_code == (400 if events else 422)
+            for unknown in ("999", "9" * 30):
+                missing = client.get(path, params={"channel": [f"{value},{unknown}", value]})
+                assert missing.status_code == (400 if events else 404)
+
+
+def test_filtro_rechaza_componentes_vacios_y_decimales_y_cuenta_todas_las_comas(tmp_path: Path):
+    with central_client(_central(tmp_path), principal("chatty.view")) as client:
+        value = str(_channel(client)["id"])
+        for route in ("events", "download", "present", "matches"):
+            path = f"/api/chatty/{route}"
+            bad = 400 if route in ("events", "download") else 422
+            for malformed in ("", " ", f"{value},", [value, ""], f"{value}, ,{value}", f"{value}.0,{value}"):
+                assert client.get(path, params={"channel": malformed}).status_code == bad
+            # Solo el antiguo Query(int) de matches admitía un único «1.0».
+            status = 200 if route == "matches" else bad
+            assert client.get(path, params={"channel": f"{value}.0"}).status_code == status
+            for excessive in ("," * 50, [value, "," * 49], [""] * 51):
+                assert client.get(path, params={"channel": excessive}).status_code == 422
+
+
 # -- 13. descarga ------------------------------------------------------------
+
+
+def test_descarga_multicanal_aplica_el_filtro_antes_del_tope(tmp_path: Path):
+    cfg = _central(tmp_path, chatty={"enabled": True, "download_max_rows": 3})
+    with central_client(cfg, principal("chatty.view")) as client:
+        a, b, c, _ = _four_channels(client)
+        assert client.get("/api/chatty/download").status_code == 413
+        for values, expected in (
+            ([str(a), str(c)], ["alba", "carla"]),
+            ([f"{a},{b}", str(c)], ["alba", "bruno", "carla"]),
+        ):
+            params = {"channel": values, "q": "hola"}
+            csv_file = client.get("/api/chatty/download", params={**params, "format": "csv"})
+            assert csv_file.status_code == 200
+            assert f"chatty-{len(expected)}-canales-" in csv_file.headers["content-disposition"]
+            rows = csv.DictReader(io.StringIO(csv_file.content.decode("utf-8-sig")))
+            assert [row["channel"] for row in rows] == expected
+            jsonl = client.get("/api/chatty/download", params={**params, "format": "jsonl"})
+            assert jsonl.status_code == 200
+            assert [json.loads(line)["channel"]["login"] for line in jsonl.text.splitlines()] == expected
 
 
 def test_descarga_csv_con_bom_y_escape_de_formulas(tmp_path: Path):
@@ -306,6 +472,7 @@ def test_apagado_da_503_y_canales_vacio(tmp_path: Path):
         assert channels.status_code == 200
         assert channels.json() == {"enabled": False, "channels": []}
         assert client.get("/api/chatty/events").status_code == 503
+        assert client.get("/api/chatty/present").status_code == 503
         assert client.get("/api/chatty/accounts").status_code == 503
         assert post(client, "/api/chatty/channels", {"login": "canal_demo"}).status_code == 503
 

@@ -37,6 +37,7 @@ from typing import Any, Mapping
 
 from .. import users as users_mod
 from .chat import BOT_CHANNEL, BOT_ID, BOT_NAME, mention_ids
+from .chatty import MAX_FILTER_CHANNELS
 
 logger = logging.getLogger("sgpanel.nexobot")
 
@@ -210,6 +211,14 @@ CHATTY_NESTED_LIST_MAX = 25
 #: Texto de cada evento en las herramientas de Chatty.
 CHATTY_EVENT_TEXT_CHARS = 300
 
+CHATTY_CHANNEL_FILTER = {
+    "description": f"Login del canal o hasta {MAX_FILTER_CHANNELS} logins en una lista o separados por comas",
+    "anyOf": [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}, "maxItems": MAX_FILTER_CHANNELS},
+    ],
+}
+
 #: Herramientas de Chatty (PLAN-FINAL §4.C). Solo se publican al modelo con
 #: Chatty activado, y `run_tool` exige además `chatty.view` al autor.
 CHATTY_TOOLS: list[dict[str, Any]] = [
@@ -229,13 +238,13 @@ CHATTY_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "chatty_present",
             "description": (
-                "Cuentas de Twitch con el chat conectado ahora en un canal. Es una "
+                "Cuentas de Twitch con el chat conectado ahora en uno o varios canales. Es una "
                 "lista aproximada: no son todos los que ven el directo."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "channel": {"type": "string", "description": "login del canal"},
+                    "channel": CHATTY_CHANNEL_FILTER,
                     "q": {"type": "string", "description": "filtro por login o nombre"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 },
@@ -255,7 +264,7 @@ CHATTY_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "channel": {"type": "string", "description": "login del canal"},
+                    "channel": CHATTY_CHANNEL_FILTER,
                     "q": {"type": "string", "description": "texto a buscar"},
                     "user": {"type": "string", "description": "login exacto"},
                     "kinds": {
@@ -322,7 +331,7 @@ CHATTY_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "channel": {"type": "string", "description": "login del canal"},
+                    "channel": CHATTY_CHANNEL_FILTER,
                     "steam64": {"type": "string", "description": "jugador a cruzar"},
                     "since": {"type": "string", "description": "ISO 8601 o epoch"},
                     "until": {"type": "string", "description": "ISO 8601 o epoch"},
@@ -1075,6 +1084,24 @@ class NexoBot:
             return None
         return self.central.chatty_store.channel_by_login(text)
 
+    def _chatty_channel_filter(self, value: Any) -> list[dict[str, Any]]:
+        """Las herramientas JSON filtran por login en lugar de id."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return []
+        values = value if isinstance(value, list) else [value]
+        if not all(isinstance(item, str) for item in values):
+            raise NexoBotError("channel debe contener logins de Chatty")
+        logins = [part.strip().lower() for item in values for part in item.split(",")]
+        if len(logins) > MAX_FILTER_CHANNELS:
+            raise NexoBotError(f"channel admite como máximo {MAX_FILTER_CHANNELS} valores")
+        channels = []
+        for login in dict.fromkeys(logins):
+            channel = self._chatty_channel(login)
+            if channel is None:
+                raise NexoBotError("canal de Chatty desconocido")
+            channels.append(channel)
+        return channels
+
     def _chatty_channels(self) -> dict[str, Any]:
         store = self.central.chatty_store
         service = self.central.chatty
@@ -1096,8 +1123,8 @@ class NexoBot:
         return {"approximate": True, "note": APPROX_NOTE, "channels": channels}
 
     def _chatty_present(self, args: dict[str, Any]) -> dict[str, Any]:
-        channel = self._chatty_channel(args.get("channel"))
-        if channel is None:
+        channels = self._chatty_channel_filter(args.get("channel"))
+        if not channels:
             return {"error": "canal de Chatty desconocido"}
         limit = args.get("limit")
         size = 200
@@ -1105,29 +1132,32 @@ class NexoBot:
             size = max(1, min(int(limit), 200))
         store = self.central.chatty_store
         viewers, total = store.present(
-            int(channel["id"]), q=str(args.get("q") or "").strip() or None, limit=size
+            channel_ids=[int(channel["id"]) for channel in channels],
+            q=str(args.get("q") or "").strip() or None,
+            limit=size,
         )
-        status = self.central.chatty.channel_status(int(channel["id"])) or {}
-        return {
-            "channel": channel["login"],
-            "mode": status.get("mode"),
+        result = {
             "approximate": True,
-            "live": status.get("live"),
-            "viewer_count": status.get("viewer_count"),
             "total": total,
             "viewers": viewers,
             "note": APPROX_NOTE,
         }
+        if len(channels) == 1:
+            channel = channels[0]
+            status = self.central.chatty.channel_status(int(channel["id"])) or {}
+            result.update(
+                channel=channel["login"], mode=status.get("mode"),
+                live=status.get("live"), viewer_count=status.get("viewer_count"),
+            )
+        else:
+            result["channels"] = [channel["login"] for channel in channels]
+        return result
 
     def _chatty_search(self, args: dict[str, Any]) -> dict[str, Any]:
         from .chatty import KINDS, parse_stamp
 
         store = self.central.chatty_store
-        channel = None
-        if str(args.get("channel") or "").strip():
-            channel = self._chatty_channel(args.get("channel"))
-            if channel is None:
-                return {"error": "canal de Chatty desconocido"}
+        channels = self._chatty_channel_filter(args.get("channel"))
         kinds_raw = args.get("kinds")
         kinds: list[str] | None = None
         if isinstance(kinds_raw, list) and kinds_raw:
@@ -1157,7 +1187,7 @@ class NexoBot:
         if isinstance(limit, int) and not isinstance(limit, bool):
             size = max(1, min(int(limit), 100))
         body = store.events(
-            channel_ids=[int(channel["id"])] if channel is not None else None,
+            channel_ids=[int(channel["id"]) for channel in channels] or None,
             kinds=kinds,
             q=str(args.get("q") or "").strip() or None,
             user=str(args.get("user") or "").strip().lower() or None,
@@ -1297,25 +1327,16 @@ class NexoBot:
             return {"error": "`until` tiene que ser posterior a `since`"}
         if until - since > 7 * 86400:
             return {"error": "la ventana no puede pasar de 7 días"}
-        channel = None
-        if str(args.get("channel") or "").strip():
-            channel = self._chatty_channel(args.get("channel"))
-            if channel is None:
-                return {"error": "canal de Chatty desconocido"}
+        channels = self._chatty_channel_filter(args.get("channel"))
         steam64 = str(args.get("steam64") or "").strip()
         targets = {steam64} if steam64 else set()
-        if channel is not None and channel.get("streamer_steam64"):
-            targets.add(str(channel["streamer_steam64"]))
-        if not targets:
+        targets.update(str(row["streamer_steam64"]) for row in channels if row.get("streamer_steam64"))
+        if not targets or (not steam64 and any(not row.get("streamer_steam64") for row in channels)):
             return {"error": "hace falta `steam64` o un canal con `streamer_steam64`"}
-        if channel is not None:
-            candidates = [channel]
-        else:
-            candidates = [
-                row
-                for row in store.channels(enabled_only=True)
-                if str(row.get("streamer_steam64") or "") in targets
-            ]
+        candidates = channels or [
+            row for row in store.channels(enabled_only=True)
+            if str(row.get("streamer_steam64") or "") in targets
+        ]
         deaths: list[dict[str, Any]] = []
         truncated = False
         for server in self.central.spec.servers:
@@ -1352,7 +1373,9 @@ class NexoBot:
                     }
                     for row in candidates:
                         streamer = str(row.get("streamer_steam64") or "")
-                        if channel is None and streamer != victim:
+                        # Solo se cruza cada streamer con su chat, salvo que se
+                        # haya pedido cruzar a un jugador con canales concretos.
+                        if streamer != victim and not (channels and steam64 == victim):
                             continue
                         viewers = store.viewers_at(int(row["id"]), float(at))
                         matches: list[dict[str, Any]] = []

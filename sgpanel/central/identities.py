@@ -29,6 +29,7 @@ en el acto: el cliente ya apunta su espera y la siguiente pasada la respeta.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -108,6 +109,27 @@ class CftoolsIdentities:
                 conn.close()
             for row in rows:
                 found[str(row["cftools_id"])] = dict(row)
+        return found
+
+    def ids_by_steam64(self, steam64s: Iterable[str]) -> dict[str, str]:
+        """Lectura local por lotes. Si hay varias parejas, prima la válida más reciente."""
+        ids = list(dict.fromkeys(s for s in steam64s if re.fullmatch(r"[0-9]{17}", s)))
+        found: dict[str, str] = {}
+        for chunk in _chunks(ids, _CHUNK):
+            placeholders = ", ".join("?" * len(chunk))
+            conn = audit.connect(self.db_path)
+            try:
+                rows = conn.execute(
+                    "SELECT steam64, cftools_id FROM cftools_identities "
+                    f"WHERE steam64 IN ({placeholders}) ORDER BY fetched_at DESC, cftools_id",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    cf_id = row["cftools_id"]
+                    if isinstance(cf_id, str) and CFTOOLS_ID_RE.fullmatch(cf_id.lower()):
+                        found.setdefault(row["steam64"], cf_id)
+            finally:
+                conn.close()
         return found
 
     def row_of(self, cftools_id: str) -> dict[str, Any]:

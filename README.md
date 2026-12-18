@@ -25,7 +25,9 @@ Pega el hash argon2 que imprime en `panel.toml`, sección `[auth]`, clave `passw
 ### 2. Rutas en `panel.toml`
 
 - `[server]`: `bind`, `port`, `data_dir` (ahí viven `panel.db`, el certificado y `backups/`).
-- `[dayz]`: `profile_dir` = carpeta `-profiles=` del servidor (dentro está `SimpleGroup/` y los `.ADM`); `players_db` = ruta a `storage_1/players.db` de la misión; `adm_glob`; `types_xml` = ruta (o glob) a los `types.xml` de la misión, solo para el buscador de clases de V2b (vacío = buscador desactivado).
+- En `[dayz]`, configura `players_db` con el `players.db` de la misión activa. Por ejemplo, con `instanceId = 73` usa `mpmissions/dayzOffline.chernarusplus/storage_73/players.db`. El panel y el agente leen los grupos y vehículos de `storage_73/SimpleGroup/`, incluso al rotar el guardado. Si cambias de misión o de instancia, ajusta `players_db` y reinicia el panel o el agente.
+- `profile_dir` sigue apuntando a la carpeta de `-profiles=` con `SimpleGroup/config.json`, eventos, canal de administración y registros `.ADM`. Si no hay un `players_db` dentro de una carpeta `storage_*`, se conserva la lectura antigua desde el perfil. Los instaladores admiten `-InstanceId` y asumen `1` al omitirlo.
+- `adm_glob` selecciona los registros. `types_xml` es la ruta o el patrón de los `types.xml` de la misión para el buscador de clases de V2b. Vacío lo desactiva.
 - `[rcon]`: `host`, `port`, `password` (o la variable de entorno `SGPANEL_RCON_PASSWORD`, que gana al fichero).
 - `[reset]`: `mode` = `delete` (por defecto, verificado: `DELETE FROM Players WHERE UID=?`, exige jugador fuera de RCon y última línea ADM de desconexión, con backup previo), `alive0` (`UPDATE Players SET Alive=0`, también verificado), `pending` (botón deshabilitado, la API devuelve 409) o `queued`.
 

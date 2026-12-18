@@ -419,7 +419,7 @@ class Engine:
         self.cfg = cfg
         self.events = events
         self._rcon = rcon or (lambda: ([], "RCon no disponible"))
-        self._groups = groups_reader or (lambda: groups_source.read_groups(cfg.dayz.profile_dir))
+        self._groups = groups_reader or (lambda: groups_source.read_server_groups(cfg))
         self._clock = clock or time.time
         self._lock = threading.Lock()
         self.evaluated_at: float | None = None
@@ -575,7 +575,9 @@ class Engine:
         candidates: list[Any] = []
         if gstate.source:
             candidates.append(gstate.source)
-        if self.cfg.dayz.profile_dir is not None:
+        if self.cfg.world_data_dir is not None:
+            candidates.append(self.cfg.groups_path)
+        elif self.cfg.dayz.profile_dir is not None:
             base = self.cfg.dayz.profile_dir
             candidates += [base / "SimpleGroup" / "groups.json", base / "groups.json"]
         for candidate in candidates:

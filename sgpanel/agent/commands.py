@@ -294,7 +294,7 @@ class CommandExecutor:
         self.cfg = cfg
         self._clock = clock if clock is not None else time.time
         self._groups_reader = groups_reader or (
-            lambda: groups_source.read_groups(cfg.dayz.profile_dir)
+            lambda: groups_source.read_server_groups(cfg)
         )
         self._db_path = self._resolve_db_path(cfg, db_path)
         self._results: OrderedDict[str, dict[str, Any]] = self._load_results()

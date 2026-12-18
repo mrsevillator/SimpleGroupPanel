@@ -26,7 +26,7 @@ router = APIRouter()
 @router.get("/api/bans")
 async def api_bans(request: Request, principal: Principal = Depends(require_perm("players.ban"))):
     cfg = get_config(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     try:
         result = actions.list_bans(cfg, gstate)
     except actions.ActionError as exc:
@@ -43,7 +43,7 @@ async def api_ban(
     cfg = get_config(request)
     require_csrf(request)
     body = await form_or_json(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     try:
         result = actions.ban_player(
             cfg, gstate, steam64, body.get("minutes"), body.get("reason"), actor_text(principal)

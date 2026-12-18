@@ -57,7 +57,7 @@ def minimal_health(request: Request) -> dict[str, Any]:
     sondea RCon ni abre `players.db`, igual que el `online: null` de la ficha (§8).
     """
     cfg = get_config(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     adm_state = get_panel(request).tailer.poll()
     return {
         "groups": {

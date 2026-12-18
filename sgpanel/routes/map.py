@@ -20,7 +20,7 @@ router = APIRouter()
 async def api_map(request: Request, principal: Principal = Depends(require_perm("map.view"))):
     cfg = get_config(request)
     panel = get_panel(request)
-    gstate = groups_source.read_groups(cfg.dayz.profile_dir)
+    gstate = groups_source.read_server_groups(cfg)
     adm_state = panel.tailer.poll()
     # RCon y, si falla, los conectados de `players.json` (BRIEF §2).
     online_guids = panel.online_guids()

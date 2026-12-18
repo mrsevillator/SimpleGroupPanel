@@ -336,13 +336,15 @@ def test_two_agents_dry_run_do_not_collide_and_write_world_size(tmp_path: Path):
 
     first = install("nexo-1", "dayzOffline.namalsk")
     assert first.returncode == 0, first.stdout + first.stderr
-    second = install("nexo-2", "dayzOffline.deerisle", "-WorldSize 16384")
+    second = install("nexo-2", "dayzOffline.deerisle", "-WorldSize 16384 -InstanceId 73")
     assert second.returncode == 0, second.stdout + second.stderr
 
     one = _text(tmp_path / "agents" / "SGPanel-Agent-nexo-1" / "panel.toml")
     two = _text(tmp_path / "agents" / "SGPanel-Agent-nexo-2" / "panel.toml")
     assert "world_size = 12800" in one
     assert "world_size = 16384" in two
+    assert "storage_1" in next(line for line in one.splitlines() if line.startswith("players_db"))
+    assert "storage_73" in next(line for line in two.splitlines() if line.startswith("players_db"))
     port_one = re.search(r"(?m)^port = (\d+)$", one)
     port_two = re.search(r"(?m)^port = (\d+)$", two)
     assert port_one is not None and port_two is not None

@@ -113,25 +113,8 @@ class CftoolsIdentities:
         return found
 
     def ids_by_steam64(self, steam64s: Iterable[str]) -> dict[str, str]:
-        """Lectura local por lotes. Si hay varias parejas, prima la válida más reciente."""
-        ids = list(dict.fromkeys(s for s in steam64s if re.fullmatch(r"[0-9]{17}", s)))
-        found: dict[str, str] = {}
-        for chunk in _chunks(ids, _CHUNK):
-            placeholders = ", ".join("?" * len(chunk))
-            conn = audit.connect(self.db_path)
-            try:
-                rows = conn.execute(
-                    "SELECT steam64, cftools_id FROM cftools_identities "
-                    f"WHERE steam64 IN ({placeholders}) ORDER BY fetched_at DESC, cftools_id",
-                    tuple(chunk),
-                )
-                for row in rows:
-                    cf_id = row["cftools_id"]
-                    if isinstance(cf_id, str) and CFTOOLS_ID_RE.fullmatch(cf_id.lower()):
-                        found.setdefault(row["steam64"], cf_id)
-            finally:
-                conn.close()
-        return found
+        """Alias de `by_steam64` (lo usa Chatty); misma lectura local por lotes."""
+        return self.by_steam64(steam64s)
 
     def row_of(self, cftools_id: str) -> dict[str, Any]:
         """Fila de ese `cftools_id`; `{}` si no está (nunca lanza por un id raro)."""
@@ -172,7 +155,7 @@ class CftoolsIdentities:
             for row in rows:
                 steam64 = str(row["steam64"] or "").strip()
                 cftools_id = str(row["cftools_id"] or "").strip()
-                if steam64 and CFTOOLS_ID_RE.fullmatch(cftools_id):
+                if steam64 and CFTOOLS_ID_RE.fullmatch(cftools_id.lower()):
                     found.setdefault(steam64, cftools_id)
         return found
 

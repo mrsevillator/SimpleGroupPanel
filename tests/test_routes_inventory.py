@@ -260,7 +260,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 118
+    assert len(actual) == len(CENTRAL_ROUTES) == 120
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

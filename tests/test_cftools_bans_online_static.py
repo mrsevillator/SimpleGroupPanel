@@ -36,13 +36,14 @@ function element(id) {
   if (!nodes.has(id)) nodes.set(id, {
     hidden: true, innerHTML: "", classList: { toggle() {} },
     contains: () => false, matches: () => false, closest: element,
+    querySelector: element, querySelectorAll: () => [],
     addEventListener() {}, before() {}, setAttribute() {}, removeAttribute() {},
   });
   return nodes.get(id);
 }
 class Observer { observe() {} disconnect() {} }
 const ctx = vm.createContext({
-  assert, pending, AbortController, FormData: class {}, window: { scrollTo() {} },
+  assert, pending, AbortController, FormData: class {}, window: { scrollTo() {}, addEventListener() {} },
   tick: () => new Promise(resolve => setImmediate(resolve)),
   document: { querySelector: element, querySelectorAll: () => [], addEventListener() {}, cookie:"" },
   matchMedia: () => ({matches:false, addEventListener() {}}),

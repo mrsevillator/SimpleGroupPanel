@@ -3,7 +3,9 @@
 Cuando un jugador **conectado** del servidor tiene un nick (actual o pasado, de
 Steam, DayZ o CFTools) que se parece al de una cuenta **presente en el chat** de
 un canal seguido, se abre la incidencia `stream_sniping_suspect` (severidad
-`warning`) en el servidor donde juega ese jugador.
+`warning`) en el servidor donde juega ese jugador. Solo si ese servidor es el
+mismo en el que está conectado el streamer (su Steam64 del canal): sin Steam64
+o con el streamer desconectado no hay aviso.
 
 **Es un indicio, no una prueba.** Solo pilla al sniper descuidado: quien mire sin
 sesión iniciada o con otra cuenta es invisible. De ahí la severidad `warning`,
@@ -500,10 +502,18 @@ def evaluate_alert(
         ]
         if not viewers:
             continue
+        # Solo cuenta quien juega en el mismo servidor que el streamer: un
+        # espectador que se parece a un jugador de otro servidor no puede
+        # sniparle (petición del dueño, 18-12-2026). Sin Steam64 del streamer o
+        # con el streamer desconectado no se sabe dónde juega: no hay aviso.
+        streamer = str(channel["streamer_steam64"] or "").strip()
+        streamer_server = candidates.get(streamer, "") if streamer else ""
+        if not streamer_server:
+            continue
         players = {
             steam64: server_id
             for steam64, server_id in candidates.items()
-            if steam64 != str(channel["streamer_steam64"])
+            if steam64 != streamer and server_id == streamer_server
         }
         if not players:
             continue

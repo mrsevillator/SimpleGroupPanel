@@ -19,6 +19,7 @@ from .central_helpers import (
     PLAYER,
     T0,
     TOKEN_A,
+    TOKEN_B,
     central_client,
     make_central_config,
     online_player,
@@ -29,10 +30,15 @@ from .chatty_helpers import Clock
 
 RULE = "stream_sniping_suspect"
 
+#: El streamer del canal de demo: juega en nexo-1, como el sospechoso.
+STREAMER = "76561190000000077"
+
 
 def _send_snapshot(
     client, players, *, now: float, server_id: str = "nexo-1", token: str = TOKEN_A
 ) -> None:
+    if server_id == "nexo-1" and not any(p.get("steam64") == STREAMER for p in players):
+        players = [*players, online_player(STREAMER, name="ElStreamer")]
     body = snapshot_payload(server_id, players=players, sent_at=now)
     response = client.post(
         "/agent/v1/snapshot", json=body, headers={"Authorization": f"Bearer {token}"}
@@ -66,6 +72,8 @@ def env(tmp_path: Path, *, players=None, chatty: dict | None = None):
             now=clock(),
         )
         channel = central.chatty_store.add_channel(login="canal_demo")
+        central.chatty_store.set_streamer_steam64(int(channel["id"]), STREAMER)
+        channel = {**channel, "streamer_steam64": STREAMER}
         yield client, central, cfg, channel, clock
 
 
@@ -147,7 +155,11 @@ def test_nombre_de_cftools(tmp_path: Path):
 
 def _replace_photo(central, name: str, now: float) -> None:
     central.store.apply_snapshot(
-        snapshot_payload("nexo-1", players=[online_player(PLAYER, name=name)], sent_at=now)
+        snapshot_payload(
+            "nexo-1",
+            players=[online_player(PLAYER, name=name), online_player(STREAMER, name="ElStreamer")],
+            sent_at=now,
+        )
     )
 
 
@@ -181,8 +193,8 @@ def test_exclusiones_no_abren_incidencia(tmp_path: Path):
         central.evaluate_incidents(clock() + 3)
         assert _incidents(cfg) == []
 
-        # Al quitar el streamer del canal vuelve a coincidir.
-        store.set_streamer_steam64(channel_id, "")
+        # Con el streamer de verdad (conectado en el mismo servidor) vuelve a coincidir.
+        store.set_streamer_steam64(channel_id, STREAMER)
         central.evaluate_incidents(clock() + 4)
         assert len(_incidents(cfg)) == 1
 
@@ -463,3 +475,65 @@ def test_anadir_un_jugador_despues_de_buscar_no_usa_cotas_viejas():
     matcher.add("76561190000000999", "abcdefghijklmnoq", "abcdefghijklmnoq", "steam_current")
     hits = matcher.best("abcdefghijklmnop")
     assert [entry[1] for _score, entry in hits] == ["abcdefghijklmnoq"]
+
+
+# -- solo en el mismo servidor que el streamer (18-12-2026) -------------------
+
+
+def test_sospechoso_en_otro_servidor_no_avisa(tmp_path: Path):
+    """El parecido existe, pero el jugador está en nexo-2 y el streamer en nexo-1."""
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-2",
+            token=TOKEN_B,
+        )
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+
+
+def test_mismo_servidor_que_el_streamer_si_avisa(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="Sn1per Joe")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        found = _incidents(cfg)
+        assert len(found) == 1
+        assert found[0]["server_id"] == "nexo-1"
+
+
+def test_streamer_desconectado_no_avisa(tmp_path: Path):
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        # Foto de nexo-1 sin el streamer (se manda a mano, sin el relleno de `_send_snapshot`).
+        body = snapshot_payload(
+            "nexo-1", players=[online_player(PLAYER, name="Sn1per Joe")], sent_at=clock()
+        )
+        response = client.post(
+            "/agent/v1/snapshot", json=body, headers={"Authorization": f"Bearer {TOKEN_A}"}
+        )
+        assert response.status_code == 200, response.text
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+
+
+def test_canal_sin_steam64_del_streamer_no_avisa(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="Sn1per Joe")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        central.chatty_store.set_streamer_steam64(int(channel["id"]), "")
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []

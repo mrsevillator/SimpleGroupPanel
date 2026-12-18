@@ -58,12 +58,14 @@
     enabled: null,
     capabilities: {},
     maxChannels: 0,
+    maxFilterChannels: 50,
     channels: [],
+    filters: { present: new Set(), feed: new Set(), matches: new Set() },
+    openPicker: null,
     accounts: [],
     accountsEnabled: null,
     missingEnv: [],
     accountError: "",
-    selected: null,
     present: null,
     presentSeq: 0,
     feed: null,
@@ -71,6 +73,7 @@
     feedSeq: 0,
     period: "60",
     matches: [],
+    matchesSeq: 0,
     flow: null,
     flowTimer: 0,
     searchTimer: 0,
@@ -142,10 +145,6 @@
 
   function channelById(id) {
     return state.channels.find((channel) => String(channel.id) === String(id)) || null;
-  }
-
-  function selectedChannel() {
-    return channelById(state.selected) || state.channels[0] || null;
   }
 
   function canManage() {
@@ -294,21 +293,134 @@
   }
 
   function renderChannelPickers() {
-    const options = state.channels
-      .map((channel) => `<option value="${esc(channel.id)}">${esc(channel.display_name || channel.login)}</option>`)
-      .join("");
-    const present = node("chatty-present-channel");
-    if (present) {
-      const current = String(state.selected ?? state.channels[0]?.id ?? "");
-      put(present, options);
-      if (current) present.value = current;
+    const available = new Set(state.channels.map((channel) => String(channel.id)));
+    for (const [name, selected] of Object.entries(state.filters)) {
+      for (const id of selected) {
+        if (available.has(id)) continue;
+        selected.delete(id);
+        if (name === "feed") state.feed = null;
+      }
+      const options = node(`chatty-${name}-options`);
+      // put conserva los nodos y el foco durante el sondeo si la lista no cambió.
+      const search = available.size > 10
+        ? '<input type="search" aria-label="Buscar canal" placeholder="Buscar canal" autocomplete="off">'
+        : "";
+      const labels = state.channels.map((channel) =>
+        `<label data-login="${esc(channel.login)}"><input type="checkbox" id="chatty-${name}-option-${esc(channel.id)}" value="${esc(channel.id)}">${esc(channel.display_name || channel.login)}</label>`
+      ).join("");
+      put(options, `<div class="chatty-options-bar">
+          <button type="button" class="button small" data-all>Mostrar todos</button>
+          <span class="meta" aria-live="polite"></span>
+        </div>
+        ${search}<div class="chatty-options-list">${labels}<p class="meta" hidden>Sin resultados.</p></div>`);
+      syncChannelPicker(name);
     }
-    const feed = node("chatty-feed-channel");
-    if (feed) {
-      const current = feed.value;
-      put(feed, '<option value="">Todos los canales</option>' + options);
-      feed.value = state.channels.some((channel) => String(channel.id) === current) ? current : "";
+    if (!available.size) showPicker(null);
+  }
+
+  function syncChannelPicker(name) {
+    const selected = state.filters[name];
+    const button = node(`chatty-${name}-channel`);
+    const options = node(`chatty-${name}-options`);
+    const names = state.channels.filter((c) => selected.has(String(c.id))).map((c) => c.display_name || c.login);
+    const summary = names.length > 1 ? count(names.length) + " canales" : names[0] || "Todos";
+    button.textContent = "Canales: " + summary;
+    button.title = names.join(", ") || "Todos los canales";
+    button.disabled = !state.channels.length;
+    options.querySelector("[data-all]").disabled = !selected.size;
+    const counter = options.querySelector("[aria-live]");
+    let text = selected.size === 1 ? "1 marcado" : selected.size + " marcados";
+    if (state.channels.length > state.maxFilterChannels) text = `${selected.size} / ${state.maxFilterChannels} marcados`;
+    else if (!selected.size) text = "Sin filtro";
+    if (counter.textContent !== text) counter.textContent = text;
+    for (const input of options.querySelectorAll('input[type="checkbox"]')) {
+      input.checked = selected.has(input.value);
+      input.disabled = !input.checked && selected.size >= state.maxFilterChannels;
     }
+  }
+
+  function positionPicker() {
+    const name = state.openPicker;
+    if (!name) return;
+    const button = node(`chatty-${name}-channel`).getBoundingClientRect();
+    const options = node(`chatty-${name}-options`);
+    const top = Math.max(0, document.querySelector(".topbar").getBoundingClientRect().bottom);
+    const bottom = Math.min(window.innerHeight, document.querySelector(".statusline").getBoundingClientRect().top);
+    if (button.bottom <= top || button.top >= bottom) return showPicker(null);
+    const above = button.top - top;
+    const below = bottom - button.bottom;
+    options.dataset.above = String(above > below);
+    // Cuatro píxeles de separación a cada lado, también al mover la página.
+    options.style.maxHeight = Math.min(320, Math.max(above, below) - 8) + "px";
+  }
+
+  function showPicker(name) {
+    if (state.openPicker) {
+      node(`chatty-${state.openPicker}-options`).hidden = true;
+      node(`chatty-${state.openPicker}-channel`).setAttribute("aria-expanded", "false");
+    }
+    state.openPicker = name;
+    if (name) {
+      const button = node(`chatty-${name}-channel`);
+      const options = node(`chatty-${name}-options`);
+      options.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+      positionPicker();
+    }
+  }
+
+  function setupChannelPicker(name, reload) {
+    const selected = state.filters[name];
+    const button = node(`chatty-${name}-channel`);
+    const options = node(`chatty-${name}-options`);
+    const seqKey = name + "Seq";
+    let timer = 0;
+    function changed() {
+      syncChannelPicker(name);
+      // Invalida ya la respuesta anterior, pero agrupa casillas consecutivas
+      // en una sola consulta. Otra carga o stop() también invalidan el timer.
+      const seq = ++state[seqKey];
+      if (name === "feed") {
+        state.feed = null;
+        disableDownloads();
+        node("chatty-feed-more").disabled = true;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (seq === state[seqKey]) reload();
+      }, 200);
+    }
+    button.addEventListener("click", () => showPicker(state.openPicker === name ? null : name));
+    options.addEventListener("input", (event) => {
+      if (event.target.type !== "search") return;
+      const q = event.target.value.trim().toLowerCase();
+      for (const label of options.querySelectorAll("label")) {
+        label.hidden = !label.dataset.login.includes(q) && !label.textContent.toLowerCase().includes(q);
+      }
+      options.querySelector("p").hidden = !!options.querySelector("label:not([hidden])");
+    });
+    options.addEventListener("keydown", (event) => {
+      if (event.target.type === "search" && event.key === "Enter") event.preventDefault();
+    });
+    options.addEventListener("change", (event) => {
+      const input = event.target;
+      if (input.type !== "checkbox") return;
+      if (input.checked) selected.add(input.value);
+      else selected.delete(input.value);
+      changed();
+    });
+    options.addEventListener("click", (event) => {
+      if (!event.target.closest("[data-all]") || !selected.size) return;
+      selected.clear();
+      button.focus({ preventScroll: true });
+      changed();
+    });
+  }
+
+  function channelParams(name) {
+    const params = new URLSearchParams();
+    for (const id of state.filters[name]) params.append("channel", id);
+    return params;
   }
 
   async function addChannel(event) {
@@ -325,9 +437,7 @@
     const button = event.target.querySelector('button[type="submit"]');
     if (button) button.disabled = true;
     try {
-      const data = await call("/api/chatty/channels", "POST", payload);
-      const channel = data?.channel;
-      if (channel?.id != null) state.selected = channel.id;
+      await call("/api/chatty/channels", "POST", payload);
       if (login) login.value = "";
       if (steam) steam.value = "";
       if (account) account.value = "";
@@ -530,18 +640,21 @@
     return parts.join(" · ");
   }
 
-  function renderPresent(data, channel) {
+  function renderPresent(data) {
     const body = node("chatty-present-body");
     const meta = node("chatty-present-meta");
+    const channel = channelById(data.channel_id);
+    const viewers = Array.isArray(data.viewers) ? data.viewers : [];
     if (meta) {
-      put(meta, modeBadge(data.mode || channel?.status?.mode) + " " + liveBadge(data.live ?? channel?.status?.live));
+      const total = viewers.length < data.total ? count(viewers.length) + " de " + count(data.total) : count(data.total);
+      const status = data.channel_id != null ? modeBadge(data.mode || channel?.status?.mode) + " " + liveBadge(data.live ?? channel?.status?.live) : "";
+      put(meta, total + (data.total === 1 ? " presencia " : " presencias ") + status);
     }
     const note = node("chatty-present-note");
     if (note) note.textContent = "Lista aproximada: cuentas de Twitch con el chat conectado. Quien mira sin iniciar sesión o con el chat cerrado no aparece. Una coincidencia de nick no prueba nada. Se refresca cada 15 s mientras la vista está abierta.";
     if (!body) return;
-    const viewers = Array.isArray(data.viewers) ? data.viewers : [];
     if (!viewers.length) {
-      put(body, empty(5, `Sin cuentas con el chat conectado en este momento (${presentNote(data, channel) || "sin datos"}).`));
+      put(body, empty(6, `Sin cuentas con el chat conectado en este momento (${presentNote(data, channel) || "sin datos"}).`));
       return;
     }
     const rows = viewers.map((viewer) => {
@@ -555,6 +668,7 @@
         .join(" ");
       return `<tr>
         <td class="mono">${esc(viewer.login)}${name}</td>
+        <td class="mono">${esc(viewer.channel_login || channelById(viewer.channel_id)?.login || "—")}</td>
         <td class="mono">${viewer.since ? stamp(viewer.since) : "—"}</td>
         <td class="mono">${viewer.last_seen ? stamp(viewer.last_seen) : "—"}</td>
         <td>${sources || "—"}</td>
@@ -566,34 +680,30 @@
 
   function renderPresentError(message) {
     const body = node("chatty-present-body");
-    if (body) put(body, empty(5, message, true));
+    put(node("chatty-present-meta"), "");
+    if (body) put(body, empty(6, message, true));
   }
 
   async function loadPresent() {
-    const channel = selectedChannel();
-    if (!channel) {
+    const seq = ++state.presentSeq;
+    if (!state.channels.length) {
       state.present = null;
+      put(node("chatty-present-meta"), "");
       const body = node("chatty-present-body");
-      if (body) put(body, empty(5, "Sigue un canal para ver quién está en su chat."));
+      if (body) put(body, empty(6, "Sigue un canal para ver quién está en su chat."));
       return;
     }
-    state.selected = channel.id;
-    // Cada carga lleva su número y se pinta solo si sigue siendo la última y el
-    // canal seleccionado no ha cambiado: sin esto, una respuesta lenta del
-    // canal 1 se pintaba con el canal 2 en el selector (REVIEW-R2, sonda e).
-    const seq = ++state.presentSeq;
-    const channelId = String(channel.id);
-    const current = () => seq === state.presentSeq && String(state.selected) === channelId;
     try {
-      const params = new URLSearchParams({ limit: "500" });
+      const params = channelParams("present");
+      params.set("limit", "500");
       const q = (node("chatty-present-search")?.value || "").trim();
       if (q) params.set("q", q.slice(0, 100));
-      const data = await call(`/api/chatty/channels/${encodeURIComponent(channel.id)}/present?` + params);
-      if (!current()) return;
+      const data = await call("/api/chatty/present?" + params);
+      if (seq !== state.presentSeq) return;
       state.present = data;
-      renderPresent(data || {}, channel);
+      renderPresent(data || {});
     } catch (error) {
-      if (!current()) return;
+      if (seq !== state.presentSeq) return;
       renderPresentError(error.status === 404 ? "Ese canal ya no se sigue." : error.message);
     }
   }
@@ -632,11 +742,9 @@
   }
 
   function feedParams() {
-    const params = new URLSearchParams();
+    const params = channelParams("feed");
     const q = (node("chatty-feed-search")?.value || "").trim();
     if (q) params.set("q", q.slice(0, 100));
-    const channel = node("chatty-feed-channel")?.value || "";
-    if (channel) params.set("channel", channel);
     const kinds = checkedKinds();
     if (kinds.length && kinds.length < KINDS.length) params.set("kinds", kinds.join(","));
     const minutes = Number(state.period || 0);
@@ -663,16 +771,13 @@
     // El enlace sale de la **misma** consulta que las filas (la guardada en la
     // página), no del formulario: cambiar el filtro a mitad de carga no puede
     // dejar el feed con una búsqueda y la descarga con otra.
-    const base = "/api/chatty/download?" + (query || feedParams().toString());
-    const csv = node("chatty-download-csv");
-    const jsonl = node("chatty-download-jsonl");
-    if (csv) {
-      csv.removeAttribute("aria-disabled");
-      csv.href = base + "&format=csv";
-    }
-    if (jsonl) {
-      jsonl.removeAttribute("aria-disabled");
-      jsonl.href = base + "&format=jsonl";
+    const params = new URLSearchParams(query);
+    for (const format of ["csv", "jsonl"]) {
+      const link = node("chatty-download-" + format);
+      if (!link) continue;
+      params.set("format", format);
+      link.removeAttribute("aria-disabled");
+      link.href = "/api/chatty/download?" + params;
     }
   }
 
@@ -750,7 +855,7 @@
         next: null,
         loaded: 0,
         matched: 0,
-        query: "",
+        query: null,
         error: "Selecciona al menos un tipo de evento.",
       };
       disableDownloads();
@@ -760,17 +865,15 @@
     // Cada búsqueda lleva su número: si el filtro cambia mientras una carga
     // está en vuelo, esa carga queda invalidada y no pinta nada.
     const seq = ++state.feedSeq;
-    const page = reset || !state.feed
-      ? { rows: [], next: null, loaded: 0, matched: 0, query: "", error: "" }
+    // La cadena vacía es la consulta válida «Todo». El cursor y el límite
+    // solo se añaden a la petición, nunca a la consulta guardada.
+    const page = reset || state.feed?.query == null
+      ? { rows: [], next: null, loaded: 0, matched: 0, query: feedParams().toString(), error: "" }
       : state.feed;
-    const params = new URLSearchParams(reset || !page.query ? feedParams().toString() : page.query);
+    const params = new URLSearchParams(page.query);
     params.set("limit", "200");
-    if (!reset && page.next) {
-      params.set("before", page.next);
-    } else {
-      params.delete("before");
-    }
-    page.query = feedParamsForDownload(params);
+    if (page.next) params.set("before", page.next);
+    if (reset) disableDownloads();
     state.feed = page;
     state.feedBusy = true;
     page.error = "";
@@ -797,17 +900,22 @@
     }
   }
 
-  // La consulta de la página sin el cursor de paginación ni el `limit` de las
-  // filas: es la que identifica «esta búsqueda» para la descarga y para «cargar
-  // más». El servidor ignora `limit` en la descarga, es un nit quitarlo.
-  function feedParamsForDownload(params) {
-    const copy = new URLSearchParams(params.toString());
-    copy.delete("before");
-    copy.delete("limit");
-    return copy.toString();
-  }
-
   // -- coincidencias recientes (PLAN-BASE §5) ------------------------------
+
+  function matchPlayer(match) {
+    const name = esc(match.player_name || "—");
+    const links = [];
+    function profile(service, url) {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer" aria-label="${service} de ${name} (nueva pestaña)" data-focus="chatty-${esc(match.id)}-${service}">${service}</a>`;
+    }
+    if (typeof match.steam64 === "string" && /^[0-9]{17}$/.test(match.steam64)) {
+      links.push(profile("Steam", "https://steamcommunity.com/profiles/" + match.steam64));
+    }
+    if (typeof match.cftools_id === "string" && /^[0-9a-f]{24}$/i.test(match.cftools_id)) {
+      links.push(profile("CFTools", "https://app.cftools.cloud/profile/" + match.cftools_id));
+    }
+    return links.length ? `${name}<span class="chatty-profiles">${links.join("")}</span>` : name;
+  }
 
   function renderMatches() {
     const body = node("chatty-matches-body");
@@ -825,7 +933,7 @@
       return `<tr>
         <td class="mono">${esc(channel)}</td>
         <td class="mono">${esc(match.viewer_login || "—")}</td>
-        <td>${esc(match.player_name || "—")}</td>
+        <td>${matchPlayer(match)}</td>
         <td>${esc(source)}</td>
         <td>${esc(scoreLabel(match))}</td>
         <td class="mono">${esc(match.server_id || "—")}</td>
@@ -836,13 +944,17 @@
     put(body, rows);
   }
 
-  async function loadMatches(seq) {
+  async function loadMatches() {
+    const seq = ++state.matchesSeq;
     try {
-      const data = await call("/api/chatty/matches?limit=50");
-      if (seq !== state.seq && seq !== -1) return;
+      const params = channelParams("matches");
+      params.set("limit", "50");
+      const data = await call("/api/chatty/matches?" + params);
+      if (seq !== state.matchesSeq) return;
       state.matches = Array.isArray(data?.matches) ? data.matches : [];
       renderMatches();
     } catch (error) {
+      if (seq !== state.matchesSeq) return;
       const body = node("chatty-matches-body");
       if (body) put(body, empty(8, error.message, true));
     }
@@ -861,14 +973,15 @@
       state.enabled = data?.enabled !== false;
       state.capabilities = data?.capabilities && typeof data.capabilities === "object" ? data.capabilities : {};
       state.maxChannels = Number(data?.max_channels) || 0;
+      state.maxFilterChannels = Number(data?.max_filter_channels) || 50;
       state.channels = Array.isArray(data?.channels) ? data.channels : [];
-      if (state.selected == null || !channelById(state.selected)) state.selected = state.channels[0]?.id ?? null;
       if (!state.enabled) {
         showStatus("Chatty no está activado en panel.toml. La vista no captura nada hasta que se active.");
       } else {
         showStatus("");
       }
       if (canManage()) await loadAccounts(seq);
+      if (seq !== state.seq) return;
       renderChannels();
       renderAccounts();
       if (!state.enabled) {
@@ -878,7 +991,8 @@
         renderFeed();
         return;
       }
-      await Promise.all([loadPresent(), loadMatches(seq)]);
+      await Promise.all([loadPresent(), loadMatches()]);
+      if (seq !== state.seq) return;
       if (!state.feed) {
         injectKinds();
         await loadFeed(true);
@@ -960,13 +1074,23 @@
     }
     const connect = node("chatty-connect");
     if (connect) connect.addEventListener("click", connectAccount);
-    const presentChannel = node("chatty-present-channel");
-    if (presentChannel) {
-      presentChannel.addEventListener("change", () => {
-        state.selected = presentChannel.value;
-        loadPresent();
-      });
-    }
+    setupChannelPicker("present", loadPresent);
+    setupChannelPicker("feed", () => loadFeed(true));
+    setupChannelPicker("matches", loadMatches);
+    window.addEventListener("scroll", positionPicker, { passive: true });
+    window.addEventListener("resize", positionPicker);
+    const closeOutside = (event) => {
+      if (state.openPicker && !node(`chatty-${state.openPicker}-channel`).parentElement.contains(event.target)) showPicker(null);
+    };
+    document.addEventListener("click", closeOutside);
+    document.addEventListener("focusin", closeOutside);
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !state.openPicker) return;
+      event.preventDefault();
+      const button = node(`chatty-${state.openPicker}-channel`);
+      showPicker(null);
+      button.focus();
+    });
     const presentSearch = node("chatty-present-search");
     if (presentSearch) presentSearch.addEventListener("input", onPresentInput);
     const feedForm = node("chatty-feed-form");
@@ -983,7 +1107,7 @@
       });
       feedForm.addEventListener("change", (event) => {
         const target = event.target;
-        if (target.id === "chatty-feed-channel" || target.id === "chatty-feed-suspects" || target.dataset.kind) {
+        if (target.id === "chatty-feed-suspects" || target.dataset.kind) {
           loadFeed(true);
         }
       });
@@ -1006,12 +1130,15 @@
   }
 
   function stop() {
+    showPicker(null);
     state.open = false;
     clearInterval(state.presentTimer);
     state.presentTimer = 0;
     clearTimeout(state.searchTimer);
     state.searchTimer = 0;
     state.seq++;
+    state.matchesSeq++;
+    if (state.feedBusy) state.feed = null;
     state.feedSeq++;
     state.presentSeq++;
     state.feedBusy = false;

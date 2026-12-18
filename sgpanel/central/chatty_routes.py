@@ -22,23 +22,27 @@ import csv
 import io
 import json
 import re
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from .. import audit
 from ..config import STEAM64_RE
 from ..deps import Principal, form_or_json, get_config, now, require_csrf, require_perm
 from ..routes.orders import actor_text
-from .chatty import KINDS, MAX_EVENT_PAGE, MAX_EVENT_QUERY, ChattyError, parse_stamp
+from .chatty import KINDS, MAX_EVENT_PAGE, MAX_EVENT_QUERY, MAX_FILTER_CHANNELS, ChattyError, parse_stamp
 from .chatty_twitch import TwitchError
 
 router = APIRouter()
 
 VIEW_PERM = "chatty.view"
 MANAGE_PERM = "chatty.manage"
+
+# Misma validación de enteros que el antiguo Query(int) de coincidencias.
+_CHANNEL_ID = TypeAdapter(int)
 
 #: Login de Twitch: `[A-Za-z0-9_]` de 3 a 25 (margen sobre los 4-25 de Twitch).
 LOGIN_RE = re.compile(r"^[A-Za-z0-9_]{3,25}$")
@@ -110,6 +114,7 @@ def _channels_body(request: Request) -> dict[str, Any]:
         "enabled": True,
         "capabilities": _accounts(request).capabilities(),
         "max_channels": int(_service(request).config.max_channels),
+        "max_filter_channels": MAX_FILTER_CHANNELS,
         "notice": getattr(service, "_notice", ""),
         "channels": channels,
     }
@@ -361,6 +366,30 @@ async def api_chatty_remove_channel(
     return JSONResponse({"ok": True})
 
 
+def _parse_channels(
+    request: Request, channel: list[str] | None, *, source: Literal["events", "present", "matches"]
+) -> tuple[list[int], JSONResponse | None]:
+    """Admite parámetros repetidos y comas. Conserva los errores de cada ruta."""
+    items = [part.strip() for value in channel or [] for part in value.split(",")]
+    if len(items) > MAX_FILTER_CHANNELS:
+        return [], _error(f"channel admite como máximo {MAX_FILTER_CHANNELS} valores", 422)
+    events = source == "events"
+    try:
+        if source == "matches" and len(items) == 1:
+            # Compatibilidad con el parámetro escalar anterior (p. ej. «1.0»).
+            values = [_CHANNEL_ID.validate_python(items[0])]
+        else:
+            if not all(item.isascii() and item.isdecimal() for item in items):
+                raise ValueError
+            values = [int(item) for item in items]
+    except ValueError:
+        return [], _error("channel debe ser un id numérico", 400 if events else 422)
+    ids = list(dict.fromkeys(values))
+    if any(i < 1 or i > 2**63 - 1 for i in ids) or not _store(request).has_channels(ids):
+        return [], _error("canal desconocido", 400 if events else 404)
+    return ids, None
+
+
 # -- presencia ---------------------------------------------------------------
 
 
@@ -378,18 +407,49 @@ async def api_chatty_present(
         return _disabled()
     if _store(request).channel(channel_id) is None:
         return _error("canal desconocido", 404)
+    return _present_page(request, [channel_id], q, limit, offset)
+
+
+@router.get("/api/chatty/present")
+async def api_chatty_present_channels(
+    request: Request,
+    channel: list[str] | None = Query(None),
+    q: str | None = Query(None),
+    limit: int = Query(500),
+    offset: int = Query(0),
+    principal: Principal = Depends(require_perm(VIEW_PERM)),
+) -> JSONResponse:
+    """Presentes de los canales elegidos, con un único límite para la página."""
+    if not _enabled(request):
+        return _disabled()
+    ids, error = _parse_channels(request, channel, source="present")
+    if error is not None:
+        return error
+    return _present_page(request, ids, q, limit, offset)
+
+
+def _present_page(
+    request: Request, ids: list[int], q: str | None, limit: int, offset: int
+) -> JSONResponse:
     needle = str(q or "").strip()
     if len(needle) > MAX_EVENT_QUERY:
         return _error(f"q no puede pasar de {MAX_EVENT_QUERY} caracteres")
     if limit < 0 or offset < 0:
         return _error("limit y offset no pueden ser negativos")
-    body = _service(request).present_body(
-        channel_id,
-        q=needle or None,
-        limit=min(int(limit), 1000),
-        offset=int(offset),
+    limit = min(limit, 1000)
+    single = ids[0] if len(ids) == 1 else None
+    if not ids:
+        single = _store(request).only_enabled_channel_id()
+    if single is not None:
+        return JSONResponse(
+            _service(request).present_body(single, q=needle or None, limit=limit, offset=offset)
+        )
+    viewers, total = _store(request).present(
+        channel_ids=ids, q=needle or None, limit=limit, offset=offset
     )
-    return JSONResponse(body)
+    return JSONResponse(
+        {"approximate": True, "as_of": now(request), "total": total, "viewers": viewers}
+    )
 
 
 # -- eventos -----------------------------------------------------------------
@@ -398,7 +458,7 @@ async def api_chatty_present(
 def _parse_filters(
     request: Request,
     *,
-    channel: str | None,
+    channel: list[str] | None,
     kinds: str | None,
     q: str | None,
     user: str | None,
@@ -407,20 +467,9 @@ def _parse_filters(
     suspects: str | None,
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     """Filtros comunes de eventos y descarga; `(filtros, error)`."""
-    store = _store(request)
-    channel_ids: list[int] = []
-    raw_channels = str(channel or "").strip()
-    if raw_channels:
-        for part in raw_channels.split(","):
-            item = part.strip()
-            if not item:
-                continue
-            if not item.isdigit():
-                return None, _error("channel debe ser un id numérico")
-            channel_ids.append(int(item))
-        for channel_id in channel_ids:
-            if store.channel(channel_id) is None:
-                return None, _error("canal desconocido")
+    channel_ids, error = _parse_channels(request, channel, source="events")
+    if error is not None:
+        return None, error
     selected_kinds = [item.strip().lower() for item in str(kinds or "").split(",") if item.strip()]
     unknown = [item for item in selected_kinds if item not in KINDS]
     if unknown:
@@ -455,7 +504,7 @@ def _parse_filters(
 @router.get("/api/chatty/events")
 async def api_chatty_events(
     request: Request,
-    channel: str | None = Query(None),
+    channel: list[str] | None = Query(None),
     kinds: str | None = Query(None),
     q: str | None = Query(None),
     user: str | None = Query(None),
@@ -539,7 +588,7 @@ def _download_name(channel_login: str, filters: dict[str, Any], extension: str) 
 @router.get("/api/chatty/download")
 async def api_chatty_download(
     request: Request,
-    channel: str | None = Query(None),
+    channel: list[str] | None = Query(None),
     kinds: str | None = Query(None),
     q: str | None = Query(None),
     user: str | None = Query(None),
@@ -584,11 +633,14 @@ async def api_chatty_download(
             413,
         )
     logins = {int(item["id"]): str(item["login"]) for item in store.channels()}
-    single = ""
-    if filters["channel_ids"] and len(filters["channel_ids"]) == 1:
-        single = logins.get(int(filters["channel_ids"][0]), "")
+    ids = filters["channel_ids"] or []
+    selection = ""
+    if len(ids) == 1:
+        selection = logins.get(ids[0], "")
+    elif ids:
+        selection = f"{len(ids)}-canales"
     extension = "csv" if shape == "csv" else "jsonl"
-    filename = _download_name(single, filters, extension)
+    filename = _download_name(selection, filters, extension)
     media = (
         "text/csv; charset=utf-8" if shape == "csv" else "application/x-ndjson"
     )
@@ -704,7 +756,7 @@ def _jsonl_stream(rows: Iterable[dict[str, Any]]) -> Iterator[str]:
 @router.get("/api/chatty/matches")
 async def api_chatty_matches(
     request: Request,
-    channel: int | None = Query(None),
+    channel: list[str] | None = Query(None),
     steam64: str | None = Query(None),
     since: str | None = Query(None),
     limit: int = Query(500),
@@ -713,8 +765,9 @@ async def api_chatty_matches(
     """Coincidencias aproximadas registradas (con su incidencia, si la hay)."""
     if not _enabled(request):
         return _disabled()
-    if channel is not None and _store(request).channel(int(channel)) is None:
-        return _error("canal desconocido", 404)
+    channel_ids, error = _parse_channels(request, channel, source="matches")
+    if error is not None:
+        return error
     exact = str(steam64 or "").strip()
     if exact and not STEAM64_RE.fullmatch(exact):
         return _error("steam64 inválido")
@@ -727,11 +780,16 @@ async def api_chatty_matches(
     if limit < 0:
         return _error("limit no puede ser negativo")
     items = _store(request).matches(
-        channel_id=channel,
+        channel_ids=channel_ids,
         steam64=exact or None,
         since=moment,
         limit=min(int(limit), 1000),
     )
+    profiles = await run_in_threadpool(
+        _central(request).identities.ids_by_steam64, [row["steam64"] for row in items]
+    )
+    for row in items:
+        row["cftools_id"] = profiles.get(row["steam64"])
     return JSONResponse({"matches": items})
 
 

@@ -125,6 +125,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/chatty/download"),
     ("GET", "/api/chatty/events"),
     ("GET", "/api/chatty/matches"),
+    ("GET", "/api/chatty/present"),
     ("GET", "/api/icons"),
     ("GET", "/api/icons/{classname}.png"),
     ("GET", "/api/incidents"),

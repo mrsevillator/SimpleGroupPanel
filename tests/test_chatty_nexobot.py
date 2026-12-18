@@ -265,6 +265,42 @@ def _death(store, server_id: str, at: float, steam64: str, name: str, text: str)
         conn.close()
 
 
+def test_filtros_de_chatty_por_varios_logins_sin_mezclar_streamers(tmp_path: Path):
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    with central_client(cfg, principal(owner=True), clock=Clock(T0)) as client:
+        central = client.app.state.central
+        bot = central.nexobot
+        bot._author = OWNER
+        for i, (login, steam) in enumerate((("alba", PLAYER), ("bruno", OTHER), ("carla", OWNER))):
+            channel = central.chatty_store.add_channel(login=login, streamer_steam64=steam)
+            central.chatty_store.open_presence(channel["id"], "ana", at=T0 + i)
+            central.chatty_store.add_events([{
+                "at": T0 + i, "channel_id": channel["id"], "kind": "message",
+                "text": "hola", "user_login": "ana", "dedup": login,
+            }])
+            _death(central.store, "nexo-1", T0 + i, steam, login, "Murió.")
+
+        period = {"since": T0 - 1, "until": T0 + 5}
+        for value in ("alba,carla", ["ALBA", "carla"], ["alba,carla", "alba"]):
+            present = bot.run_tool("chatty_present", {"channel": value, "q": "ana", "limit": 1})
+            assert present["channels"] == ["alba", "carla"] and present["total"] == 2
+            assert [row["channel_login"] for row in present["viewers"]] == ["alba"]
+            assert "mode" not in present and "live" not in present
+            found = bot.run_tool("chatty_search", {"channel": value, "q": "hola"})
+            assert [row["channel"] for row in found["events"]] == ["carla", "alba"]
+            crossed = bot.run_tool("chatty_cross_deaths", {"channel": value, **period})
+            assert [
+                (death["victim"]["steam64"], [row["channel"] for row in death["channels"]])
+                for death in crossed["deaths"]
+            ] == [(PLAYER, ["alba"]), (OWNER, ["carla"])]
+        assert "error" in bot.run_tool("chatty_present", {"channel": []})
+        single = bot.run_tool("chatty_present", {"channel": "alba"})
+        assert single["channel"] == "alba" and "mode" in single and "live" in single
+        for tool in ("chatty_present", "chatty_search", "chatty_cross_deaths"):
+            assert "desconocido" in bot.run_tool(tool, {**period, "channel": "alba,otro"})["error"]
+            assert "50" in bot.run_tool(tool, {**period, "channel": ["alba"] * 51})["error"]
+
+
 def test_cross_deaths_filtra_la_victima_en_sqlite_antes_del_limite(tmp_path: Path):
     """1 000 muertes de otro jugador no pueden tapar la del jugador consultado."""
     cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})

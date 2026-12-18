@@ -26,7 +26,8 @@ function makeEl(id) {
   return {
     id, value: "", checked: false, dataset: {}, href: "", textContent: "", hidden: false,
     disabled: false, innerHTML: "", children: [], listeners: {}, className: "", type: "",
-    attributes: {}, removedAttrs: [],
+    attributes: {}, removedAttrs: [], style: {},
+    getBoundingClientRect() { return this.rect; },
     addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
     append(...items) { this.children.push(...items); },
     setAttribute(name, value) { this.attributes[name] = String(value); },
@@ -45,12 +46,25 @@ const ids = ["tab-chatty","chatty-download-csv","chatty-download-jsonl","chatty-
   "chatty-feed-error","chatty-feed-form","chatty-feed-loaded","chatty-feed-more","chatty-feed-pager",
   "chatty-feed-search","chatty-feed-suspects","chatty-feed-total","chatty-kinds","chatty-period",
   "chatty-present-body","chatty-present-channel","chatty-present-meta","chatty-present-note","chatty-present-search",
-  "chatty-channels","chatty-status"];
+  "chatty-feed-options","chatty-present-options","chatty-matches-channel","chatty-matches-options",
+  "chatty-matches-body","chatty-channels","chatty-status"];
 for (const id of ids) els[id] = makeEl(id);
+for (const name of ["present", "feed", "matches"]) {
+  const button = els["chatty-" + name + "-channel"], options = els["chatty-" + name + "-options"];
+  const all = makeEl("all"), counter = makeEl("counter");
+  options.querySelector = (sel) => sel === "[data-all]" ? all : counter;
+  button.parentElement = { contains: (target) => [button, options, all].includes(target) };
+  button.closest = options.closest = () => button.parentElement;
+}
 const kindInputs = [];
 const document = {
+  listeners: {}, addEventListener: makeEl("").addEventListener,
   getElementById: (id) => els[id] || null,
-  querySelector: (sel) => (sel === "#tab-chatty" ? els["tab-chatty"] : null),
+  querySelector: (sel) => ({
+    "#tab-chatty": els["tab-chatty"],
+    ".topbar": { getBoundingClientRect: () => ({ bottom: 56 }) },
+    ".statusline": { getBoundingClientRect: () => ({ top: 604 }) },
+  }[sel] || null),
   querySelectorAll: (sel) => (sel === "#chatty-kinds input:checked" ? kindInputs.filter((i) => i.checked) : []),
   createElement: (tag) => { const e = makeEl(""); e.tag = tag; if (tag === "input") kindInputs.push(e); return e; },
 };
@@ -59,8 +73,15 @@ function fetch(url) {
   return new Promise((res, reject) => pending.push({ url, reject,
     resolve: (body) => res({ status: 200, ok: true, json: async () => body }) }));
 }
+const timers = new Set();
+function flushTimers() {
+  for (const f of [...timers]) { timers.delete(f); f(); }
+}
 const ctx = {
-  document, window: {}, console, setTimeout, clearTimeout, setInterval, clearInterval,
+  document, window: {}, console, setInterval, clearInterval,
+  innerHeight: 640, listeners: {}, addEventListener: makeEl("").addEventListener,
+  setTimeout(f) { timers.add(f); return f; },
+  clearTimeout(f) { timers.delete(f); },
   URLSearchParams, Intl, Date, Number, Array, Object, String, Boolean, Math, Promise, JSON,
   facts: () => "", setCount: () => {}, fetch, csrfToken: () => "t", location: { replace() {} },
   esc: (s) => String(s), put: (el, html) => { el.innerHTML = html; },
@@ -80,6 +101,10 @@ function take(fragment) {
   return pending.splice(i, 1)[0];
 }
 function fail(message) { console.error("FALLO: " + message); process.exit(1); }
+function choose(section, value, checked = true, flush = true) {
+  els["chatty-" + section + "-options"].listeners.change[0]({ target: { type: "checkbox", value, checked } });
+  if (flush) flushTimers();
+}
 async function boot() {
   Chatty.setup();
   const loading = Chatty.load(true);
@@ -90,7 +115,8 @@ async function boot() {
     channels: [{ id: 1, login: "canal_uno", status: {} }, { id: 2, login: "canal_dos", status: {} }],
   });
   await settle();
-  const present = take("/channels/1/present");
+  const present = take("/api/chatty/present?");
+  if (present.url.includes("channel=")) fail("sin selección se deben pedir todos los canales");
   const matches = pending.find((p) => p.url.includes("match"));
   if (matches) { pending.splice(pending.indexOf(matches), 1); matches.resolve({ matches: [] }); }
   present.resolve({ mode: "irc", viewers: [{ login: "espectador_inicial" }], total: 1 });
@@ -106,20 +132,21 @@ CASE_E = r'''
   await boot();
   // Refresco del canal 1 en vuelo y el usuario cambia el selector al canal 2.
   els["chatty-present-search"].value = "";
-  els["chatty-present-channel"].value = "1";
-  els["chatty-present-channel"].listeners.change[0]();
+  choose("present", "1");
   await settle();
-  const slow = take("/channels/1/present");
-  els["chatty-present-channel"].value = "2";
-  els["chatty-present-channel"].listeners.change[0]();
+  const slow = take("/api/chatty/present?channel=1&limit=");
+  choose("present", "2");
+  const both = take("/api/chatty/present?channel=1&channel=2");
+  choose("present", "1", false);
   await settle();
-  const asked2 = pending.filter((p) => p.url.includes("/channels/2/present")).length;
+  const asked2 = pending.filter((p) => p.url.includes("/api/chatty/present?channel=2&limit=")).length;
   slow.resolve({ mode: "irc", viewers: [{ login: "espectador_canal_1" }], total: 1 });
+  both.resolve({ viewers: [{ login: "espectador_canal_1" }], total: 1 });
   await settle();
   const painted1 = els["chatty-present-body"].innerHTML.includes("espectador_canal_1");
   if (asked2 !== 1) fail("el canal 2 no se pidió al cambiar el selector (" + asked2 + ")");
   if (painted1) fail("la respuesta vieja del canal 1 se pintó con el canal 2 seleccionado");
-  const second = take("/channels/2/present");
+  const second = take("/api/chatty/present?channel=2&limit=");
   second.resolve({ mode: "irc", viewers: [{ login: "espectador_canal_2" }], total: 1 });
   await settle();
   if (!els["chatty-present-body"].innerHTML.includes("espectador_canal_2")) fail("el canal 2 no se pintó");
@@ -167,6 +194,142 @@ CASE_D = r'''
 '''
 
 
+CASE_CHANNELS = r'''
+(async () => {
+  await boot();
+  choose("feed", "1");
+  const slow = take("/events?channel=1&since=");
+  if (els["chatty-download-csv"].href) fail("se puede descargar una búsqueda anterior");
+  choose("feed", "2");
+  const both = take("/events?channel=1&channel=2");
+  choose("matches", "2");
+  const previous = take("/matches?channel=2&limit=50");
+  choose("matches", "1");
+  take("/matches?channel=2&channel=1").resolve({ matches: [{ viewer_login: "vigente" }] });
+  both.resolve({ events: [], matched: 0, kinds: {} });
+  await settle();
+  slow.resolve({ events: [], matched: 0, kinds: {} });
+  previous.resolve({ matches: [{ viewer_login: "anterior" }] });
+  await settle();
+  if (!els["chatty-matches-body"].innerHTML.includes("vigente")) fail("se pintaron coincidencias antiguas");
+  for (const format of ["csv", "jsonl"]) {
+    const url = els["chatty-download-" + format].href;
+    const params = new URLSearchParams(url.split("?")[1]);
+    if (params.getAll("channel").join(",") !== "1,2" || params.get("format") !== format) fail(url);
+  }
+  choose("feed", "1", false, false);
+  choose("feed", "2", false, false);
+  if (pending.length || timers.size !== 1) fail("no se agruparon los cambios consecutivos");
+  flushTimers();
+  if (take("/events?since=").url.includes("channel=")) fail("quitar la última casilla no muestra todos");
+  if (els["chatty-feed-channel"].textContent !== "Canales: Todos") fail("resumen incorrecto");
+  process.exit(0);
+})().catch((e) => { console.error("FALLO", (e && e.stack) || e); process.exit(1); });
+'''
+
+
+CASE_EMPTY_QUERY = r'''
+(async () => {
+  await boot();
+  const period = { dataset: { minutes: "0" } };
+  els["chatty-period"].listeners.click[0]({ target: { closest: () => period } });
+  const first = take("/events?limit=200");
+  const search = els["chatty-feed-search"];
+  search.value = "pepe";
+  els["chatty-feed-form"].listeners.input[0]({ target: search });
+  first.resolve({ events: [{ kind: "message", text: "sin filtro" }], matched: 2, next_before: "cur1" });
+  await settle();
+  for (const format of ["csv", "jsonl"]) {
+    const url = els["chatty-download-" + format].href;
+    if (url !== "/api/chatty/download?format=" + format) fail(url);
+  }
+  els["chatty-feed-more"].listeners.click[0]();
+  const second = take("/events?");
+  if (second.url !== "/api/chatty/events?limit=200&before=cur1") fail(second.url);
+  flushTimers();
+  take("/events?q=pepe&limit=200").resolve({ events: [{ text: "pepe" }] });
+  second.resolve({ events: [{ text: "viejo" }] });
+  await settle();
+  const html = els["chatty-feed-body"].innerHTML;
+  if (!html.includes("pepe") || html.includes("viejo")) fail(html);
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
+CASE_PICKER = r'''
+(async () => {
+  await boot();
+  const button = els["chatty-present-channel"], options = els["chatty-present-options"];
+  button.rect = { top: 310, bottom: 341 };
+  button.listeners.click[0]();
+  function checkSpace() {
+    const height = parseFloat(options.style.maxHeight);
+    if (!(height > 0)) fail("falta acotar la altura");
+    const top = options.dataset.above === "true" ? button.rect.top - 4 - height : button.rect.bottom + 4;
+    if (top < 56 || top + height > 604) fail("opciones tapadas por las barras");
+  }
+  checkSpace();
+  button.rect = { top: 420, bottom: 451 };
+  ctx.listeners.scroll[0]();
+  checkSpace();
+  if (options.dataset.above !== "true") fail("no se recolocó hacia arriba");
+  button.rect = { top: 100, bottom: 131 };
+  ctx.listeners.resize[0]();
+  checkSpace();
+  if (options.dataset.above !== "false") fail("no se recolocó hacia abajo");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
+CASE_FOCUS = r'''
+(async () => {
+  await boot();
+  const button = els["chatty-present-channel"], options = els["chatty-present-options"];
+  button.rect = { top: 180, bottom: 211 };
+  button.listeners.click[0]();
+  document.listeners.focusin[0]({ target: options });
+  if (options.hidden || button.attributes["aria-expanded"] !== "true") fail("se cerró dentro");
+  document.listeners.focusin[0]({ target: els["chatty-matches-channel"] });
+  if (!options.hidden || button.attributes["aria-expanded"] !== "false") fail("sigue abierto en otro selector");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
+CASE_PROFILES = r'''
+(async () => {
+  await boot();
+  choose("present", "1");
+  take("/present?").resolve({ viewers: [{ login: "nueva", channel_id: 3, channel_login: "reciente" }] });
+  choose("matches", "1");
+  const steam64 = "76561190000000001", cftools_id = "0123456789ABCDEF01234567";
+  take("/matches?").resolve({ matches: [
+    { player_name: "Ana", steam64, cftools_id, incident_id: 9 },
+    { player_name: "Bea", steam64, cftools_id: null },
+    { player_name: "Eva", steam64: steam64 + "0", cftools_id: "g".repeat(24) },
+    { player_name: "Sol", steam64: [steam64], cftools_id: cftools_id + "/" },
+  ] });
+  await settle();
+  if (!els["chatty-present-body"].innerHTML.includes("reciente")) fail("falta el login de la presencia");
+  const rows = els["chatty-matches-body"].innerHTML.split("</tr>");
+  if (!rows[0].includes("incident:9")) fail("se perdió la incidencia");
+  for (const [i, service, href] of [
+    [0, "Steam", "https://steamcommunity.com/profiles/" + steam64],
+    [0, "CFTools", "https://app.cftools.cloud/profile/" + cftools_id],
+    [1, "Steam", "https://steamcommunity.com/profiles/" + steam64],
+  ]) {
+    const link = (rows[i].match(/<a [^>]+>[^<]+<\/a>/g) || []).find(a => a.includes('href="' + href + '"'));
+    if (!link || !link.includes('target="_blank"') || !link.includes('rel="noopener noreferrer"') ||
+        !link.includes(">" + service + "<") || !link.includes('aria-label="' + service + " de " + (i ? "Bea" : "Ana"))) fail(rows[i]);
+  }
+  if (rows[1].includes("app.cftools") || rows[2].includes("<a ") || rows[3].includes("<a ")) fail("perfil inválido");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
 def _run_case(tmp_path: Path, body: str) -> None:
     node = shutil.which("node")
     if not node:
@@ -189,3 +352,23 @@ def test_el_selector_de_presentes_no_pinta_otro_canal(tmp_path: Path):
 
 def test_sin_tipos_marcados_la_descarga_no_arrastra_la_busqueda_anterior(tmp_path: Path):
     _run_case(tmp_path, CASE_D)
+
+
+def test_filtros_independientes_y_descargas_ante_respuestas_tardias(tmp_path: Path):
+    _run_case(tmp_path, CASE_CHANNELS)
+
+
+def test_todo_sin_filtros_conserva_la_consulta_vacia_hasta_el_debounce(tmp_path: Path):
+    _run_case(tmp_path, CASE_EMPTY_QUERY)
+
+
+def test_opciones_entre_barras_al_desplazar_y_redimensionar(tmp_path: Path):
+    _run_case(tmp_path, CASE_PICKER)
+
+
+def test_foco_directo_a_otro_selector_cierra_el_anterior(tmp_path: Path):
+    _run_case(tmp_path, CASE_FOCUS)
+
+
+def test_perfiles_validados_e_identificacion_de_canales_nuevos(tmp_path: Path):
+    _run_case(tmp_path, CASE_PROFILES)

@@ -392,16 +392,22 @@ HIDDEN_NO_PERMISSION = "sin permiso"
 def _photo_players(
     central: Any,
     snap: dict[str, Any],
-    profiles: dict[str, dict[str, str]],
+    profiles: dict[str, dict[str, str]] | None = None,
     principal: Principal | None = None,
 ) -> dict[str, dict[str, Any]]:
     """`steam64 -> entrada` de `state.players` de la foto, ya con los nombres.
+
+    `profiles` es opcional: sin él se leen los perfiles de Steam del central, y
+    las llamadas de dos argumentos (p. ej. la ruta de baneos de CFTools) siguen
+    funcionando.
 
     Es la entrada tal cual la publica el agente (`_fill_players` solo le añade
     los nombres): sus claves son las de la ficha de 1.x (`alive`, `online`,
     `group_id`/`group_name`/`role`, `last_event` con su `position`…). Lo que la
     foto no traiga no se inventa: no se completa con `sgpanel/card.py`.
     """
+    if profiles is None:
+        profiles = central.steam_profiles()
     raw = snap.get("state")
     rows = raw.get("players") if isinstance(raw, dict) else None
     try:

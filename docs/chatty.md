@@ -14,7 +14,10 @@ Antes de activarlo:
   NexoBot dicen siempre «presentes en el chat (aprox.)» y devuelven
   `approximate: true`.
 - **Una coincidencia de nick es un indicio, no una prueba.** La incidencia es de
-  severidad `warning` y no ejecuta nada: la revisa un administrador.
+  severidad `warning` y no ejecuta nada: la revisa un administrador. Solo se abre
+  si el jugador sospechoso está conectado en el **mismo servidor** que el
+  streamer; por eso el canal necesita el «Steam64 del streamer» y que el
+  streamer esté jugando. Sin él, o con el streamer desconectado, no hay aviso.
 - **Términos de Twitch.** Conservar los registros del chat y cruzar identidades
   encaja en la cláusula del Developer Agreement sobre no recopilar información
   de usuarios de Twitch. Antes de activarlo en producción, lee el texto vigente

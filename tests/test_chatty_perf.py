@@ -246,7 +246,7 @@ def test_la_coincidencia_de_20_canales_x_1000_presentes_bajo_un_segundo(tmp_path
     assert best < 1.0, f"la coincidencia tardó {best * 1000:.0f} ms (tope 1000 ms)"
     # Y el ciclo completo abre las incidencias (aquí sí hay escrituras). Cada
     # canal tiene su streamer conectado en el mismo servidor que los jugadores:
-    # sin él la alerta no sabe dónde juega y no avisa.
+    # sin él la coincidencia sería `possible` (silenciosa), no `sniping`.
     for index, channel_id in enumerate(channels):
         streamer = f"7656119{9000000000 + index:010d}"
         store.set_streamer_steam64(channel_id, streamer)

@@ -82,7 +82,7 @@ def test_state_fills_steam_name_avatar_and_incident_counts(tmp_path: Path):
     assert player["dayz_name"] == "DayzDev"
     assert player["steam_name"] == "SteamDev"
     assert player["avatar_url"] == "https://avatars.example.steamstatic.com/dev.jpg"
-    assert payload["incidents"] == {"open_critical": 1, "open_warning": 0}
+    assert payload["incidents"] == {"open_critical": 1, "open_warning": 0, "open_info": 0}
 
 
 def test_events_are_deduplicated_by_cursor(tmp_path: Path):

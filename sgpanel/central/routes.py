@@ -76,7 +76,7 @@ LEGACY_DETAIL = "use /api/servers/{id}/…"
 
 #: Tipos de incidencia que la API acepta (`incidents.STATE_VALUES`).
 INCIDENT_STATES = ("open", "seen", "closed", "all")
-INCIDENT_SEVERITIES = ("critical", "warning")
+INCIDENT_SEVERITIES = ("critical", "warning", "info")
 
 #: Rutas que no exigen sesión en modo central: se protegen con Bearer (iconos).
 UNPROTECTED: tuple[tuple[str, str], ...] = (
@@ -2147,6 +2147,47 @@ async def api_server_incidents(
             "count": len(items),
             "counts": central.store.incident_counts(server.id),
         }
+    )
+
+
+@router.post("/api/incidents/{incident_id}/seen")
+async def api_incident_seen(
+    incident_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm("incidents.manage")),
+) -> JSONResponse:
+    """Marca vista una incidencia del central (Chatty, conflicto…)."""
+    cfg = get_config(request)
+    require_csrf(request)
+    from .. import incidents as incidents_mod  # import perezoso: módulo del motor
+
+    try:
+        incident = incidents_mod.mark_seen(cfg, incident_id, actor_text(principal))
+    except incidents_mod.IncidentsError as exc:
+        return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
+    return JSONResponse(
+        {"ok": True, "incident": incidents_mod.project(incident, principal, db=cfg.db_path)}
+    )
+
+
+@router.post("/api/incidents/{incident_id}/close")
+async def api_incident_close(
+    incident_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm("incidents.manage")),
+) -> JSONResponse:
+    """Cierra a mano una incidencia del central (`{"note": "..."}`)."""
+    cfg = get_config(request)
+    require_csrf(request)
+    body = await form_or_json(request)
+    from .. import incidents as incidents_mod  # import perezoso: módulo del motor
+
+    try:
+        incident = incidents_mod.close(cfg, incident_id, body, actor_text(principal))
+    except incidents_mod.IncidentsError as exc:
+        return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
+    return JSONResponse(
+        {"ok": True, "incident": incidents_mod.project(incident, principal, db=cfg.db_path)}
     )
 
 

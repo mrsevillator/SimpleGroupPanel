@@ -90,11 +90,13 @@ SEVERITY = {
     "panel_while_playing": "critical",
     "panel_while_playing_recent": "warning",
     # Chatty (PLAN-FINAL §4.B): un nick parecido es un indicio para revisar a
-    # mano, nunca una prueba; jamás pasa de `warning`.
+    # mano, nunca una prueba; jamás pasa de `warning`. Las coincidencias de
+    # otro servidor o sin saber dónde juega el streamer son silenciosas (`info`).
     "stream_sniping_suspect": "warning",
+    "stream_sniping_possible": "info",
 }
 
-SEVERITY_VALUES = ("critical", "warning")
+SEVERITY_VALUES = ("critical", "warning", "info")
 STATE_VALUES = ("open", "seen", "closed", "all")
 
 # `audit.kv`: id del último evento `save_failed` ya volcado a una incidencia.

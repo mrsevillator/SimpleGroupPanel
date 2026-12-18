@@ -177,7 +177,7 @@ function selectServer(id, loadTasks = true) {
   put($("#ip-body"), empty(3, "Cargando bans…"));
   inbox.rows = [];
   inbox.counts = inbox.detail = null;
-  put($("#incidents-body"), empty(7, "Cargando incidencias…"));
+  put($("#incidents-body"), empty(8, "Cargando incidencias…"));
   put($("#incidents-list-note"), "");
   background.version++;
   background.bitmap?.close();
@@ -931,10 +931,16 @@ const incidentRules = {
   build_blocked_daily: "Colocaciones bloqueadas", drop_blocked_daily: "Objetos soltados bloqueados",
   flag_expiring: "Bandera próxima a caducar",
   panel_while_playing: "Conectado al panel y jugando", panel_while_playing_recent: "Entró al juego tras salir del panel",
-  stream_sniping_suspect: "Posible stream sniping",
+  stream_sniping_suspect: "Stream sniping (mismo servidor)",
+  stream_sniping_possible: "Posible stream sniping (silenciosa)",
 };
 const incidentStates = { open: "Abierta", seen: "Vista", closed: "Cerrada" };
-const inbox = { rows: [], detail: null, marking: new Set(), actionError: "" };
+const inbox = { rows: [], detail: null, marking: new Set(), actionError: "", matchSeq: 0 };
+function incidentKey(item) { return item && (item.source || "local") + ":" + item.id; }
+function canManageIncident(item) {
+  return item && item.state !== "closed" && item.source !== "agent" &&
+    (!server || item.source === "central") && has("incidents.manage");
+}
 function incidentDate(iso) { return dateTime(iso).replace(/(?:Z|\+00:00)$/, " UTC"); }
 function incidentTime(item, first, cell = false) {
   if (item.source === "agent") {
@@ -948,6 +954,7 @@ function incidentTime(item, first, cell = false) {
   return incidentDate(stamp) + (!event ? " · " + fallback + " (registro antiguo)" : "");
 }
 function incidentSeverity(severity) {
+  if (severity === "info") return badge("Silenciosa");
   return severity === "critical" ? badge("Crítica", "bad") : severity === "warning" ? badge("Aviso", "warn") : badge(severity);
 }
 function renderIncidentCounts() {
@@ -973,7 +980,7 @@ function incidentEntity(item) {
   if (entity.kind === "player") {
     const player = state.data?.players.find((p) => p.steam64 === entity.steam64 || p.uid === entity.steam64);
     const steam = player?.steam64 || entity.steam64;
-    return { type: "Jugador", name: player?.name, id: steam, key: canOpenCard(steam) ? steam : null };
+    return { type: "Jugador", name: player?.name || item.evidence?.player_name, id: steam, key: canOpenCard(steam) ? steam : null };
   }
   if (entity.kind === "group") {
     const group = state.data?.groups.find((g) => g.id === entity.id);
@@ -982,16 +989,22 @@ function incidentEntity(item) {
   return { type: "Mod", name: "SimpleGroup" };
 }
 function incidentFilter() { return $("#incident-states input:checked").value; }
-function incidentsPath(filter, severity, limit = 200) {
+function incidentsPath(filter, severity, limit = 200, serverId = server?.id) {
   const params = new URLSearchParams({ state: filter, limit });
   if (severity) params.set("severity", severity);
-  return serverPath("incidents?") + params;
+  return serverPath("incidents?", serverId) + params;
 }
 function incidentRows(data) {
   if (!server) return data.incidents;
   // Las incidencias abiertas del agente tienen IDs propios y un formato distinto al del central.
   const rules = { read_only: "mod_read_only", build_blocked: "build_blocked_daily", drop_blocked: "drop_blocked_daily" };
   return data.incidents.map((item) => {
+    // El GET central puede traer la evidencia de Chatty como JSON en texto, el POST como objeto.
+    if (item.source === "central" && typeof item.evidence === "string" &&
+        ["stream_sniping_suspect", "stream_sniping_possible"].includes(item.rule)) {
+      try { return { ...item, evidence: JSON.parse(item.evidence) }; }
+      catch { return item; } // Conservar los datos originales para «Ver datos».
+    }
     if (item.source !== "agent") return item;
     const evidence = item.details || {};
     const entity = evidence.group_id ? { kind: "group", id: evidence.group_id } :
@@ -1004,23 +1017,35 @@ function renderIncidentRows(incidents) {
   const filter = incidentFilter();
   const rows = inbox.rows.map((item) => {
     const entity = incidentEntity(item);
+    const key = incidentKey(item);
+    const busy = inbox.marking.has(key);
+    const ignore = canManageIncident(item)
+      ? `<div class="actions"><button type="button" class="button small" data-incident-ignore data-focus="ignore:${esc(key)}"
+          title="Cierra al instante con la nota «Ignorada a mano»" aria-label="Ignorar ${esc(item.title || incidentRules[item.rule] || item.rule)}"
+          aria-busy="${busy}"${busy ? " disabled" : ""}>Ignorar</button></div>`
+      : "";
     const count = item.rule === "save_failed" ? item.evidence?.count :
       ["build_blocked_daily", "drop_blocked_daily"].includes(item.rule) ? item.evidence?.total : null;
     const groupLink = item.entity.kind === "group" && entity.key;
-    const entityName = groupLink ? `<button type="button" class="row-link" data-incident-group="${esc(entity.key)}" data-focus="incident-group:${esc(item.id)}" aria-haspopup="dialog">${esc(entity.name)}</button>` :
-      playerLink(item.entity.kind === "player" ? entity.id : null, entity.name, "incident-player:" + item.id);
+    const entityName = groupLink ? `<button type="button" class="row-link" data-incident-group="${esc(entity.key)}" data-focus="incident-group:${esc(key)}" aria-haspopup="dialog">${esc(entity.name)}</button>` :
+      playerLink(item.entity.kind === "player" ? entity.id : null, entity.name, "incident-player:" + key);
     return `<tr data-incident="${esc(item.id)}" data-source="${esc(item.source)}"><td>${incidentSeverity(item.severity)}</td>
-      <td><button class="row-link" aria-haspopup="dialog" data-focus="incident:${esc(item.id)}">${esc(incidentRules[item.rule] || item.rule)}</button>${item.rule === "panel_while_playing" ? "" : '<span class="secondary">' + linkedIds(item.title, "incident-title:" + item.id) + "</span>"}</td>
+      <td><button class="row-link" aria-haspopup="dialog" data-focus="incident:${esc(key)}">${esc(incidentRules[item.rule] || item.rule)}</button>${item.rule === "panel_while_playing" ? "" : '<span class="secondary">' + linkedIds(item.title, "incident-title:" + key) + "</span>"}</td>
       <td>${entityName}<span class="secondary">${esc(entity.type)}</span></td>
       <td class="mono">${incidentTime(item, true, true)}</td><td class="mono">${incidentTime(item, false, true)}</td>
-      <td class="num">${count == null ? "—" : number.format(count)}</td><td>${badge(incidentStates[item.state] || item.state)}</td></tr>`;
+      <td class="num">${count == null ? "—" : number.format(count)}</td><td>${badge(incidentStates[item.state] || item.state)}</td>
+      <td class="incident-row-actions">${ignore}</td></tr>`;
   }).join("");
   const stateLabel = { open: "abiertas", seen: "vistas", closed: "cerradas" }[filter];
   const emptyLabel = "Sin incidencias " + stateLabel + ($("#incident-severity").value ? " de esta severidad" : "");
-  put($("#incidents-body"), rows || `<tr><td class="empty incident-empty" colspan="7">${icon("inbox")}<strong>${emptyLabel}</strong></td></tr>`);
+  put($("#incidents-body"), rows || `<tr><td class="empty incident-empty" colspan="8">${icon("inbox")}<strong>${emptyLabel}</strong></td></tr>`);
   const count = incidents.length;
   const summary = count === 200 ? "Últimas 200 incidencias" : `${number.format(count)} ${count === 1 ? "incidencia" : "incidencias"}`;
-  put($("#incidents-list-note"), summary + (filter === "open" ? " · Incluye las marcadas como vistas" : "") + " · Horas en UTC");
+  const info = inbox.counts?.open_info;
+  const silent = filter === "open" && info > 0
+    ? ` · ${number.format(info)} ${info === 1 ? "silenciosa abierta" : "silenciosas abiertas"} en el servidor (fuera del aviso de cabecera)`
+    : "";
+  put($("#incidents-list-note"), summary + (filter === "open" ? " · Incluye las marcadas como vistas" : "") + silent + " · Horas en UTC");
 }
 function renderIncidentSources(data) {
   const { rules, ingest } = data;
@@ -1073,8 +1098,26 @@ function incidentEvidence(item) {
         ["Umbral diario", e.threshold], ["Último bloqueo", incidentDate(e.last_iso)]];
       break;
     case "stream_sniping_suspect":
-      fields = [["Canal", e.channel], ["Espectador", e.viewer_login], ["Nick del jugador", e.player_name], ["Origen del nick", e.name_source], ["Puntuación", e.score == null ? null : e.score >= 0.999 ? "idéntico" : "parecido al " + Math.round(e.score * 100) + " %"], ["Regla", e.match_rule], ["Lista", e.presence_mode], ["En directo", e.live == null ? "Desconocido" : e.live ? "Sí" : "No"]];
+    case "stream_sniping_possible": {
+      const labels = window.Chatty?.matchLabels(e);
+      if (item.rule === "stream_sniping_possible") {
+        const reasons = {
+          other_server: "El jugador está en otro servidor que el streamer",
+          streamer_offline: "El streamer no estaba conectado",
+          no_streamer_steam64: "El canal no tiene Steam64 del streamer",
+        };
+        const playerServer = e.server_id || item.server_id;
+        fields.push(["Motivo", Object.hasOwn(reasons, e.reason) ? reasons[e.reason] : e.reason],
+          ["Servidor del jugador", findServer(playerServer)?.name || playerServer]);
+        if (e.streamer_server_id) fields.push(["Servidor del streamer", findServer(e.streamer_server_id)?.name || e.streamer_server_id]);
+      }
+      fields.push(["Canal", e.channel], ["Espectador", e.viewer_login], ["Nick del jugador", e.player_name],
+        ["Origen del nick", labels?.source || e.name_source],
+        ["Puntuación", e.score == null ? null : e.score >= 0.999 ? "idéntico" : "parecido al " + Math.round(e.score * 100) + " %"],
+        ["Regla", e.match_rule === "approx" ? "Coincidencia aproximada" : e.match_rule],
+        ["Lista", labels?.mode || e.presence_mode], ["En directo", e.live == null ? "Desconocido" : e.live ? "Sí" : "No"]);
       break;
+    }
     case "flag_expiring":
       fields = [["Caducidad", incidentDate(e.expires_iso)], ["Tiempo restante al evaluar", e.hours_left == null ? null : number.format(e.hours_left) + " h"],
         ["Miembros del grupo", e.members], ["Miembros en línea", e.members_online], ["Comprobación", incidentDate(e.checked_iso)]];
@@ -2255,14 +2298,17 @@ function renderIncidentDetail(item, problem = "") {
     ["Fecha de cierre", incidentDate(item.closed_iso)], ["Nota", item.note || "Sin nota registrada", false, linkedIds],
   ]));
   notice($("#incident-message"), problem || (closed ? "" : inbox.actionError));
-  $("#incident-actions").hidden = !!server || closed || !has("incidents.manage");
+  $("#incident-actions").hidden = !canManageIncident(item);
   $("#incident-seen").hidden = item.state !== "open";
-  $("#incident-seen").disabled = !!problem;
-  $("#incident-seen").setAttribute("aria-busy", String(inbox.marking.has(item.id)));
-  $("#incident-close").disabled = !!problem || inbox.marking.has(item.id);
+  const busy = inbox.marking.has(incidentKey(item));
+  for (const button of $$("#incident-actions button")) {
+    button.disabled = !!problem || busy;
+    button.setAttribute("aria-busy", String(busy));
+    button.setAttribute("aria-label", button.textContent + " · " + (item.title || $("#incident-title").textContent));
+  }
   if (focused === $("#incident-seen") && item.state === "seen" && !$("#incident-close").disabled) $("#incident-close").focus();
   if (closed && $("#incident-actions").contains(focused)) $("#incident-dismiss").focus();
-  if (closed && action?.incidentId === item.id && !sending && $("#action-dialog").open && !$("#action-submit").hidden) {
+  if (closed && action?.incidentKey === incidentKey(item) && !sending && $("#action-dialog").open && !$("#action-submit").hidden) {
     $("#action-dialog").opener = $("#incident-dismiss");
     receipt(action, item.closed_by === "system" ? "La incidencia se resolvió sola mientras estaba abierto el diálogo." : "La incidencia ya se ha cerrado.", "warn");
   }
@@ -2270,7 +2316,7 @@ function renderIncidentDetail(item, problem = "") {
 async function syncIncidentDetail(sequence) {
   const selected = inbox.detail;
   if (!selected) return;
-  const matches = (item) => item.id === selected.id && item.source === selected.source;
+  const matches = (item) => incidentKey(item) === incidentKey(selected);
   const row = inbox.rows.find(matches);
   if (row || selected.state === "closed") {
     renderIncidentDetail(row || selected);
@@ -2294,46 +2340,109 @@ function openIncident(item, opener) {
   showDialog($("#incident-detail"), opener);
   $("#incident-detail").scrollTop = 0;
 }
-function applyIncidentResult(item) {
+async function openMatchIncident(button) {
+  if (!allowedView("incidents") || button.disabled) return;
+  const seq = ++inbox.matchSeq;
+  const current = () => seq === inbox.matchSeq && state.tab === "chatty";
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    // Chatty reúne todos los servidores. El id enlazado pertenece siempre al central.
+    const data = await request(incidentsPath("all", "", 1000, button.dataset.serverId || server.id));
+    if (!current()) return;
+    const item = incidentRows(data).find((row) => row.source === "central" && String(row.id) === button.dataset.matchIncident);
+    if (item) openIncident(item, button);
+    else toast("La incidencia no figura entre las más recientes de este servidor.", true);
+  } catch (error) {
+    if (current()) toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.setAttribute("aria-busy", "false");
+    if (current() && document.activeElement === document.body) recoverFocus(button);
+  }
+}
+function lostIncidentRowFocus() {
+  // El repintado deja el foco en body y un segundo clic puede llevarlo al main con tabindex.
+  return state.tab === "incidents" && (document.activeElement === document.body || document.activeElement === $("#workspace"));
+}
+function applyIncidentResult(item, fromRow) {
   // Una lectura iniciada antes del POST ya no representa el estado confirmado.
-  viewRequests.incidents++;
-  if (inbox.rows.some((row) => row.id === item.id)) {
+  if (!server || server.id === item.server_id) viewRequests.incidents++;
+  const key = incidentKey(item);
+  const index = inbox.rows.findIndex((row) => incidentKey(row) === key);
+  if (index >= 0) {
     const filter = incidentFilter();
     const belongs = filter === "open" ? item.state !== "closed" : filter === item.state;
-    const updated = belongs ? inbox.rows.map((row) => row.id === item.id ? item : row) : inbox.rows.filter((row) => row.id !== item.id);
+    const body = $("#incidents-body");
+    const focused = body.rows[index].contains(document.activeElement) || (fromRow && lostIncidentRowFocus());
+    const updated = inbox.rows.slice();
+    if (belongs) updated[index] = item;
+    else updated.splice(index, 1);
     renderIncidentRows(updated);
-  }
-  if (inbox.detail?.id === item.id) renderIncidentDetail(item);
-}
-async function markIncidentSeen() {
-  const item = inbox.detail;
-  if (!has("incidents.manage") || !item || item.state !== "open" || inbox.marking.has(item.id)) return;
-  inbox.marking.add(item.id);
-  inbox.actionError = "";
-  renderIncidentDetail(item);
-  let updated, errorMessage;
-  try {
-    const data = await request("/api/incidents/" + item.id + "/seen", {});
-    updated = data.incident;
-  } catch (error) { errorMessage = error.message; }
-  inbox.marking.delete(item.id);
-  if (updated) {
-    applyIncidentResult(updated);
-    toast("Incidencia marcada como vista.");
-  } else {
-    if (inbox.detail?.id === item.id) {
-      inbox.actionError = errorMessage;
-      renderIncidentDetail(inbox.detail);
+    if (!belongs) {
+      const target = body.rows[Math.min(index, updated.length - 1)]?.querySelector("button") || $("#incident-states input:checked");
+      if (focused) target.focus({ preventScroll: true });
+      const dialog = $("#incident-detail");
+      if (dialog.opener?.dataset.focus === "incident:" + key) dialog.opener = target;
     }
-    toast(errorMessage, true);
+  }
+  if (incidentKey(inbox.detail) === key) renderIncidentDetail(item);
+}
+async function saveIncident(item, closure, fromRow = false) {
+  const key = incidentKey(item);
+  if (!canManageIncident(item) || inbox.marking.has(key)) throw new Error("La incidencia ya no se puede modificar.");
+  inbox.marking.add(key);
+  const repaint = () => {
+    if (inbox.rows.some((row) => incidentKey(row) === key)) renderIncidentRows(inbox.rows);
+    if (incidentKey(inbox.detail) === key) renderIncidentDetail(inbox.detail);
+  };
+  repaint();
+  let updated;
+  try {
+    const data = closure ? await request("/api/incidents/" + item.id + "/close", closure)
+      : await request("/api/incidents/" + item.id + "/seen", {});
+    if (data.incident?.id !== item.id || (closure && data.incident.state !== "closed")) {
+      throw new Error("El panel no confirmó el cambio de la incidencia.");
+    }
+    updated = { ...data.incident, source: item.source, server_id: item.server_id };
+  } finally {
+    inbox.marking.delete(key);
+    if (!updated) repaint();
+  }
+  applyIncidentResult(updated, fromRow);
+}
+async function quickIncidentAction(item, ignore = false, rowButton = null) {
+  const key = incidentKey(item);
+  if (!canManageIncident(item) || (!ignore && item.state !== "open") || inbox.marking.has(key)) return;
+  inbox.actionError = "";
+  try {
+    await saveIncident(item, ignore ? { note: "Ignorada a mano" } : null, !!rowButton);
+    if (incidentKey(inbox.detail) === key) {
+      if (ignore) $("#incident-detail").close();
+      else $("#incident-close").focus();
+    }
+    toast(ignore ? "Incidencia ignorada." : "Incidencia marcada como vista.");
+  } catch (error) {
+    if (incidentKey(inbox.detail) === key) {
+      inbox.actionError = error.message;
+      renderIncidentDetail(inbox.detail);
+      const retry = $(ignore ? "#incident-ignore" : "#incident-seen");
+      (retry.disabled || !retry.getClientRects().length ? $("#incident-dismiss") : retry).focus();
+    }
+    toast(error.message, true);
+  }
+  if (rowButton && lostIncidentRowFocus()) {
+    recoverFocus(rowButton);
+    // Un sondeo puede haber retirado la fila antes de recibir la respuesta.
+    if (lostIncidentRowFocus()) $("#incident-states input:checked").focus({ preventScroll: true });
   }
   refresh();
 }
 function closeIncident(opener) {
   const item = inbox.detail;
-  if (!has("incidents.manage") || !item || item.state === "closed") return;
+  if (!canManageIncident(item) || inbox.marking.has(incidentKey(item))) return;
   openAction({
-    incidentId: item.id, title: "Cerrar incidencia", description: `#${item.id} · ${item.title}`, submit: "Confirmar cierre",
+    incidentKey: incidentKey(item), title: "Cerrar incidencia", description: `#${item.id} · ${item.title}`, submit: "Confirmar cierre",
     fields: '<label class="field">Nota de cierre<textarea name="note" required rows="3" aria-describedby="incident-note-help" placeholder="Indica cómo se resolvió"></textarea><small id="incident-note-help">Obligatoria · <span id="incident-note-count">0</span> / 500 caracteres</small></label>',
     validate: (form, values) => {
       const note = values.get("note").trim();
@@ -2341,8 +2450,7 @@ function closeIncident(opener) {
       return [...note].length <= 500 || invalid(form.elements.note, "La nota admite hasta 500 caracteres.");
     },
     run: async (values) => {
-      const data = await request("/api/incidents/" + item.id + "/close", { note: values.get("note").trim() });
-      applyIncidentResult(data.incident);
+      await saveIncident(item, { note: values.get("note").trim() });
       if ($("#action-dialog").open) $("#action-dialog").opener = $("#incident-dismiss");
       return { message: "Incidencia cerrada. La nota se ha guardado en el historial." };
     },
@@ -3437,7 +3545,7 @@ async function submitAction(event) {
       $("#action-submit").disabled = false;
       updateEntryExpiry(form);
       (form.elements.steam64.readOnly ? form.elements.comment : form.elements.steam64).focus();
-    } else if (spec.incidentId && spec === action && $("#action-dialog").open && ![404, 409].includes(error.status)) {
+    } else if (spec.incidentKey && spec === action && $("#action-dialog").open && ![404, 409].includes(error.status)) {
       $("#action-status").className = "notice error";
       notice($("#action-status"), error.message);
       form.elements.note.disabled = false;
@@ -6021,7 +6129,7 @@ async function loadView(name, force = false) {
     if (name === "map") updateMap(null, error, false);
     if (name === "incidents") {
       inbox.rows = [];
-      put($("#incidents-body"), empty(7, "No se pudo cargar la bandeja. " + error.message, true));
+      put($("#incidents-body"), empty(8, "No se pudo cargar la bandeja. " + error.message, true));
       put($("#incidents-list-note"), "Bandeja sin actualizar");
       $("#incidents-evaluated").textContent = "";
       $("#incident-sources-status").textContent = "Sin actualizar";
@@ -6569,7 +6677,7 @@ function setup() {
   });
   const resetIncidentRows = () => {
     inbox.rows = [];
-    put($("#incidents-body"), empty(7, "Cargando incidencias…"));
+    put($("#incidents-body"), empty(8, "Cargando incidencias…"));
     put($("#incidents-list-note"), "");
   };
   $("#open-incidents").addEventListener("click", () => {
@@ -6584,14 +6692,24 @@ function setup() {
     resetIncidentRows();
     loadView("incidents");
   });
+  $("#chatty-matches-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-match-incident]");
+    if (button) openMatchIncident(button);
+  });
   $("#incidents-body").addEventListener("click", (event) => {
     if (event.target.closest("[data-card], a[href]")) return;
     const group = event.target.closest("[data-incident-group]");
     if (group) { openDetail("group", group.dataset.incidentGroup, group); return; }
     const row = event.target.closest("tr[data-incident]");
-    if (row) openIncident(inbox.rows.find((item) => String(item.id) === row.dataset.incident && (item.source || "") === row.dataset.source), row.querySelector("button"));
+    if (!row) return;
+    const item = inbox.rows.find((entry) => String(entry.id) === row.dataset.incident && (entry.source || "") === row.dataset.source);
+    const ignore = event.target.closest("[data-incident-ignore]");
+    if (ignore) return quickIncidentAction(item, true, ignore);
+    if (event.target.closest(".incident-row-actions")) return;
+    openIncident(item, row.querySelector("button"));
   });
-  $("#incident-seen").addEventListener("click", markIncidentSeen);
+  $("#incident-seen").addEventListener("click", () => quickIncidentAction(inbox.detail));
+  $("#incident-ignore").addEventListener("click", () => quickIncidentAction(inbox.detail, true));
   $("#incident-close").addEventListener("click", (event) => closeIncident(event.currentTarget));
   $("#incident-profile").addEventListener("click", (event) => {
     if (!inbox.detail) return;
@@ -6711,7 +6829,7 @@ function setup() {
       recoverFocus(dialog.opener);
       if (document.activeElement === document.body) {
         const parent = $("dialog[open]");
-        const filter = dialog === $("#incident-detail") && $("#incident-states input:checked");
+        const filter = dialog === $("#incident-detail") && state.tab === "incidents" && $("#incident-states input:checked");
         (parent?.querySelector("[data-close]") || filter || $("#nav-" + state.tab)).focus({ preventScroll: true });
       }
     });
@@ -6746,7 +6864,7 @@ function setup() {
     if (field.name === "steam64" && action?.direct && action.positive) field.value = field.value.trim();
     if (field.name === "expiry" || field.name === "expires_at") updateEntryExpiry(form);
     if (field.name === "perm") updatePermissionSubmit();
-    if (action?.incidentId && field.name === "note") {
+    if (action?.incidentKey && field.name === "note") {
       const length = [...field.value.trim()].length;
       $("#incident-note-count").textContent = number.format(length);
       if (length > 500) field.setCustomValidity("La nota admite hasta 500 caracteres.");

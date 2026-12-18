@@ -646,7 +646,7 @@ class Store:
             conn.close()
 
     def incident_counts(self, server_id: str) -> dict[str, int]:
-        """`open_critical`/`open_warning` del servidor: agentes + reglas del central."""
+        """`open_critical`/`open_warning`/`open_info` del servidor: agentes + reglas del central."""
         conn = audit.connect(self.db_path)
         try:
             counts: dict[str, int] = {}
@@ -671,6 +671,7 @@ class Store:
         return {
             "open_critical": counts.get("critical", 0),
             "open_warning": counts.get("warning", 0),
+            "open_info": counts.get("info", 0),
         }
 
     def central_incidents(self, server_id: str) -> list[dict[str, Any]]:

@@ -3,9 +3,12 @@
 Cuando un jugador **conectado** del servidor tiene un nick (actual o pasado, de
 Steam, DayZ o CFTools) que se parece al de una cuenta **presente en el chat** de
 un canal seguido, se abre la incidencia `stream_sniping_suspect` (severidad
-`warning`) en el servidor donde juega ese jugador. Solo si ese servidor es el
-mismo en el que está conectado el streamer (su Steam64 del canal): sin Steam64
-o con el streamer desconectado no hay aviso.
+`warning`) en el servidor donde juega ese jugador, si ese servidor es el mismo
+en el que está conectado el streamer (su Steam64 del canal). Si está en otro
+servidor, el streamer no está conectado o el canal no tiene Steam64, la
+coincidencia se guarda igualmente como `possible` y abre (o toca) la incidencia
+silenciosa `stream_sniping_possible` (severidad `info`), con el motivo en la
+evidencia (`reason` y, si se conoce, `streamer_server_id`).
 
 **Es un indicio, no una prueba.** Solo pilla al sniper descuidado: quien mire sin
 sesión iniciada o con otra cuenta es invisible. De ahí la severidad `warning`,
@@ -42,8 +45,14 @@ from .chatty import (
 )
 from .config import ChattyConfig
 
-#: Regla de la bandeja de incidencias.
+#: Reglas de la bandeja de incidencias: mismo servidor y posible (silenciosa).
 RULE = "stream_sniping_suspect"
+RULE_POSSIBLE = "stream_sniping_possible"
+
+#: Motivos de una coincidencia `possible` (van en `evidence.reason`).
+REASON_OTHER_SERVER = "other_server"
+REASON_STREAMER_OFFLINE = "streamer_offline"
+REASON_NO_STREAMER_STEAM64 = "no_streamer_steam64"
 
 #: Etiqueta humana del origen del nick (va al título).
 SOURCE_LABELS: dict[str, str] = {
@@ -464,7 +473,7 @@ def evaluate_alert(
         "matches": 0,
         "channels": 0,
     }
-    keep: set[str] = set()
+    keep: dict[str, set[str]] = {RULE: set(), RULE_POSSIBLE: set()}
     pending_matches: list[dict[str, Any]] = []
     presence_by_channel: dict[int, list[dict[str, Any]]] = {}
     for row in store.open_presences():
@@ -502,21 +511,17 @@ def evaluate_alert(
         ]
         if not viewers:
             continue
-        # Solo cuenta quien juega en el mismo servidor que el streamer: un
-        # espectador que se parece a un jugador de otro servidor no puede
-        # sniparle (petición del dueño, 18-12-2026). Sin Steam64 del streamer o
-        # con el streamer desconectado no se sabe dónde juega: no hay aviso.
+        # Mismo servidor que el streamer: `sniping`. Cualquier otro jugador
+        # conectado (menos el propio streamer) deja historial como `possible`,
+        # también si no se sabe dónde juega el streamer.
         streamer = str(channel["streamer_steam64"] or "").strip()
         streamer_server = candidates.get(streamer, "") if streamer else ""
-        if not streamer_server:
-            continue
-        players = {
-            steam64: server_id
-            for steam64, server_id in candidates.items()
-            if steam64 != streamer and server_id == streamer_server
-        }
-        if not players:
-            continue
+        if not streamer:
+            reason = REASON_NO_STREAMER_STEAM64
+        elif not streamer_server:
+            reason = REASON_STREAMER_OFFLINE
+        else:
+            reason = REASON_OTHER_SERVER
         found = [
             match
             for match in find_matches(
@@ -527,7 +532,7 @@ def evaluate_alert(
                 ignore_names=spec.ignore_names,
                 matcher=matcher,
             )
-            if match["steam64"] in players
+            if match["steam64"] != streamer
         ]
         if not found:
             continue
@@ -539,11 +544,14 @@ def evaluate_alert(
         for match in found:
             grouped.setdefault(str(match["steam64"]), []).append(match)
         for steam64, group in grouped.items():
-            server_id = players.get(steam64, "")
+            server_id = candidates.get(steam64, "")
+            sniping = bool(streamer_server) and server_id == streamer_server
+            rule = RULE if sniping else RULE_POSSIBLE
+            match_kind = "sniping" if sniping else "possible"
             key = incidents.entity_key(
                 "player", steam64, suffix=f"{channel['login']}:{day_suffix(moment)}"
             )
-            keep.add(key)
+            keep[rule].add(key)
             summary["matches"] += len(group)
             best = max(group, key=lambda item: float(item["score"]))
             mode = "irc" if mode_of is None else str(mode_of(channel_id) or "irc")
@@ -571,6 +579,10 @@ def evaluate_alert(
                     ]
                 ],
             }
+            if not sniping:
+                evidence["reason"] = reason
+                if streamer_server:
+                    evidence["streamer_server_id"] = streamer_server
             title = evidence_title(
                 player_name=str(best["player_name"]),
                 name_source=str(best["name_source"]),
@@ -581,7 +593,7 @@ def evaluate_alert(
             try:
                 opened = incidents._open_or_touch_incident(  # noqa: SLF001 - pieza compartida
                     cfg.db_path,
-                    rule=RULE,
+                    rule=rule,
                     kind="player",
                     key=key,
                     title=title,
@@ -598,7 +610,7 @@ def evaluate_alert(
                 central_store.set_incident_server(
                     key, server_id, accounts=[steam64], now=moment
                 )
-            active = audit.find_active_incident(cfg.db_path, RULE, key)
+            active = audit.find_active_incident(cfg.db_path, rule, key)
             for match in group:
                 pending_matches.append(
                     {
@@ -608,6 +620,7 @@ def evaluate_alert(
                         "player_name": str(match["player_name"]),
                         "name_source": str(match["name_source"]),
                         "score": float(match["score"]),
+                        "kind": match_kind,
                         "at": moment,
                         "server_id": server_id,
                         "incident_id": None if active is None else int(active["id"]),
@@ -619,24 +632,25 @@ def evaluate_alert(
         store.upsert_matches(pending_matches)
 
     # Cierre automático: la condición lleva `close_after` segundos sin cumplirse.
-    for incident in audit.active_incidents(cfg.db_path, RULE):
-        key = str(incident["entity_key"])
-        if key in keep:
-            continue
-        last = incident.get("last_event_at") or incident.get("updated_at") or incident.get("opened_at")
-        try:
-            last_at = float(last)
-        except (TypeError, ValueError):
-            last_at = moment
-        if moment - last_at < window:
-            continue
-        incidents._close_incident(  # noqa: SLF001 - misma pieza que las demás reglas
-            cfg.db_path,
-            incident,
-            moment,
-            note="el espectador ya no está o el jugador se desconectó",
-        )
-        summary["closed"] += 1
+    for rule in (RULE, RULE_POSSIBLE):
+        for incident in audit.active_incidents(cfg.db_path, rule):
+            key = str(incident["entity_key"])
+            if key in keep[rule]:
+                continue
+            last = incident.get("last_event_at") or incident.get("updated_at") or incident.get("opened_at")
+            try:
+                last_at = float(last)
+            except (TypeError, ValueError):
+                last_at = moment
+            if moment - last_at < window:
+                continue
+            incidents._close_incident(  # noqa: SLF001 - misma pieza que las demás reglas
+                cfg.db_path,
+                incident,
+                moment,
+                note="el espectador ya no está o el jugador se desconectó",
+            )
+            summary["closed"] += 1
     return summary
 
 

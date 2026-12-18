@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS chatty_matches (
     player_name  TEXT NOT NULL,
     name_source  TEXT NOT NULL,
     match_rule   TEXT NOT NULL DEFAULT 'approx',
+    kind         TEXT NOT NULL DEFAULT 'sniping',
     score        REAL NOT NULL DEFAULT 0,
     first_at     REAL NOT NULL,
     last_at      REAL NOT NULL,
@@ -221,10 +222,15 @@ CHANNEL_MIGRATIONS: dict[str, str] = {
     "account_checked_at": "REAL",
 }
 
-#: Columnas añadidas a `chatty_matches` (PLAN-FINAL §4.B añade `score`).
+#: Columnas añadidas a `chatty_matches` (PLAN-FINAL §4.B añade `score`;
+#: el historial de posibles stream sniping añade `kind`).
 MATCH_MIGRATIONS: dict[str, str] = {
     "score": "REAL NOT NULL DEFAULT 0",
+    "kind": "TEXT NOT NULL DEFAULT 'sniping'",
 }
+
+#: Valores de `chatty_matches.kind`.
+MATCH_KINDS = ("sniping", "possible")
 
 
 #: Centinela para «no tocar este campo» en `ChattyStore.update_channel`.
@@ -1715,6 +1721,7 @@ class ChattyStore:
                 str(row["player_name"]),
                 str(row["name_source"]),
                 str(row.get("match_rule") or "approx"),
+                "possible" if str(row.get("kind") or "") == "possible" else "sniping",
                 float(row.get("score") or 0.0),
                 float(row["at"]),
                 float(row["at"]),
@@ -1729,10 +1736,14 @@ class ChattyStore:
             conn.executemany(
                 "INSERT INTO chatty_matches "
                 "(channel_id, steam64, server_id, viewer_login, player_name, name_source, "
-                " match_rule, score, first_at, last_at, incident_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT"
+                " match_rule, kind, score, first_at, last_at, incident_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT"
                 "(channel_id, steam64, viewer_login, name_source, player_name) "
                 "DO UPDATE SET last_at = excluded.last_at, score = excluded.score, "
+                # `sniping` gana: una coincidencia `possible` posterior no
+                # rebaja una fila que ya era `sniping`; al revés sí sube.
+                "kind = CASE WHEN excluded.kind = 'sniping' THEN 'sniping' "
+                "ELSE chatty_matches.kind END, "
                 "server_id = CASE WHEN excluded.server_id <> '' "
                 "THEN excluded.server_id ELSE chatty_matches.server_id END, "
                 "incident_id = coalesce(excluded.incident_id, chatty_matches.incident_id)",
@@ -1756,6 +1767,7 @@ class ChattyStore:
         server_id: str = "",
         incident_id: int | None = None,
         match_rule: str = "approx",
+        kind: str = "sniping",
     ) -> int:
         """Registra la coincidencia y devuelve su `id` (una fila por clave)."""
         conn = self._conn()
@@ -1763,10 +1775,14 @@ class ChattyStore:
             conn.execute(
                 "INSERT INTO chatty_matches "
                 "(channel_id, steam64, server_id, viewer_login, player_name, name_source, "
-                " match_rule, score, first_at, last_at, incident_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT"
+                " match_rule, kind, score, first_at, last_at, incident_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT"
                 "(channel_id, steam64, viewer_login, name_source, player_name) "
                 "DO UPDATE SET last_at = excluded.last_at, score = excluded.score, "
+                # `sniping` gana: una coincidencia `possible` posterior no
+                # rebaja una fila que ya era `sniping`; al revés sí sube.
+                "kind = CASE WHEN excluded.kind = 'sniping' THEN 'sniping' "
+                "ELSE chatty_matches.kind END, "
                 "server_id = CASE WHEN excluded.server_id <> '' "
                 "THEN excluded.server_id ELSE chatty_matches.server_id END, "
                 "incident_id = coalesce(excluded.incident_id, chatty_matches.incident_id)",
@@ -1778,6 +1794,7 @@ class ChattyStore:
                     str(player_name),
                     str(name_source),
                     str(match_rule),
+                    "possible" if str(kind) == "possible" else "sniping",
                     float(score),
                     float(at),
                     float(at),
@@ -1802,6 +1819,7 @@ class ChattyStore:
         steam64: str | None = None,
         since: float | None = None,
         limit: int = 500,
+        kind: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["1 = 1"]
         params: list[Any] = []
@@ -1815,6 +1833,9 @@ class ChattyStore:
         if since is not None:
             clauses.append("m.last_at >= ?")
             params.append(float(since))
+        if kind:
+            clauses.append("m.kind = ?")
+            params.append(str(kind))
         conn = self._conn()
         try:
             rows = conn.execute(
@@ -1835,6 +1856,7 @@ class ChattyStore:
                 "player_name": str(row["player_name"]),
                 "name_source": str(row["name_source"]),
                 "match_rule": str(row["match_rule"]),
+                "kind": str(row["kind"] or "sniping"),
                 "score": float(row["score"] or 0.0),
                 "first_at": float(row["first_at"]),
                 "last_at": float(row["last_at"]),

@@ -785,7 +785,7 @@ def test_get_incidents_lists_rules_and_ingest_state(tmp_path: Path, profile_copy
         "save_failed",
         "build_blocked_daily",
     }
-    assert body["counts"] == {"open_critical": 2, "open_warning": 1}
+    assert body["counts"] == {"open_critical": 2, "open_warning": 1, "open_info": 0}
     by_rule = {item["rule"]: item for item in body["incidents"]}
     # Horas del evento (§ V2t): las del `.jsonl`, no las del panel.
     assert by_rule["save_failed"]["first_event_iso"] == "2026-12-10T09:05:00+00:00"
@@ -854,7 +854,7 @@ def test_get_incidents_filters_and_validation(tmp_path: Path, profile_copy: Path
         assert limited["count"] == 1
 
         assert client.get("/api/incidents", params={"state": "bogus"}).status_code == 400
-        assert client.get("/api/incidents", params={"severity": "info"}).status_code == 400
+        assert client.get("/api/incidents", params={"severity": "bogus"}).status_code == 400
         # Un filtro vacío (lo manda la interfaz al limpiar) no es un error.
         assert client.get("/api/incidents", params={"severity": ""}).status_code == 200
 
@@ -947,7 +947,7 @@ def test_state_exposes_the_header_counters(tmp_path: Path, profile_copy: Path):
     cfg = make_config(tmp_path, profile_dir=profile_copy)
     with logged_client(cfg, incidents_interval=0) as client:
         body = client.get("/api/state").json()
-        assert body["incidents"] == {"open_critical": 0, "open_warning": 0}
+        assert body["incidents"] == {"open_critical": 0, "open_warning": 0, "open_info": 0}
 
         _seed(cfg)
         _seed(
@@ -958,7 +958,7 @@ def test_state_exposes_the_header_counters(tmp_path: Path, profile_copy: Path):
             key=f"player:{STEAM64}@2026-12-10",
         )
         body = client.get("/api/state").json()
-        assert body["incidents"] == {"open_critical": 1, "open_warning": 1}
+        assert body["incidents"] == {"open_critical": 1, "open_warning": 1, "open_info": 0}
 
 
 # -- tarea de fondo ----------------------------------------------------------

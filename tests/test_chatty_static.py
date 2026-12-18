@@ -55,6 +55,7 @@ def test_index_has_the_chatty_view_and_loads_it(tmp_path: Path):
         "chatty-present-body",
         "chatty-feed-body",
         "chatty-feed-more",
+        "chatty-matches-kind",
         "chatty-matches-body",
         "chatty-download-csv",
         "chatty-device-code",
@@ -73,7 +74,8 @@ def test_app_js_registers_chatty_right_after_chat():
     assert 'chatty: "t"' in source
     assert 'if (name === "chatty") return window.Chatty?.load(force);' in source
     assert 'if (name !== "chatty") window.Chatty?.stop();' in source
-    assert 'stream_sniping_suspect: "Posible stream sniping"' in source
+    assert 'stream_sniping_suspect: "Stream sniping (mismo servidor)"' in source
+    assert 'stream_sniping_possible: "Posible stream sniping (silenciosa)"' in source
 
 
 def test_chatty_js_escapes_what_the_server_sends():

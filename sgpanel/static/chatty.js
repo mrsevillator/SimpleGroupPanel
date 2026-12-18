@@ -900,7 +900,11 @@
     }
   }
 
-  // -- coincidencias recientes (PLAN-BASE §5) ------------------------------
+  // -- historial de coincidencias ------------------------------------------
+
+  function matchLabels(match) {
+    return { source: SOURCES[match.name_source], mode: MODES[match.presence_mode]?.[0] };
+  }
 
   function matchPlayer(match) {
     const name = esc(match.player_name || "—");
@@ -921,16 +925,22 @@
     const body = node("chatty-matches-body");
     if (!body) return;
     if (!state.matches.length) {
-      put(body, empty(8, "Sin coincidencias registradas todavía."));
+      const filtered = state.filters.matches.size || node("chatty-matches-kind")?.value;
+      put(body, empty(9, filtered ? "No hay coincidencias con estos filtros en los últimos 30 días."
+        : "Sin coincidencias en los últimos 30 días."));
       return;
     }
     const rows = state.matches.map((match) => {
       const channel = match.channel?.login || match.channel || "—";
-      const source = SOURCES[match.name_source] || match.name_source || "—";
-      const incident = match.incident_id
-        ? `<button type="button" class="row-link" data-focus="incident:${esc(match.incident_id)}">Incidencia</button>`
+      const source = matchLabels(match).source || match.name_source || "—";
+      const type = match.kind === "sniping" ? badge("Stream sniping", "warn") : badge("Posible");
+      const incident = match.incident_id && allowedView("incidents")
+        ? `<button type="button" class="row-link" data-match-incident="${esc(match.incident_id)}" data-server-id="${esc(match.server_id)}"
+            data-focus="chatty-incident:${esc(match.incident_id)}:${esc(match.id)}" aria-haspopup="dialog"
+            aria-label="Abrir incidencia de ${esc(match.player_name || match.viewer_login)} en ${esc(channel)}">Incidencia</button>`
         : '<span class="secondary">—</span>';
       return `<tr>
+        <td>${type}</td>
         <td class="mono">${esc(channel)}</td>
         <td class="mono">${esc(match.viewer_login || "—")}</td>
         <td>${matchPlayer(match)}</td>
@@ -945,10 +955,13 @@
   }
 
   async function loadMatches() {
+    if (!state.enabled) return;
     const seq = ++state.matchesSeq;
     try {
       const params = channelParams("matches");
-      params.set("limit", "50");
+      params.set("limit", "1000");
+      const kind = node("chatty-matches-kind")?.value;
+      if (kind) params.set("kind", kind);
       const data = await call("/api/chatty/matches?" + params);
       if (seq !== state.matchesSeq) return;
       state.matches = Array.isArray(data?.matches) ? data.matches : [];
@@ -956,7 +969,7 @@
     } catch (error) {
       if (seq !== state.matchesSeq) return;
       const body = node("chatty-matches-body");
-      if (body) put(body, empty(8, error.message, true));
+      if (body) put(body, empty(9, error.message, true));
     }
   }
 
@@ -971,12 +984,19 @@
       const data = await call("/api/chatty/channels");
       if (seq !== state.seq) return;
       state.enabled = data?.enabled !== false;
+      const matchKind = node("chatty-matches-kind");
+      if (matchKind) matchKind.disabled = !state.enabled;
       state.capabilities = data?.capabilities && typeof data.capabilities === "object" ? data.capabilities : {};
       state.maxChannels = Number(data?.max_channels) || 0;
       state.maxFilterChannels = Number(data?.max_filter_channels) || 50;
       state.channels = Array.isArray(data?.channels) ? data.channels : [];
+      const disabledMessage = "Chatty no está activado en panel.toml.";
       if (!state.enabled) {
-        showStatus("Chatty no está activado en panel.toml. La vista no captura nada hasta que se active.");
+        showStatus(disabledMessage + " La vista no captura nada hasta que se active.");
+        state.matchesSeq++;
+        state.matches = [];
+        const body = node("chatty-matches-body");
+        if (body) put(body, empty(9, disabledMessage));
       } else {
         showStatus("");
       }
@@ -985,8 +1005,8 @@
       renderChannels();
       renderAccounts();
       if (!state.enabled) {
-        renderPresentError("Chatty no está activado en panel.toml.");
-        state.feed = { rows: [], next: null, loaded: 0, matched: 0, error: "Chatty no está activado en panel.toml." };
+        renderPresentError(disabledMessage);
+        state.feed = { rows: [], next: null, loaded: 0, matched: 0, error: disabledMessage };
         injectKinds();
         renderFeed();
         return;
@@ -1077,6 +1097,7 @@
     setupChannelPicker("present", loadPresent);
     setupChannelPicker("feed", () => loadFeed(true));
     setupChannelPicker("matches", loadMatches);
+    node("chatty-matches-kind")?.addEventListener("change", loadMatches);
     window.addEventListener("scroll", positionPicker, { passive: true });
     window.addEventListener("resize", positionPicker);
     const closeOutside = (event) => {
@@ -1146,5 +1167,5 @@
     // Twitch y el usuario puede volver a la vista mientras tanto.
   }
 
-  window.Chatty = { setup, load, stop };
+  window.Chatty = { setup, load, stop, matchLabels };
 })();

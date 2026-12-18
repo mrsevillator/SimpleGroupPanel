@@ -47,7 +47,7 @@ const ids = ["tab-chatty","chatty-download-csv","chatty-download-jsonl","chatty-
   "chatty-feed-search","chatty-feed-suspects","chatty-feed-total","chatty-kinds","chatty-period",
   "chatty-present-body","chatty-present-channel","chatty-present-meta","chatty-present-note","chatty-present-search",
   "chatty-feed-options","chatty-present-options","chatty-matches-channel","chatty-matches-options",
-  "chatty-matches-body","chatty-channels","chatty-status"];
+  "chatty-matches-body","chatty-matches-kind","chatty-channels","chatty-status"];
 for (const id of ids) els[id] = makeEl(id);
 for (const name of ["present", "feed", "matches"]) {
   const button = els["chatty-" + name + "-channel"], options = els["chatty-" + name + "-options"];
@@ -203,7 +203,7 @@ CASE_CHANNELS = r'''
   choose("feed", "2");
   const both = take("/events?channel=1&channel=2");
   choose("matches", "2");
-  const previous = take("/matches?channel=2&limit=50");
+  const previous = take("/matches?channel=2&limit=1000");
   choose("matches", "1");
   take("/matches?channel=2&channel=1").resolve({ matches: [{ viewer_login: "vigente" }] });
   both.resolve({ events: [], matched: 0, kinds: {} });
@@ -225,6 +225,77 @@ CASE_CHANNELS = r'''
   if (els["chatty-feed-channel"].textContent !== "Canales: Todos") fail("resumen incorrecto");
   process.exit(0);
 })().catch((e) => { console.error("FALLO", (e && e.stack) || e); process.exit(1); });
+'''
+
+
+CASE_MATCH_TYPES = r'''
+(async () => {
+  await boot();
+  const kind = els["chatty-matches-kind"], body = els["chatty-matches-body"];
+  ctx.badge = (label, tone = "") => "[" + label + "|" + tone + "]";
+  choose("matches", "2");
+  const all = take("/matches?");
+  if (all.url.includes("kind=")) fail(all.url);
+  kind.value = "sniping";
+  kind.listeners.change[0]();
+  const warning = take("/matches?channel=2&limit=1000&kind=sniping");
+  kind.value = "possible";
+  kind.listeners.change[0]();
+  take("/matches?channel=2&limit=1000&kind=possible").resolve({ matches: [
+    { id: 8, incident_id: 17, server_id: "nexo-2", kind: "possible", viewer_login: "ana" },
+  ] });
+  await settle();
+  warning.resolve({ matches: [{ kind: "sniping", viewer_login: "tarde" }] });
+  all.reject(new Error("petición anterior"));
+  await settle();
+  if (!/<tr>\s*<td>\[Posible\|\]<\/td>/.test(body.innerHTML) ||
+      !body.innerHTML.includes('data-match-incident="17"') || !body.innerHTML.includes('data-server-id="nexo-2"')) fail(body.innerHTML);
+  kind.value = "";
+  kind.listeners.change[0]();
+  const reset = take("/matches?channel=2&limit=1000");
+  if (reset.url.includes("kind=")) fail(reset.url);
+  reset.resolve({ matches: [{ kind: "sniping", incident_id: 18 }] });
+  await settle();
+  if (!/<tr>\s*<td>\[Stream sniping\|warn\]<\/td>/.test(body.innerHTML) ||
+      !body.innerHTML.includes('data-match-incident="18"')) fail(body.innerHTML);
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
+CASE_MATCH_STATUS = r'''
+(async () => {
+  const kind = els["chatty-matches-kind"], body = els["chatty-matches-body"];
+  ctx.empty = (columns, text) => columns + ":" + text;
+  kind.disabled = true;
+  await boot();
+  if (kind.disabled || body.innerHTML !== "9:Sin coincidencias en los últimos 30 días.") fail(body.innerHTML);
+  kind.value = "possible";
+  kind.listeners.change[0]();
+  take("/matches?limit=1000&kind=possible").resolve({ matches: [] });
+  await settle();
+  if (!body.innerHTML.includes("con estos filtros")) fail(body.innerHTML);
+  kind.value = "";
+  choose("matches", "1");
+  take("/matches?channel=1&limit=1000").resolve({ matches: [] });
+  await settle();
+  if (!body.innerHTML.includes("con estos filtros")) fail(body.innerHTML);
+
+  kind.listeners.change[0]();
+  const late = take("/matches?");
+  const disabling = Chatty.load(true);
+  take("/api/chatty/channels").resolve({ enabled: false, channels: [] });
+  await disabling;
+  late.resolve({ matches: [{ viewer_login: "tarde" }] });
+  await settle();
+  if (!kind.disabled || !els["chatty-matches-channel"].disabled ||
+      body.innerHTML !== "9:Chatty no está activado en panel.toml.") fail(body.innerHTML);
+  kind.listeners.change[0]();
+  if (pending.length) fail("petición con Chatty desactivado: " + pending[0].url);
+  await boot();
+  if (kind.disabled || !body.innerHTML.startsWith("9:Sin coincidencias")) fail("no se reactivó el historial");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
 '''
 
 
@@ -356,6 +427,14 @@ def test_sin_tipos_marcados_la_descarga_no_arrastra_la_busqueda_anterior(tmp_pat
 
 def test_filtros_independientes_y_descargas_ante_respuestas_tardias(tmp_path: Path):
     _run_case(tmp_path, CASE_CHANNELS)
+
+
+def test_historial_por_tipo_conserva_canal_y_descarta_respuestas_y_errores_tardios(tmp_path: Path):
+    _run_case(tmp_path, CASE_MATCH_TYPES)
+
+
+def test_historial_vacio_filtrado_y_desactivado_con_lectura_en_vuelo(tmp_path: Path):
+    _run_case(tmp_path, CASE_MATCH_STATUS)
 
 
 def test_todo_sin_filtros_conserva_la_consulta_vacia_hasta_el_debounce(tmp_path: Path):

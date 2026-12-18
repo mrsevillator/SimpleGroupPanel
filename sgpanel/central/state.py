@@ -35,6 +35,7 @@ from .identities import CftoolsIdentities
 from .icons import IconStore
 from .inventory import RefreshOrders
 from .nexobot import NexoBot
+from .notes import PlayerNotes
 from .store import Store
 from .tasks import TaskStore
 
@@ -110,6 +111,9 @@ class Central:
         # BD del central para que sobrevivan al reinicio.
         self.identities = CftoolsIdentities(cfg.db_path)
         self.cftools = CftoolsClient(spec.cftools, identities=self.identities)
+        # BRIEF player-notes: notas, Twitch y usuario de un jugador, ligados al
+        # Steam64 (compartidos por todos los servidores del central).
+        self.notes = PlayerNotes(cfg.db_path)
         # Chatty (PLAN-FINAL §4.E): esquema y datos, cuentas de Twitch y el
         # servicio de captura. El servicio no arranca hilos hasta que el
         # `lifespan` llama a `start()` y `[central.chatty] enabled = true`.

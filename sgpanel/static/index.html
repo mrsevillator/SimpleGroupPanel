@@ -929,6 +929,40 @@
   </div>
 </dialog>
 
+<dialog id="notes-editor" class="modal" aria-labelledby="notes-title">
+  <form id="notes-form" autocomplete="off">
+    <div class="dialog-bar">
+      <h2 id="notes-title">Editar notas del equipo</h2>
+      <button class="icon-button" type="button" data-close aria-label="Cerrar formulario"><span data-icon="close"></span></button>
+    </div>
+    <div class="dialog-pad">
+      <p class="muted">Los cambios se aplican a todos los servidores. Deja un campo vacío para borrarlo.</p>
+      <div class="field">
+        <div><label for="player-alias">Usuario personalizado</label><small id="player-alias-count"></small></div>
+        <input id="player-alias" name="alias" autofocus data-limit="64" aria-describedby="player-alias-count player-alias-error">
+        <span id="player-alias-error" role="alert"></span>
+      </div>
+      <div class="field">
+        <label for="player-twitch">Twitch</label>
+        <input id="player-twitch" name="twitch" placeholder="https://www.twitch.tv/canal" autocapitalize="none" spellcheck="false"
+               aria-describedby="player-twitch-help player-twitch-error">
+        <small id="player-twitch-help">URL del canal o nombre de 3 a 25 caracteres (a–z, A–Z, 0–9 y _).</small>
+        <span id="player-twitch-error" role="alert"></span>
+      </div>
+      <div class="field">
+        <div><label for="player-notes">Notas</label><small id="player-notes-count"></small></div>
+        <textarea id="player-notes" name="notes" rows="6" data-limit="4000" aria-describedby="player-notes-count player-notes-error"></textarea>
+        <span id="player-notes-error" role="alert"></span>
+      </div>
+      <p class="notice error" id="notes-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="button" data-close>Cancelar</button>
+      <button type="submit" class="button accent">Guardar</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="action-dialog" class="modal" aria-labelledby="action-title" aria-describedby="action-description">
   <form id="action-form">
     <div class="dialog-bar"><span data-icon="terminal"></span><h2 id="action-title"></h2><button type="button" class="icon-button" data-close aria-label="Cerrar diálogo"><span data-icon="close"></span></button></div>

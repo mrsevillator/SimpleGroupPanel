@@ -49,6 +49,8 @@ PERMISSIONS: tuple[str, ...] = (
     # Kanban de tareas por servidor (Panel 2.0, solo en el central).
     "tasks.view",
     "tasks.edit",
+    # BRIEF player-notes: editar notas, Twitch y usuario del jugador.
+    "players.notes",
     PERM_GRANT,
 )
 
@@ -93,6 +95,8 @@ ROLE_TEMPLATES: dict[str, tuple[str, ...]] = {
         # Kanban de tareas por servidor (Panel 2.0).
         "tasks.view",
         "tasks.edit",
+        # BRIEF player-notes: notas, Twitch y usuario del jugador.
+        "players.notes",
     ),
 }
 

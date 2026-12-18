@@ -178,6 +178,15 @@ def test_identity_serves_known_dayz_name_and_profile(tmp_path: Path) -> None:
         "dayz_name": "NombreDayZ",
         "steam_name": "SteamDev",
         "avatar_url": AVATAR,
+        # BRIEF player-notes: con `players.view` llegan las notas (vacías aún).
+        "notes": {
+            "notes": "",
+            "twitch": "",
+            "alias": "",
+            "updated_at": None,
+            "updated_by": None,
+        },
+        "can_edit_notes": False,
     }
 
 
@@ -204,6 +213,15 @@ def test_identity_does_not_wait_for_steam_and_leaves_the_refresh_queued(
             "dayz_name": "",
             "steam_name": "",
             "avatar_url": "",
+            # BRIEF player-notes: con `players.view` llegan las notas (vacías aún).
+            "notes": {
+                "notes": "",
+                "twitch": "",
+                "alias": "",
+                "updated_at": None,
+                "updated_by": None,
+            },
+            "can_edit_notes": False,
         }
         assert len(jobs) == 1  # el refresco quedó pedido
         assert client.app.state.name_refresher.busy is True

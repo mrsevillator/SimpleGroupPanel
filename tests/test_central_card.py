@@ -26,6 +26,8 @@ from .central_helpers import (
 )
 
 CARD = "/api/servers/nexo-1/me/card"
+AVATAR = "https://avatars.steamstatic.com/principal_medium.jpg"
+ALT_AVATAR = "https://avatars.steamstatic.com/alternativa_medium.jpg"
 
 
 def _send(client, server_id: str = "nexo-1", token: str = "tok-machine-a", **kwargs):
@@ -82,6 +84,49 @@ def test_self_card_without_players_view(tmp_path: Path):
     assert player["last_event"]["position"] is None
 
 
+def test_card_has_steam_profiles_even_without_a_character(tmp_path: Path):
+    cfg = make_central_config(tmp_path)
+    _declare_alt(cfg, PLAYER, OTHER)
+    with central_client(cfg, principal("players.view", steam64=PLAYER)) as client:
+        users.record_name_attempt(cfg.db_path, PLAYER, "Principal", T0, avatar_url=AVATAR, ok=True)
+        users.record_name_attempt(cfg.db_path, OTHER, "Otra", T0, avatar_url=ALT_AVATAR, ok=True)
+        _send(client, players=[])
+        own, alt = client.get(CARD).json()["accounts"]
+
+    assert own["player"] is alt["player"] is None
+    assert (own["steam_name"], own["avatar_url"]) == ("Principal", AVATAR)
+    assert (alt["steam_name"], alt["avatar_url"]) == ("Otra", ALT_AVATAR)
+
+
+def test_me_uses_the_cached_avatar_only_if_users_has_none(tmp_path: Path):
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(steam64=PLAYER)) as client:
+        # Steam ya conocía al jugador antes de su primer acceso al panel.
+        users.record_name_attempt(cfg.db_path, PLAYER, "Steam", T0, avatar_url=AVATAR, ok=True)
+        users.record_login(cfg.db_path, PLAYER, "Central", T0 + 1)
+        assert not users.get(cfg.db_path, PLAYER)["avatar_url"]
+        _send(client)
+        assert client.get("/api/me").json()["avatar_url"] == AVATAR
+        assert client.get(CARD).json()["accounts"][0]["avatar_url"] == AVATAR
+
+        with audit.connect(cfg.db_path) as conn:
+            conn.execute("UPDATE users SET avatar_url = ? WHERE steam64 = ?", (ALT_AVATAR, PLAYER))
+        assert client.get("/api/me").json()["avatar_url"] == ALT_AVATAR
+        assert client.get(CARD).json()["accounts"][0]["avatar_url"] == ALT_AVATAR
+
+
+def test_me_and_card_reject_an_untrusted_cached_avatar(tmp_path: Path):
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(steam64=PLAYER)) as client:
+        users.record_name_attempt(
+            cfg.db_path, PLAYER, "Steam", T0, avatar_url="https://example.org/avatar.jpg", ok=True
+        )
+        users.record_login(cfg.db_path, PLAYER, "Central", T0 + 1)
+        _send(client)
+        assert client.get("/api/me").json()["avatar_url"] == ""
+        assert client.get(CARD).json()["accounts"][0]["avatar_url"] == ""
+
+
 def test_card_has_no_parameter_for_another_player(tmp_path: Path):
     """No hay manera de pedir la ficha de otro: la query no se mira."""
     cfg = make_central_config(tmp_path)
@@ -133,6 +178,7 @@ def test_an_alt_without_players_view_is_listed_but_hidden(tmp_path: Path):
     cfg = make_central_config(tmp_path)
     _declare_alt(cfg, PLAYER, OTHER)
     with central_client(cfg, principal(steam64=PLAYER)) as client:
+        users.record_name_attempt(cfg.db_path, OTHER, "Otra", T0, avatar_url=ALT_AVATAR, ok=True)
         _send(
             client,
             players=[

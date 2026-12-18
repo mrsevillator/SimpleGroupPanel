@@ -266,7 +266,8 @@ function configureAccount(me) {
   }
   const localActions = ["reset", "dissolve_group", "remove_member", "order_reconciled", "incident_seen", "incident_close"];
   put($("#audit-action-list"), Object.entries(auditActions)
-    .filter(([key]) => server ? !key.startsWith("inventory_") && !localActions.includes(key) : !key.startsWith("task_"))
+    .filter(([key]) => server ? !key.startsWith("inventory_") && !localActions.includes(key) :
+      !key.startsWith("task_") && key !== "player_notes_update")
     .map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(""));
   renderNavigation();
   // Preparar una sola vez las vistas disponibles al volver a un servidor real.
@@ -491,6 +492,9 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
       payload?.ok !== false && Number.isInteger(payload?.unread) && payload.unread >= 0) return payload;
   // El envío de chat devuelve el mensaje guardado sin el indicador ok.
   if (response.ok && method === "POST" && path === "/api/chat/messages" && payload?.ok !== false && payload?.message?.id != null) return payload;
+  // El PUT devuelve la ficha de notas guardada directamente.
+  if (response.ok && method === "PUT" && /^\/api\/players\/\d{17}\/notes$/.test(path) && payload?.ok !== false &&
+      ["notes", "alias", "twitch"].every((key) => typeof payload?.[key] === "string")) return payload;
   if (!response.ok || !payload || payload.ok === false || (method !== "GET" && payload.ok !== true)) {
     let detail = payload?.error || payload?.detail;
     if (!taskRoute && response.status === 429 && detail === "demasiadas subidas en curso") detail = "Ya hay cuatro subidas en curso desde tu IP (429).";
@@ -989,6 +993,7 @@ Object.assign(auditActions, {
   login_ok: "Acceso correcto", login_failed: "Acceso fallido", login_denied: "Acceso denegado",
   session_start: "Inicio de sesión", session_end: "Fin de sesión", grant: "Conceder permiso", revoke: "Retirar permiso",
   disable: "Deshabilitar cuenta", enable: "Rehabilitar cuenta", card_view: "Consulta de ficha", map_view: "Consulta de mapa",
+  player_notes_update: "Notas del jugador",
   emergency_link_created: "Enlace de emergencia", incident_seen: "Incidencia vista", incident_close: "Cierre de incidencia",
   task_create: "Crear tarea", task_edit: "Editar tarea", task_move: "Mover tarea",
   task_delete: "Borrar tarea", task_comment_delete: "Borrar comentario de tarea",
@@ -1377,12 +1382,23 @@ function profileSteam(steam, focus) {
   const copy = validSteam(steam) ? `<button type="button" class="button small" data-copy-id="${esc(steam)}" data-focus="${esc(focus)}:copy" aria-label="Copiar Steam64">Copiar</button>` : "";
   return `<div class="profile-steam">${steamProfileLink(steam, focus)}${copy}</div>`;
 }
-function characterHero(steam, name, badges, account, avatar, steamName) {
+function profileAvatar(steam, player, account, emblem = true) {
+  const own = !account?.alt && steam === state.me.steam64;
+  return steamAvatar((!account?.hidden && player?.avatar_url) || account?.avatar_url || (own && state.me.avatar_url), emblem);
+}
+function profileAlias(notes) {
+  if (!notes?.alias) return "";
+  const alias = notes.alias.startsWith("@") ? notes.alias : "@" + notes.alias;
+  return `<bdi class="profile-alias">${esc(alias)}</bdi>`;
+}
+function characterHero(steam, name, badges, account, player) {
   const label = account && (account.alt ? "Cuenta alternativa" : "Cuenta principal");
   const emptyAccount = account && !account.player;
+  const steamName = player?.steam_name;
   const shortcut = cftoolsButton(steam);
-  return `<div class="character-hero">${steamAvatar(avatar || account?.avatar_url, true)}<div>
+  return `<div class="character-hero">${profileAvatar(steam, player, account)}<div>
     ${account ? '<p class="meta">' + label + "</p>" : ""}<h2${account ? "" : ' id="detail-title"'}>${esc(characterName(steam, name, account?.name, account?.steam_name))}</h2>
+    ${profileAlias(player?.notes)}
     ${profileSteam(steam, "card-steam:" + steam)}
     ${steamName && steamName !== name && steamName !== steam ? `<p class="meta">Steam · ${esc(steamName)}</p>` : ""}
     ${emptyAccount ? '<p class="muted">No tienes personaje en este servidor todavía</p>' : ""}
@@ -1393,7 +1409,7 @@ function characterOverview(card, account) {
   if (!card) return characterHero(account.steam64, "", "", account);
   const alive = card.alive == null ? badge("Vida · No disponible") : card.alive ? badge("Vivo", "good") : badge("Muerto", "bad");
   const online = card.online == null ? badge("Conexión · No disponible") : connection(card.online);
-  return characterHero(account?.steam64 || card.steam64, card.name || card.steam_name, alive + online, account, card.avatar_url) +
+  return characterHero(account?.steam64 || card.steam64, card.name || card.steam_name, alive + online, account, card) +
     '<p class="uid-line">UID de DayZ <span class="mono">' + esc(card.uid || unavailable) + "</span></p>";
 }
 // Estadísticas del servidor. Una cifra ausente y un cero se presentan de forma distinta.
@@ -1745,6 +1761,112 @@ function profileData(player, steam, focus) {
     <dl>${field("Steam64", steam, true)}${field("UID de DayZ", player.uid, true)}
     ${field("Nombre en el ADM", player.adm_name)}${field("ID del grupo", player.group_id)}</dl>${uptime}</details>`;
 }
+const twitchLogin = /^[A-Za-z0-9_]{3,25}$/;
+const twitchChannelUrl = /^https:\/\/(?:www\.)?twitch\.tv\/([A-Za-z0-9_]{3,25})\/?$/;
+function teamNotes(player, focus) {
+  const data = player?.notes;
+  const editable = player?.can_edit_notes === true;
+  if (!data) return "";
+  const channel = twitchLogin.test(data.twitch) ? data.twitch : "";
+  if (!editable && !channel && !data.notes) return "";
+  const author = data.updated_by?.name || data.updated_by?.steam64 || "Sin identificar";
+  return `<section class="team-notes" aria-labelledby="team-notes-${esc(focus)}">
+    <div class="notes-heading">
+      <h3 class="profile-label" id="team-notes-${esc(focus)}">${icon("log")}Notas del equipo</h3>
+      ${channel ? `<a href="https://www.twitch.tv/${channel}" target="_blank" rel="noopener noreferrer" data-focus="${esc(focus)}:twitch">Twitch · ${channel}${icon("external")}<span class="sr-only"> (nueva pestaña)</span></a>` : ""}
+      ${editable ? `<button type="button" class="button small" data-edit-notes data-focus="${esc(focus)}:notes" aria-haspopup="dialog">Editar</button>` : ""}
+    </div>
+    ${data.notes ? `<p class="notes-text">${esc(data.notes)}</p>` : ""}
+    ${data.updated_at != null ? `<p class="meta">Última edición: ${esc(author)}, ${eventDate(data.updated_at)}</p>` : ""}
+  </section>`;
+}
+function putProfile(node, html, player) {
+  put(node, html);
+  const edit = node.querySelector("[data-edit-notes]");
+  if (edit) edit.onclick = () => editTeamNotes(edit, player);
+}
+function editTeamNotes(opener, { steam64, notes }) {
+  // El diálogo queda fuera de la ficha para que el sondeo no reemplace el borrador.
+  const dialog = $("#notes-editor"), form = $("#notes-form"), errorBox = $("#notes-error");
+  const fields = $$("input, textarea", form);
+  function fieldError(field, message) {
+    $("#" + field.id + "-error").textContent = message;
+    if (message) field.setAttribute("aria-invalid", "true");
+    else field.removeAttribute("aria-invalid");
+  }
+  function validate(field, submitting) {
+    let text = field.name === "notes" ? field.value : field.value.trim();
+    let message = "";
+    if (field.dataset.limit) {
+      // Contar puntos de código, como len() en el servidor.
+      const count = [...text].length, limit = Number(field.dataset.limit);
+      $("#" + field.id + "-count").textContent = count + " / " + limit;
+      if (count > limit) message = `El máximo es de ${limit} caracteres.`;
+    } else if (submitting && text) {
+      const login = twitchChannelUrl.exec(text)?.[1] ?? text;
+      if (twitchLogin.test(login)) text = login.toLowerCase();
+      else message = "Canal de Twitch inválido. Prueba con «mi_canal» o «https://twitch.tv/mi_canal».";
+    }
+    fieldError(field, message);
+    return text;
+  }
+  notice(errorBox, "");
+  for (const field of fields) {
+    field.value = notes[field.name];
+    validate(field, false);
+    field.oninput = () => validate(field, false);
+  }
+  dialog.oncancel = (event) => { if (form.hasAttribute("aria-busy")) event.preventDefault(); };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (form.hasAttribute("aria-busy")) return;
+    notice(errorBox, "");
+    const changes = {};
+    for (const field of fields) {
+      const value = validate(field, true);
+      if (value !== notes[field.name]) changes[field.name] = value;
+    }
+    const invalid = form.querySelector("[aria-invalid]");
+    if (invalid) { invalid.focus(); return; }
+    if (!Object.keys(changes).length) { dialog.close(); return; }
+    form.setAttribute("aria-busy", "true");
+    for (const control of form.elements) control.disabled = true;
+    let saved;
+    try {
+      saved = await request("/api/players/" + encodeURIComponent(steam64) + "/notes", changes, "PUT");
+    } catch (error) {
+      // El 422 de este contrato identifica el campo en el texto de detail.
+      const field = error.status === 422 && (/twitch/i.test(error.message) ? form.elements.twitch :
+        /usuario/i.test(error.message) ? form.elements.alias : /notas/i.test(error.message) ? form.elements.notes : null);
+      if (field) fieldError(field, error.message);
+      else notice(errorBox, error.message);
+    } finally {
+      form.removeAttribute("aria-busy");
+      for (const control of form.elements) control.disabled = false;
+    }
+    if (!saved) {
+      (form.querySelector("[aria-invalid]") || form.querySelector("[type=submit]")).focus();
+      return;
+    }
+    const card = snapshotPlayers.get(steam64);
+    if (card) card.notes = saved;
+    if (state.selected?.id === steam64 && state.selected.kind === "player") {
+      if (state.selected.identity) state.selected.identity.notes = saved;
+      renderDetail();
+    }
+    if (state.tab === "self") {
+      // El sondeo puede haber reemplazado la ficha mientras se editaba.
+      // Actualiza el botón y el texto visibles antes de devolver el foco.
+      if (shownOwnAccount?.steam64 === steam64 && shownOwnAccount.player?.can_edit_notes) {
+        shownOwnAccount.player.notes = saved;
+        renderOwnAccount(shownOwnAccount);
+      }
+      loadView("self");
+    }
+    dialog.close();
+  };
+  showDialog(dialog, opener);
+}
 function snapshotProfile(player, account) {
   const steam = account?.steam64 || player.steam64;
   const focus = (account ? "account:" : "player:") + steam;
@@ -1768,9 +1890,10 @@ function snapshotProfile(player, account) {
   return `<div class="profile-card">
     <header class="profile-portrait${name.length > 9 ? " long-name" : ""}">
       <svg viewBox="0 0 1000 260" preserveAspectRatio="xMaxYMid slice" aria-hidden="true"><use href="#woodland"/></svg>
-      ${steamAvatar(player.avatar_url || account?.avatar_url, true)}
+      ${profileAvatar(steam, player, account)}
       <div><span class="profile-label">${label}</span>
         <div class="profile-name"><h2${account ? "" : ' id="detail-title"'}>${esc(name)}</h2>${life}</div>
+        ${profileAlias(player.notes)}
         ${profileSteam(steam, focus + "-link")}
         ${group ? `<p>${icon("layers")}${esc(group)}</p>` : ""}</div>
     </header>
@@ -1781,13 +1904,14 @@ function snapshotProfile(player, account) {
       <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
     </div>
     <div class="cf-status" role="status"></div>
+    ${teamNotes(player, focus)}
     <div class="profile-footer"><div>${player.steam_name ? `${icon("user")}<span>Nombre en Steam · <b>${esc(player.steam_name)}</b></span>` : ""}${shortcut}</div>${profileData(player, steam, focus)}</div>
   </div>${shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : ""}
   ${actions ? `<div class="actions character-actions">${actions}</div>` : ""}`;
 }
 function renderProfile(node, player, account) {
   const opened = node.querySelector(".profile-data[open] summary")?.dataset.focus;
-  put(node, snapshotProfile(player, account));
+  putProfile(node, snapshotProfile(player, account), player);
   const details = node.querySelector(".profile-data");
   if (opened && details.querySelector("summary").dataset.focus === opened) details.open = true;
 }
@@ -1796,12 +1920,13 @@ function emptyProfile(account) {
   // `hidden` (p. ej. "sin permiso") solo llega en una alternativa declarada sin
   // `players.view`: la ficha no puede enseñar sus datos de juego.
   const note = account.hidden ? "Datos ocultos: " + esc(account.hidden) : "Sin personaje en este servidor";
-  return `<div class="profile-strip">${steamAvatar(account.avatar_url, true)}<div>
+  return `<div class="profile-strip">${profileAvatar(account.steam64, null, account)}<div>
     <h2>${account.alt ? "Cuenta alternativa" : "Cuenta principal"}</h2><p>${note}</p></div>
     ${steamProfileLink(account.steam64, "card-steam:" + account.steam64)}${shortcut}</div><div class="cf-status" role="status"></div>` +
     (shortcut ? '<p class="notice error cftools-error" role="alert" hidden></p>' : "");
 }
 const ownSelections = new Map();
+let shownOwnAccount = null;
 let pendingOwnChange = null;
 function cancelOwnChange() {
   clearTimeout(pendingOwnChange?.timer);
@@ -1809,6 +1934,7 @@ function cancelOwnChange() {
 }
 function clearOwnPicker() {
   cancelOwnChange();
+  shownOwnAccount = null;
   $("#self-picker").hidden = true;
   const select = $("#self-select");
   select.onchange = null;
@@ -1816,10 +1942,11 @@ function clearOwnPicker() {
   put($("#self-avatar"), "");
   $("#self-status").textContent = "";
 }
-function ownAccountName({ steam64, player, hidden }) {
-  return (!hidden && (player?.name || player?.dayz_name)) || steam64;
+function ownAccountName({ steam64, player, steam_name, hidden }) {
+  return (!hidden && (player?.name || player?.dayz_name || steam_name)) || steam64;
 }
 function renderOwnAccount(account) {
+  shownOwnAccount = account;
   const mount = $("#self-mount");
   const available = !account.hidden && (!account.alt || account.player);
   // Solo cambia la estructura al cambiar de cuenta o perder/recuperar acceso a la ficha.
@@ -1863,7 +1990,7 @@ function renderOwnSnapshot(data) {
     if (!picker.hidden) {
       const value = pendingOwnChange?.to || selected;
       if (select.value !== value) select.value = value;
-      put($("#self-avatar"), steamAvatar((!account.hidden && account.player?.avatar_url) || account.avatar_url));
+      put($("#self-avatar"), profileAvatar(account.steam64, account.player, account, false));
     }
     renderOwnAccount(account);
     if (announce) {
@@ -1906,6 +2033,9 @@ function renderDetail() {
     const { identity, entry } = selected;
     if (card) renderProfile($("#detail-overview"), {
       ...card,
+      // La identidad se pide al abrir y la foto se renueva por sondeo.
+      notes: (identity?.notes?.updated_at ?? 0) > (card.notes?.updated_at ?? 0) ? identity.notes : card.notes ?? identity?.notes,
+      can_edit_notes: card.can_edit_notes ?? identity?.can_edit_notes,
       name: characterName(id, card.dayz_name, identity?.dayz_name, card.name, identity?.name, card.steam_name, identity?.steam_name),
       steam_name: card.steam_name || identity?.steam_name,
       avatar_url: card.avatar_url || identity?.avatar_url,
@@ -1915,11 +2045,12 @@ function renderDetail() {
       // pero se sigue necesitando la foto para las acciones del agente.
       const shortcuts = entryShortcuts(id);
       const name = characterName(id, identity?.dayz_name, identity?.name, identity?.steam_name, entry?.name, selected.name);
-      put($("#detail-overview"), characterHero(id, name, "", null, identity?.avatar_url, identity?.steam_name) +
+      putProfile($("#detail-overview"), characterHero(id, name, "", null, identity) +
+        teamNotes(identity, "player:" + id) +
         '<p class="notice">No hay una ficha actual para este Steam64 en este servidor.</p><div class="cf-status" role="status"></div>' +
         (entry ? facts([["UID de DayZ", entry.uid || unavailable, true], ["Evento", entry.text],
           ["Fecha local", eventDate(entry.t) + " (" + cardDate(entry.t) + ")"], ["Posición", position(entry.pos), true]]) : "") +
-        (shortcuts ? `<div class="actions character-actions">${shortcuts}</div>` : ""));
+        (shortcuts ? `<div class="actions character-actions">${shortcuts}</div>` : ""), identity);
     }
     $("#player-tabs").hidden = true;
     put($("#player-summary"), '<div class="profile-cftools"></div><div class="profile-inventory"></div>');
@@ -2517,6 +2648,12 @@ function clearProfiles(root) {
 }
 function mountLoadout(node, steam, initial) {
   if (!validSteam(steam) || !node.isConnected) return;
+  // Solo la cuenta de la sesión puede consultar su inventario sin inventory.view.
+  if (steam !== state.me.steam64 && !has("inventory.view")) {
+    disposeLoadout(node);
+    node.hidden = true;
+    return;
+  }
   const path = playerPath(steam, "inventory");
   if (node.loadout?.path === path) {
     const view = node.loadout;
@@ -5127,11 +5264,12 @@ const permissionNames = {
   "players.reset": "Resetear personajes", "groups.manage": "Gestionar grupos", "incidents.view": "Ver incidencias",
   "incidents.manage": "Resolver incidencias", "audit.view": "Ver sesiones y auditoría", "users.view": "Ver cuentas", "chat.use": "Usar el chat de administración",
   "chatty.view": "Ver Chatty", "chatty.manage": "Gestionar Chatty",
-  "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "perms.grant": "Gestionar permisos",
+  "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "players.notes": "Editar notas, Twitch y usuario del jugador", "perms.grant": "Gestionar permisos",
 };
 function panelPermissions() {
-  // Tareas, Chatty y las listas de CFTools solo existen en el central.
-  return Object.keys(permissionNames).filter((perm) => server || (!perm.startsWith("tasks.") && !perm.startsWith("chatty.") && !entryLists.some((list) => list.perm === perm)));
+  // Notas, tareas, Chatty y las listas de CFTools solo existen en el central.
+  return Object.keys(permissionNames).filter((perm) => server || (perm !== "players.notes" &&
+    !perm.startsWith("tasks.") && !perm.startsWith("chatty.") && !entryLists.some((list) => list.perm === perm)));
 }
 const roleTemplates = {
   User: [],

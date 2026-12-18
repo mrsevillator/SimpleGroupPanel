@@ -81,6 +81,18 @@ CREATE TABLE IF NOT EXISTS cftools_identities (
     fetched_at  REAL NOT NULL DEFAULT 0,
     miss_until  REAL
 );
+
+-- Notas, Twitch y usuario personalizados de un jugador (BRIEF player-notes):
+-- ligados al Steam64 y compartidos por todos los servidores. Aditiva: una
+-- versión anterior del panel arranca con esta tabla y la ignora.
+CREATE TABLE IF NOT EXISTS player_notes (
+    steam64    TEXT PRIMARY KEY,
+    notes      TEXT NOT NULL DEFAULT '',
+    twitch     TEXT NOT NULL DEFAULT '',
+    alias      TEXT NOT NULL DEFAULT '',
+    updated_at REAL,
+    updated_by TEXT
+);
 """
 
 #: Columnas de la foto que se leen al arrancar.

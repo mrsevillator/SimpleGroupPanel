@@ -391,6 +391,45 @@ class Central:
             key=lambda item: (str(item["name"]).lower(), str(item["steam64"])),
         )
 
+    def task_directory(
+        self,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+        """Lista de asignables, directorio de nombres/fotos y conjunto de Steam64.
+
+        Es el mismo contenido que `_people` de `tasks_routes.py`, aquí para que
+        lo usen tanto las rutas como NexoBot sin importar FastAPI. El
+        directorio incluye perfiles no asignables (p. ej. quien perdió el
+        acceso) para que su nombre y foto se sigan resolviendo al leer.
+        """
+        assignees = self.task_assignees()
+        dayz = self.dayz_names()
+        profiles = self.steam_profiles()
+        directory: dict[str, dict[str, Any]] = {}
+        for steam64, profile in profiles.items():
+            resolved = names.resolve(
+                dayz.get(steam64),
+                profile.get("name", ""),
+                profile.get("avatar_url", ""),
+            )
+            directory[steam64] = {
+                "steam64": steam64,
+                "name": resolved["name"] or steam64,
+                "avatar_url": resolved["avatar_url"],
+            }
+        for steam64 in dayz:
+            if steam64 in directory:
+                continue
+            resolved = names.resolve(dayz.get(steam64), "")
+            directory[steam64] = {
+                "steam64": steam64,
+                "name": resolved["name"] or steam64,
+                "avatar_url": resolved["avatar_url"],
+            }
+        for item in assignees:
+            directory[item["steam64"]] = dict(item)
+        assignables = {str(item["steam64"]) for item in assignees}
+        return assignees, directory, assignables
+
     # -- regla de conflicto (§10) ----------------------------------------
     def _perms_of(self, steam64: str) -> frozenset[str]:
         try:

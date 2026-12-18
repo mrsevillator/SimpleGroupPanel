@@ -216,6 +216,8 @@ def test_answers_a_mention_and_publishes_as_nexobot(tmp_path: Path) -> None:
         "list_files",
         "search_files",
         "read_file",
+        "list_tasks",
+        "task_detail",
     ]
     system = body["messages"][0]
     assert system["role"] == "system" and "NexoBot" in system["content"]

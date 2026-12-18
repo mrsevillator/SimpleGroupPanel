@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from .. import audit, names
+from .. import audit
 from ..deps import (
     Principal,
     form_or_json,
@@ -111,37 +111,10 @@ def _people(
     """Lista de asignables, directorio de nombres/fotos y conjunto de Steam64.
 
     El directorio incluye perfiles no asignables (p. ej. quien perdió el
-    acceso) para que su nombre y foto se sigan resolviendo al leer.
+    acceso) para que su nombre y foto se sigan resolviendo al leer. Vive en
+    `Central.task_directory` para que NexoBot lo reutilice sin FastAPI.
     """
-    central = _central(request)
-    assignees = central.task_assignees()
-    dayz = central.dayz_names()
-    profiles = central.steam_profiles()
-    directory: dict[str, dict[str, Any]] = {}
-    for steam64, profile in profiles.items():
-        resolved = names.resolve(
-            dayz.get(steam64),
-            profile.get("name", ""),
-            profile.get("avatar_url", ""),
-        )
-        directory[steam64] = {
-            "steam64": steam64,
-            "name": resolved["name"] or steam64,
-            "avatar_url": resolved["avatar_url"],
-        }
-    for steam64 in dayz:
-        if steam64 in directory:
-            continue
-        resolved = names.resolve(dayz.get(steam64), "")
-        directory[steam64] = {
-            "steam64": steam64,
-            "name": resolved["name"] or steam64,
-            "avatar_url": resolved["avatar_url"],
-        }
-    for item in assignees:
-        directory[item["steam64"]] = dict(item)
-    assignables = {str(item["steam64"]) for item in assignees}
-    return assignees, directory, assignables
+    return _central(request).task_directory()
 
 
 def _check_rate(request: Request, principal: Principal, moment: float) -> None:

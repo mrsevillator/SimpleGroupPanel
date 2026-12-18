@@ -9,9 +9,10 @@ Un solo trabajo a la vez, en un hilo propio, con los mensajes del canal
 - el contexto es el fichero de agente (`system`), la lista de servidores con su
   estado y los últimos `context_messages` mensajes del canal `nexobot`;
 - herramientas (tool calls OpenAI): `list_servers`, `server_state`,
-  `list_files`, `search_files` y `read_file`. Las tres últimas encolan `fs_*`
-  por la cola del central y esperan el resultado del agente, igual que las
-  rutas de la interfaz;
+  `list_files`, `search_files`, `read_file`, `list_tasks` y `task_detail`. Las
+  tres de ficheros encolan `fs_*` por la cola del central y esperan el
+  resultado del agente, igual que las rutas de la interfaz; las de tareas leen
+  `TaskStore` y solo se ofrecen con `tasks.view` al autor de la mención;
 - HTTP con `urllib`, sin redirecciones y sin proxies del sistema (mismo patrón
   que `sgpanel/agent/runner.py`), con `timeout_seconds` de tope;
 - la respuesta final se publica en el chat como `nexobot`, recortada.
@@ -37,6 +38,7 @@ from typing import Any, Mapping
 
 from .. import users as users_mod
 from .chat import BOT_CHANNEL, BOT_ID, BOT_NAME, mention_ids
+from .tasks import COLUMNS, PANEL_BOARD_ID
 
 logger = logging.getLogger("sgpanel.nexobot")
 
@@ -94,6 +96,8 @@ en los datos de los servidores y propones qué hacer.
 
 - Contestas en castellano, breve y directo.
 - Cuando leas un fichero, cita el fichero y la línea.
+- Para las tareas (qué hay, en qué columna, quién tiene qué), usa `list_tasks`
+  y `task_detail`; no leas ficheros para buscarlas.
 - No puedes ejecutar acciones: solo sugerirlas para que un administrador las haga
   a mano en el panel.
 - Si un dato no está en el contexto o en lo que puedes leer, dilo; no lo inventes.
@@ -178,6 +182,81 @@ TOOLS: list[dict[str, Any]] = [
                     "limit": {"type": "integer", "minimum": 1, "maximum": 65536},
                 },
                 "required": ["server_id", "path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+#: Tope de bytes del resultado de `list_tasks` (16 KiB: no agota los 512 KiB).
+TASKS_RESULT_MAX_BYTES = 16 * 1024
+
+#: Texto de cada comentario en `task_detail` y cuántos se devuelven (los últimos).
+TASK_COMMENT_TEXT_CHARS = 500
+TASK_DETAIL_MAX_COMMENTS = 10
+
+#: Límite de tareas de `list_tasks` (por defecto y máximo).
+TASKS_DEFAULT_LIMIT = 50
+TASKS_MAX_LIMIT = 50
+
+#: Etiqueta visible de cada columna del kanban (`pendiente` -> `Pendiente`).
+_COLUMN_LABELS: dict[str, str] = {column_id: label for column_id, label in COLUMNS}
+
+#: Herramientas del kanban. Solo se publican con `tasks.view` al autor.
+TASKS_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tasks",
+            "description": (
+                "Lista las tareas del kanban (servidores y tablero «Panel»), "
+                "ordenadas por columna y posición, con su estado, asignado y "
+                "número de comentarios."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": {
+                        "type": "string",
+                        "description": "id del tablero: un servidor o `_panel`; vacío = todos",
+                    },
+                    "column": {
+                        "type": "string",
+                        "description": "columna: pendiente, en_curso, en_pruebas o hecho",
+                    },
+                    "assignee": {
+                        "type": "string",
+                        "description": "nombre o Steam64 del asignado; `none` = sin asignar",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "texto a buscar en el título y la descripción",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_detail",
+            "description": (
+                "Detalle de una tarea: descripción, columna, asignado, fechas y "
+                "sus últimos 10 comentarios."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": {
+                        "type": "string",
+                        "description": "id del tablero: un servidor o `_panel` (Panel)",
+                    },
+                    "task_id": {"type": "integer", "minimum": 1},
+                },
+                "required": ["server_id", "task_id"],
                 "additionalProperties": False,
             },
         },
@@ -335,9 +414,18 @@ CHATTY_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def tools_for(chatty_enabled: bool) -> list[dict[str, Any]]:
-    """Las herramientas que se publican al modelo (las de Chatty, solo si está activo)."""
-    return [*TOOLS, *CHATTY_TOOLS] if chatty_enabled else list(TOOLS)
+def tools_for(chatty_enabled: bool, tasks_enabled: bool = False) -> list[dict[str, Any]]:
+    """Las herramientas que se publican al modelo.
+
+    Las de Chatty solo con Chatty activo y las de tareas solo con `tasks.view`
+    al autor de la mención (`tasks_enabled`).
+    """
+    tools = list(TOOLS)
+    if tasks_enabled:
+        tools.extend(TASKS_TOOLS)
+    if chatty_enabled:
+        tools.extend(CHATTY_TOOLS)
+    return tools
 
 
 class NexoBotError(Exception):
@@ -740,7 +828,7 @@ class NexoBot:
             "messages": messages,
         }
         if allow_tools:
-            payload["tools"] = tools_for(self.chatty_enabled)
+            payload["tools"] = tools_for(self.chatty_enabled, self._can_view_tasks())
             payload["tool_choice"] = "auto"
         body = self.transport.post(
             self.config.url,
@@ -921,6 +1009,13 @@ class NexoBot:
     def run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Ejecuta una herramienta; un fallo vuelve al modelo como texto."""
         try:
+            if name in ("list_tasks", "task_detail"):
+                denied = self._tasks_gate()
+                if denied is not None:
+                    return denied
+                if name == "list_tasks":
+                    return self._list_tasks(args)
+                return self._task_detail(args)
             if name.startswith("chatty_"):
                 denied = self._chatty_gate(name)
                 if denied is not None:
@@ -1035,24 +1130,22 @@ class NexoBot:
         return result.get("data") or {}
 
     # -- herramientas de Chatty (PLAN-FINAL §4.C) -------------------------
-    def _chatty_gate(self, name: str) -> dict[str, Any] | None:
+    def _author_perm_error(self, perm: str) -> dict[str, Any] | None:
         """Permiso del **autor** de la mención (no del modelo ni del bot).
 
         La respuesta del bot la lee todo el chat, así que las herramientas no
-        pueden fiarse de quien las pide: se comprueba `chatty.view` del autor
-        que mencionó al bot (y `map.view` además para `chatty_cross_deaths`).
+        pueden fiarse de quien las pide: se comprueba `perm` del autor que
+        mencionó al bot (el dueño lo tiene implícito).
         """
-        if not self.chatty_enabled:
-            return {"error": "Chatty no está activado en este central"}
         central = self.central
         author = str(self._author or "")
         if not author:
             return {
-                "error": "no consta quién ha hecho la mención: no puedo comprobar chatty.view"
+                "error": f"no consta quién ha hecho la mención: no puedo comprobar {perm}"
             }
         perms = central.perms_of(author)
-        if not central.is_owner(author) and "chatty.view" not in perms:
-            return {"error": "quien te ha preguntado no tiene chatty.view"}
+        if not central.is_owner(author) and perm not in perms:
+            return {"error": f"quien te ha preguntado no tiene {perm}"}
         # La baja del panel cierra sesiones pero no retira los permisos
         # concedidos (`users.set_disabled`), así que una mención encolada antes
         # de la baja seguiría autorizada: se comprueba la ficha en cada
@@ -1065,9 +1158,214 @@ class NexoBot:
             return {"error": "no se pudo comprobar la ficha de quien te ha preguntado"}
         if record is not None and bool(record.get("disabled")):
             return {"error": "quien te ha preguntado tiene la cuenta deshabilitada"}
-        if name == "chatty_cross_deaths" and not central.is_owner(author) and "map.view" not in perms:
+        return None
+
+    def _chatty_gate(self, name: str) -> dict[str, Any] | None:
+        """Permiso del **autor** de la mención (no del modelo ni del bot).
+
+        Se comprueba `chatty.view` del autor que mencionó al bot (y `map.view`
+        además para `chatty_cross_deaths`).
+        """
+        if not self.chatty_enabled:
+            return {"error": "Chatty no está activado en este central"}
+        denied = self._author_perm_error("chatty.view")
+        if denied is not None:
+            return denied
+        author = str(self._author or "")
+        if (
+            name == "chatty_cross_deaths"
+            and not self.central.is_owner(author)
+            and "map.view" not in self.central.perms_of(author)
+        ):
             return {"error": "quien te ha preguntado no tiene map.view (lo exige chatty_cross_deaths)"}
         return None
+
+    # -- herramientas de tareas (kanban) ----------------------------------
+    def _tasks_gate(self) -> dict[str, Any] | None:
+        """Gate de las herramientas de tareas: `tasks.view` del autor."""
+        return self._author_perm_error("tasks.view")
+
+    def _can_view_tasks(self) -> bool:
+        """¿Se publican las herramientas de tareas? `tasks.view` del autor, sin lanzar."""
+        if self.central is None:
+            return False
+        try:
+            return self._tasks_gate() is None
+        except Exception:  # noqa: BLE001 - sin datos, no se ofrecen
+            return False
+
+    def _task_boards(self) -> list[tuple[str, str]]:
+        """Tableros con su nombre visible: «Panel» primero y luego los servidores."""
+        boards: list[tuple[str, str]] = [(PANEL_BOARD_ID, "Panel")]
+        for server in self.spec.servers:
+            boards.append((str(server.id), str(server.name or server.id)))
+        return boards
+
+    def _task_board(self, raw: Any) -> tuple[str, str] | None:
+        """Tablero de un `server_id` de herramienta; `None` si no existe."""
+        value = str(raw or "").strip()
+        if not value:
+            return None
+        if value == PANEL_BOARD_ID or value.lower() == "panel":
+            return (PANEL_BOARD_ID, "Panel")
+        spec = self.spec.server(value)
+        if spec is None:
+            return None
+        return (str(spec.id), str(spec.name or spec.id))
+
+    @staticmethod
+    def _task_row(
+        board_id: str,
+        board_name: str,
+        task: Mapping[str, Any],
+        directory: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Fila compacta de una tarea para `list_tasks`."""
+        from .chatty import iso
+
+        column = str(task.get("column") or "")
+        assignee = task.get("assignee") if isinstance(task.get("assignee"), dict) else {}
+        return {
+            "server_id": board_id,
+            "board": board_name,
+            "task_id": int(task["id"]),
+            "title": str(task.get("title") or ""),
+            "column": column,
+            "status": _COLUMN_LABELS.get(column, column),
+            "assignee": str(assignee.get("name") or "") or None,
+            "label": task.get("label") or None,
+            "created_at": iso(task.get("created_at")),
+            "updated_at": iso(task.get("updated_at")),
+            "comments": int(task.get("comment_count") or 0),
+        }
+
+    def _list_tasks(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Tareas de un tablero o de todos, con filtros y tope de 16 KiB."""
+        central = self.central
+        raw_server = str(args.get("server_id") or "").strip()
+        board_filter: tuple[str, str] | None = None
+        if raw_server:
+            board_filter = self._task_board(raw_server)
+            if board_filter is None:
+                return {"error": f"servidor desconocido: {raw_server!r}"}
+        column = str(args.get("column") or "").strip().lower()
+        if column and column not in _COLUMN_LABELS:
+            return {"error": f"columna desconocida: {column!r}"}
+        raw_assignee = str(args.get("assignee") or "").strip()
+        assignee: str | None = raw_assignee or None
+        if assignee is not None and assignee.lower() == "me":
+            assignee = str(self._author or "") or None
+        query = str(args.get("query") or "").strip().lower()
+        limit = args.get("limit")
+        size = TASKS_DEFAULT_LIMIT
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            size = max(1, min(int(limit), TASKS_MAX_LIMIT))
+        _, directory, assignables = central.task_directory()
+        boards = [board_filter] if board_filter is not None else self._task_boards()
+        rows: list[dict[str, Any]] = []
+        for board_id, board_name in boards:
+            for task in central.tasks.list_tasks(
+                board_id, None, directory=directory, assignables=assignables
+            ):
+                if column and str(task.get("column") or "") != column:
+                    continue
+                if assignee is not None and not _assignee_matches(task.get("assignee"), assignee):
+                    continue
+                if query:
+                    haystack = f"{task.get('title') or ''} {task.get('body') or ''}".lower()
+                    if query not in haystack:
+                        continue
+                rows.append(self._task_row(board_id, board_name, task, directory))
+        total = len(rows)
+        shown = rows[:size]
+        result: dict[str, Any] = {
+            "total": total,
+            "returned": len(shown),
+            "truncated": len(shown) < total,
+            "tasks": shown,
+        }
+        return self._trim_tasks_result(result)
+
+    @staticmethod
+    def _trim_tasks_result(result: dict[str, Any]) -> dict[str, Any]:
+        """Recorta las tareas del final a `TASKS_RESULT_MAX_BYTES` (16 KiB)."""
+        try:
+            size = NexoBot._json_size(result)
+        except (TypeError, ValueError):
+            return result
+        if size <= TASKS_RESULT_MAX_BYTES:
+            return result
+        trimmed = dict(result)
+        tasks = list(trimmed.get("tasks") or [])
+        trimmed["truncated"] = True
+        while tasks and NexoBot._json_size({**trimmed, "tasks": tasks}) > TASKS_RESULT_MAX_BYTES:
+            tasks.pop()
+        trimmed["tasks"] = tasks
+        trimmed["returned"] = len(tasks)
+        return trimmed
+
+    def _task_detail(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Detalle de una tarea y sus últimos 10 comentarios (texto a 500)."""
+        from .chatty import iso
+
+        board = self._task_board(args.get("server_id"))
+        if board is None:
+            return {"error": f"servidor desconocido: {str(args.get('server_id') or '')!r}"}
+        board_id, board_name = board
+        raw_id = args.get("task_id")
+        task_id: int | None = None
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            task_id = raw_id
+        elif isinstance(raw_id, str) and raw_id.strip():
+            try:
+                task_id = int(raw_id.strip())
+            except ValueError:
+                task_id = None
+        if task_id is None:
+            return {"error": "task_id inválido"}
+        _, directory, assignables = self.central.task_directory()
+        detail = self.central.tasks.task_detail(
+            board_id, task_id, None, directory=directory, assignables=assignables
+        )
+        if detail is None:
+            return {"error": f"tarea no encontrada: {task_id}"}
+        task = detail["task"]
+        comments = detail["comments"][-TASK_DETAIL_MAX_COMMENTS:]
+        rows: list[dict[str, Any]] = []
+        for comment in comments:
+            raw_author = comment.get("author")
+            author: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+            rows.append(
+                {
+                    "author": str(author.get("name") or author.get("steam64") or ""),
+                    "created_at": iso(comment.get("created_at")),
+                    "text": str(comment.get("text") or "")[:TASK_COMMENT_TEXT_CHARS],
+                }
+            )
+        assignee = task.get("assignee") if isinstance(task.get("assignee"), dict) else {}
+        created_by = task.get("created_by") if isinstance(task.get("created_by"), dict) else {}
+        creator = str(created_by.get("name") or "").strip()
+        if not creator:
+            creator_id = str(created_by.get("steam64") or "")
+            info = directory.get(creator_id) or {}
+            creator = str(info.get("name") or creator_id)
+        column = str(task.get("column") or "")
+        return {
+            "server_id": board_id,
+            "board": board_name,
+            "task_id": int(task["id"]),
+            "title": str(task.get("title") or ""),
+            "description": str(task.get("body") or ""),
+            "column": column,
+            "status": _COLUMN_LABELS.get(column, column),
+            "label": task.get("label") or None,
+            "assignee": str(assignee.get("name") or "") or None,
+            "created_by": creator,
+            "created_at": iso(task.get("created_at")),
+            "updated_at": iso(task.get("updated_at")),
+            "comment_count": int(task.get("comment_count") or 0),
+            "comments": rows,
+        }
 
     def _chatty_channel(self, login: Any) -> dict[str, Any] | None:
         text = str(login or "").strip().lower()
@@ -1413,6 +1711,22 @@ def _norm_loose(name: str) -> str:
     from .chatty import normalize_loose
 
     return normalize_loose(name)
+
+
+def _assignee_matches(assignee: Any, wanted: str) -> bool:
+    """¿El asignado de una tarea coincide con el filtro?
+
+    `none`/`sin asignar` pide las tareas sin asignar; si no, vale el Steam64
+    exacto o un trozo del nombre sin distinguir mayúsculas.
+    """
+    needle = str(wanted or "").strip().lower()
+    if needle in ("none", "sin asignar"):
+        return not assignee
+    if not isinstance(assignee, dict) or not assignee:
+        return False
+    steam64 = str(assignee.get("steam64") or "")
+    name = str(assignee.get("name") or "")
+    return str(wanted) == steam64 or needle == name.lower() or needle in name.lower()
 
 
 def _killer_of(text: str) -> str:

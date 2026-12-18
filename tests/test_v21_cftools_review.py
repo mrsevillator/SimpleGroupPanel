@@ -51,7 +51,14 @@ from .central_helpers import (
     post,
     principal,
 )
-from .cftools_fake import CID, CID_OTHER, FakeCftools, ban_entry, fake_cftools
+from .cftools_fake import (
+    BANLIST_OBJECT,
+    CID,
+    CID_OTHER,
+    FakeCftools,
+    ban_entry,
+    fake_cftools,
+)
 
 APP_ID = "app-id-de-prueba"
 SECRET = "secreto-de-prueba-9f3a"
@@ -226,7 +233,7 @@ def test_permanent_ban_zero_minutes_must_go_through_cftools(tmp_path: Path):
     # Antes: `_ban_expiry(0)` lanzaba ValueError y caía al agente.
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "via": "cftools"}
-    writes = fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans")
+    writes = fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans")
     assert len(writes) == 1
     assert writes[0]["body"]["expires_at"] is None
 
@@ -245,7 +252,7 @@ def test_numeric_string_minutes_from_a_form_go_through_cftools(tmp_path: Path):
 
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "via": "cftools"}
-    sent = fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans")[0]["body"]
+    sent = fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans")[0]["body"]
     assert sent["expires_at"] is not None
 
 
@@ -261,7 +268,7 @@ def test_huge_minutes_must_return_400_not_500(tmp_path: Path):
             )
 
     assert response.status_code == 400, response.text
-    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans") == []
+    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans") == []
 
 
 def test_minutes_that_are_not_a_number_are_400(tmp_path: Path):
@@ -276,7 +283,7 @@ def test_minutes_that_are_not_a_number_are_400(tmp_path: Path):
                 )
                 assert response.status_code == 400, (bad, response.text)
 
-    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans") == []
+    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans") == []
 
 
 # -- P1-3: un 4xx de `register` no cae al agente -----------------------------
@@ -657,7 +664,7 @@ def test_a_cached_404_is_asked_again_before_banning_only_locally(tmp_path: Path)
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "via": "cftools"}
     assert len(fake.calls_to("GET", "/v1/users/lookup")) == 2
-    assert len(fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans")) == 1
+    assert len(fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans")) == 1
 
 
 def test_a_404_after_the_relookup_still_falls_back_with_its_reason(tmp_path: Path):
@@ -719,10 +726,12 @@ def test_without_banlist_the_ban_status_is_unconfigured(tmp_path: Path):
 
 
 def test_a_cftools_failure_is_still_unknown(tmp_path: Path):
-    """`unknown` queda para los fallos de verdad (el GET de bans da 500)."""
+    """`unknown` queda para los fallos de verdad (CFTools contesta 500)."""
     cfg = _cfg(tmp_path)
-    with fake_cftools() as fake, cftools_app(cfg, principal(steam64=PLAYER), fake) as client:
-        body = client.get(CFTOOLS_URL).json()
+    with fake_cftools() as fake:
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
+        with cftools_app(cfg, principal(steam64=PLAYER), fake) as client:
+            body = client.get(CFTOOLS_URL).json()
 
     assert body["status"]["ban"] == "unknown"
 

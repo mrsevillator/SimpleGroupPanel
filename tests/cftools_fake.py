@@ -4,9 +4,11 @@ Ningún test habla con la API real: este servidor escucha en `127.0.0.1` y sus
 respuestas se construyen **desde `CFTOOLS-SHAPES.json`** (la forma medida de
 la API), con valores y cuentas sintéticas. Añade lo que el JSON no mide:
 
-- `GET /v1/banlist/{id}/bans` responde **500 `unexpected-error`** por defecto,
-  igual que hoy en producción; los tests que necesitan la forma de un ban lo
-  activan a mano (`bans_broken = False`).
+- `GET /v1/banlist/{id}/bans` responde **500 `unexpected-error`** con el UUID
+  del grant (medido el 18-12-2026) y **200** con el `object_id` (24 hex), que
+  es el que usa el cliente tras traducir el UUID con `GET /v1/@app/grants`;
+- los grants (`/v1/@app/grants`) traen la banlist `BANLIST_UUID` con su
+  `object_id` (`BANLIST_OBJECT`), como la API real;
 - fallos inyectables por ruta (`fail_once`), token vencido
   (`403 expired-token`) y 429 con `Retry-After`.
 
@@ -95,6 +97,15 @@ CID = "0123456789abcdef01234567"
 CID_OTHER = "fedcba9876543210fedcba98"
 CID_ABSENT = "aaaaaaaaaaaaaaaaaaaaaaaa"
 
+#: Grant de banlist del falso: el UUID que pone el TOML y su `object_id`.
+BANLIST_UUID = "00000000-0000-4000-8000-0000000000b1"
+BANLIST_OBJECT = "0000000000000000000000b1"
+
+#: Estados medidos en la banlist el 18-12-2026.
+BAN_ACTIVE = "Ban.ACTIVE"
+BAN_EXPIRED = "Ban.EXPIRED"
+BAN_INACTIVE = "Ban.INACTIVE"
+
 #: Fechas sintéticas, siempre en el futuro para los tests.
 LATER = "2031-06-01T10:00:00Z"
 CREATED = "2029-01-02T03:04:05Z"
@@ -129,14 +140,23 @@ def ban_entry(
     reason: str = "baneo de prueba",
     expires_at: str | None = LATER,
     created_at: str = CREATED,
+    status: str = BAN_ACTIVE,
 ) -> dict[str, Any]:
-    """Ban con la forma del SDK (no medida: el lector es tolerante)."""
+    """Ban con la forma medida (18-12-2026): las nueve claves exactas.
+
+    ``created_at, expires_at, hrefs, id, identifier, links, reason, status,
+    updated_at``; ``identifier`` es el `cftools_id` y no hay `user`.
+    """
     return {
-        "ban_id": ban_id,
-        "identifier": identifier,
-        "reason": reason,
-        "expires_at": expires_at,
         "created_at": created_at,
+        "expires_at": expires_at,
+        "hrefs": [],
+        "id": ban_id,
+        "identifier": identifier,
+        "links": [],
+        "reason": reason,
+        "status": status,
+        "updated_at": created_at,
     }
 
 
@@ -246,7 +266,23 @@ class FakeCftools:
         self.whitelist: list[dict[str, Any]] = [whitelist_entry(CID, comment="beta")]
         self.priority: list[dict[str, Any]] = []
         self.bans: list[dict[str, Any]] = []
-        self.bans_broken = True
+        #: Los tests que simulan un 500 usan `fail_once("bans_get", 500, ...)`;
+        #: con el `object_id` el GET responde 200, como la API real.
+        self.bans_broken = False
+        #: `GET /v1/@app/grants`: `tokens.banlist[]` y `tokens.server[]`.
+        self.grants: dict[str, list[dict[str, Any]]] = {
+            "banlist": [
+                {
+                    "created_at": CREATED,
+                    "resource": {
+                        "id": BANLIST_UUID,
+                        "identifier": "Nexo Banlist",
+                        "object_id": BANLIST_OBJECT,
+                    },
+                }
+            ],
+            "server": [],
+        }
         self.board: list[dict[str, Any]] = [
             board_row(1, name="Alfa", kills=9),
             board_row(2, name="Beta", kills=4),
@@ -354,6 +390,12 @@ class FakeCftools:
                 return 404, {"error": "not-found", "status": False}, {}
             return 200, {"cftools_id": cftools_id}, {}
 
+        if method == "GET" and path == "/v1/@app/grants":
+            failure = self._fail("grants")
+            if failure:
+                return failure
+            return 200, {"status": True, "tokens": self.grants}, {}
+
         matched = re.fullmatch(r"/v2/server/([0-9a-fA-F-]+)/player", path)
         if method == "GET" and matched:
             failure = self._fail("player")
@@ -429,13 +471,17 @@ class FakeCftools:
 
         matched = re.fullmatch(r"/v1/banlist/([0-9a-fA-F-]+)/bans", path)
         if matched:
+            # Medido el 18-12-2026: solo responde con el `object_id` (24 hex);
+            # con el UUID del grant contesta 500 `unexpected-error` siempre.
+            if not re.fullmatch(r"[0-9a-f]{24}", matched.group(1)):
+                return 500, {"error": "unexpected-error", "status": False}, {}
             if method == "GET":
                 failure = self._fail("bans_get")
                 if failure:
                     return failure
                 if self.bans_broken:
                     return 500, {"error": "unexpected-error", "status": False}, {}
-                return 200, {"bans": list(self.bans), "status": True}, {}
+                return 200, {"entries": list(self.bans), "status": True}, {}
             if method == "POST":
                 failure = self._fail("bans_write")
                 if failure:
@@ -456,7 +502,11 @@ class FakeCftools:
                 if failure:
                     return failure
                 ban_id = str(query.get("ban_id") or "")
-                self.bans[:] = [item for item in self.bans if item.get("ban_id") != ban_id]
+                self.bans[:] = [
+                    item
+                    for item in self.bans
+                    if str(item.get("id") or item.get("ban_id") or "") != ban_id
+                ]
                 return 204, None, {}
 
         return 404, {"error": "not-found", "status": False}, {}

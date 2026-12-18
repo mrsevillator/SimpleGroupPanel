@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from .. import audit
+from ..config import STEAM64_RE
 from .cftools import CFTOOLS_ID_RE, CftoolsError
 from .store import init_db
 
@@ -119,6 +120,39 @@ class CftoolsIdentities:
         """Steam64 aprendido de ese `cftools_id`; `""` si no se sabe."""
         steam64 = str(self.row_of(cftools_id).get("steam64") or "")
         return steam64
+
+    def by_steam64(self, steam64s: Iterable[Any]) -> dict[str, str]:
+        """`steam64 -> cftools_id` de los que estén en la tabla (sin red).
+
+        Lo usa `GET /api/servers/{id}/cftools/bans-online`: el central cruza a
+        los jugadores de la foto con la banlist con lo que ya sabe, sin un
+        `lookup` por jugador. Si un Steam64 tuviera más de una fila, gana la
+        de `fetched_at` más reciente.
+        """
+        valid: list[str] = []
+        for value in steam64s:
+            text = str(value or "").strip()
+            if STEAM64_RE.fullmatch(text) and text not in valid:
+                valid.append(text)
+        found: dict[str, str] = {}
+        for chunk in _chunks(valid, _CHUNK):
+            placeholders = ", ".join("?" * len(chunk))
+            conn = audit.connect(self.db_path)
+            try:
+                rows = conn.execute(
+                    "SELECT steam64, cftools_id FROM cftools_identities "
+                    f"WHERE steam64 IN ({placeholders}) "
+                    "ORDER BY fetched_at DESC",
+                    tuple(chunk),
+                ).fetchall()
+            finally:
+                conn.close()
+            for row in rows:
+                steam64 = str(row["steam64"] or "").strip()
+                cftools_id = str(row["cftools_id"] or "").strip()
+                if steam64 and CFTOOLS_ID_RE.fullmatch(cftools_id):
+                    found.setdefault(steam64, cftools_id)
+        return found
 
     def name_of(self, cftools_id: str) -> str:
         """Nombre de CFTools aprendido de ese `cftools_id`; `""` si no hay."""

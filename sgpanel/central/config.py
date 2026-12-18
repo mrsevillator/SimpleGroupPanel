@@ -36,6 +36,10 @@ UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
+#: `object_id` de una banlist de CFTools (medido el 18-12-2026): 24 hex en
+#: minúsculas, el identificador con el que `GET /v1/banlist/{id}/bans` sí responde.
+OBJECT_ID_RE = re.compile(r"^[0-9a-f]{24}$")
+
 #: Id reservado del tablero de tareas «Panel» (`central/tasks.PANEL_BOARD_ID`):
 #: ningún servidor puede llamarse así.
 RESERVED_SERVER_ID = "_panel"
@@ -133,7 +137,8 @@ class CftoolsConfig:
     enabled: bool = False
     application_id_env: str = DEFAULT_CFTOOLS_APPLICATION_ID_ENV
     secret_env: str = DEFAULT_CFTOOLS_SECRET_ENV
-    #: `banlist_id` (UUID opcional). Sin él no hay baneos por CFTools.
+    #: `banlist_id` (UUID del grant o `object_id` de 24 hex, opcional). Sin él
+    #: no hay baneos por CFTools.
     banlist_id: str = ""
 
 
@@ -310,6 +315,27 @@ def _uuid(value: Any, where: str) -> str:
     if not UUID_RE.match(text):
         raise ConfigError(f"{where} debe ser un UUID (8-4-4-4-12)")
     return text.lower()
+
+
+def _banlist_id(value: Any, where: str) -> str:
+    """`banlist_id` opcional: el UUID del grant o su `object_id` (24 hex).
+
+    Medido el 18-12-2026: `GET /v1/banlist/{id}/bans` solo responde con el
+    `object_id`; el UUID se acepta porque es el que enseña CFTools en el grant
+    y `cftools.py` lo traduce con `GET /v1/@app/grants`. El `object_id` se
+    exige en minúsculas, como el de CFTools; el UUID se guarda en minúsculas.
+    """
+    text = _text(value, where)
+    if not text:
+        return ""
+    if UUID_RE.match(text):
+        return text.lower()
+    if OBJECT_ID_RE.match(text):
+        return text
+    raise ConfigError(
+        f"{where} debe ser un UUID (8-4-4-4-12) o un object_id de 24 hex "
+        "en minúsculas"
+    )
 
 
 def _parse_servers(raw: Any) -> tuple[ServerSpec, ...]:
@@ -590,8 +616,9 @@ def _parse_cftools(raw: Any) -> CftoolsConfig:
         )
         or DEFAULT_CFTOOLS_SECRET_ENV
     )
-    # `banlist_id` (BRIEF v2.1 §5): sin él no hay baneos por CFTools.
-    banlist_id = _uuid(table.get("banlist_id"), "central.cftools.banlist_id")
+    # `banlist_id` (BRIEF v2.1 §5): sin él no hay baneos por CFTools. Acepta el
+    # UUID del grant o el `object_id` de 24 hex con el que la API sí responde.
+    banlist_id = _banlist_id(table.get("banlist_id"), "central.cftools.banlist_id")
     return CftoolsConfig(
         enabled=enabled_raw,
         application_id_env=application_id_env,

@@ -381,6 +381,20 @@ td:has(.account-cell) { padding-block: 1px; }
 .notice.success { background: var(--green-bg); color: var(--green); }
 .notice.warn { background: var(--amber-bg); color: var(--amber); }
 .notice .steam-profile { color: inherit; text-decoration: underline; }
+#server-bans-status { border-top: 0; }
+#server-bans-status strong { color: var(--text); }
+#server-bans-status.warn .secondary { color: inherit; }
+#server-bans .table-wrap { max-height: max(260px, 36vh); scroll-padding-top: 32px; }
+#server-bans th { overflow-wrap: normal; }
+@media (min-width: 701px) {
+  #server-bans-body td { padding-block: 6px; }
+  #server-bans th:nth-last-child(-n+2) { min-width: clamp(110px, 13vw, 165px); }
+}
+.ban-player { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.cf-profile { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-size: 12px; text-underline-offset: 2px; }
+.cf-profile:hover, .cf-profile:focus-visible { color: var(--text); text-decoration: underline; }
+.cf-profile .icon { width: 13px; height: 13px; }
+#players-body .identity .badge { vertical-align: middle; }
 #state-error, #bans-status, #server-note { margin-bottom: var(--s3); }
 #cf-banlist { margin-bottom: var(--s4); }
 #cf-banlist .card-bar { padding-block: var(--s3); }
@@ -399,7 +413,8 @@ td:has(.account-cell) { padding-block: 1px; }
 #cf-ban-retry { color: var(--text); flex: none; }
 #cf-ban-retry[aria-disabled=true] { cursor: wait; }
 #cf-ban-body .actions { margin: 0; }
-#cf-ban-body .ban-inactive, #cf-ban-body .ban-inactive .row-link { color: var(--muted); font-weight: 400; }
+:is(#cf-ban-body, #server-bans-body) .ban-inactive,
+:is(#cf-ban-body, #server-bans-body) .ban-inactive .row-link { color: var(--muted); font-weight: 400; }
 @media (min-width: 701px) {
   #cf-banlist table { min-width: 0; }
   #cf-ban-body td:not(.empty) { padding-block: 6px; }
@@ -1572,6 +1587,13 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   #players-body td:nth-child(5), #players-body td:last-child { text-align: right; }
   #players-body td:last-child { font-size: 12px; white-space: normal; }
   #players-body .secondary { display: block; }
+  #server-bans-status .nowrap { display: block; }
+  #server-bans-status .separator { display: none; }
+  #server-bans .table-wrap { max-height: none; overflow: visible; scroll-padding-top: 0; }
+  #server-bans-body td:nth-child(4) { grid-column: 1 / -1; }
+  .ban-player { justify-content: space-between; }
+  .ban-player :is(.row-link, .cf-profile) { min-height: 44px; }
+  .ban-player .row-link { font-size: 15px; }
   .query-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: var(--s3); gap: 9px; }
   .query-bar .field, #tab-sessions .query-bar .field { max-width: none; }
   .query-bar input, .query-bar .button { min-height: 36px; }

@@ -30,7 +30,15 @@ from .central_helpers import (
     post,
     principal,
 )
-from .cftools_fake import CID, CID_OTHER, FakeCftools, ban_entry, fake_cftools, whitelist_entry
+from .cftools_fake import (
+    BANLIST_OBJECT,
+    CID,
+    CID_OTHER,
+    FakeCftools,
+    ban_entry,
+    fake_cftools,
+    whitelist_entry,
+)
 
 APP_ID = "app-id-de-prueba"
 SECRET = "secreto-de-prueba-9f3a"
@@ -109,8 +117,10 @@ def _epoch_of(text: str) -> float:
 
 def test_player_stats_follow_the_contract(tmp_path: Path):
     cfg = _cfg(tmp_path)
-    with fake_cftools() as fake, cftools_app(cfg, principal(steam64=PLAYER), fake) as client:
-        response = client.get(CFTOOLS_URL)
+    with fake_cftools() as fake:
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
+        with cftools_app(cfg, principal(steam64=PLAYER), fake) as client:
+            response = client.get(CFTOOLS_URL)
 
     assert response.status_code == 200, response.text
     body = response.json()
@@ -510,8 +520,10 @@ def test_priority_has_its_own_permission(tmp_path: Path):
 
 def test_bans_are_unknown_when_cftools_fails(tmp_path: Path):
     cfg = _cfg(tmp_path)
-    with fake_cftools() as fake, cftools_app(cfg, principal("players.ban"), fake) as client:
-        response = client.get(f"/api/cftools/bans?steam64={PLAYER}")
+    with fake_cftools() as fake:
+        fake.fail_once("bans_get", 500, {"error": "unexpected-error", "status": False})
+        with cftools_app(cfg, principal("players.ban"), fake) as client:
+            response = client.get(f"/api/cftools/bans?steam64={PLAYER}")
 
     assert response.status_code == 200
     assert response.json() == {
@@ -559,7 +571,7 @@ def test_ban_remove_checks_the_id_and_writes_audit(tmp_path: Path):
     assert bad.status_code == 400
     assert ok.status_code == 204, ok.text
     assert no_csrf.status_code == 403
-    assert fake.calls_to("DELETE", f"/v1/banlist/{BANLIST}/bans")[0]["query"] == {
+    assert fake.calls_to("DELETE", f"/v1/banlist/{BANLIST_OBJECT}/bans")[0]["query"] == {
         "ban_id": "ban1"
     }
     rows = audit.query(cfg.db_path, action="cftools_ban_remove")
@@ -575,7 +587,7 @@ def test_ban_goes_through_cftools_first(tmp_path: Path):
 
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "via": "cftools"}
-    writes = fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans")
+    writes = fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans")
     assert len(writes) == 1
     sent = writes[0]["body"]
     assert sent["format"] == "cftools_id"
@@ -601,7 +613,7 @@ def test_a_permanent_ban_sends_a_null_expiry(tmp_path: Path):
 
     assert response.status_code == 200, response.text
     assert response.json()["via"] == "cftools"
-    sent = fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans")[0]["body"]
+    sent = fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans")[0]["body"]
     assert sent["expires_at"] is None
     assert sent["reason"] == "sin caducidad"
 
@@ -735,7 +747,7 @@ def test_without_banlist_the_ban_route_is_exactly_as_before(tmp_path: Path):
     body = response.json()
     assert body["ok"] is True
     assert "via" not in body and "fallback_reason" not in body
-    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST}/bans") == []
+    assert fake.calls_to("POST", f"/v1/banlist/{BANLIST_OBJECT}/bans") == []
 
 
 # -- robustez ----------------------------------------------------------------

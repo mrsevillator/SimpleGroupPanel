@@ -422,7 +422,7 @@ function put(node, html) {
 // Al apilar las filas en móvil, se reutilizan las cabeceras visibles de cada modo.
 function prepareTable(table) {
   table.classList.add("reflow");
-  if (table.closest("#tab-players")) return; // El directorio ya etiqueta su distribución específica.
+  if (table.closest(".directory")) return; // El directorio ya etiqueta su distribución específica.
   const headers = $$("th:not([hidden])", table);
   for (const row of table.tBodies[0].rows) {
     for (const cell of row.cells) {
@@ -732,8 +732,103 @@ function matchesTask(task, needle) {
   return searchText(task.title).includes(needle) ||
     (/^#?\d+$/.test(needle) && String(task.id).includes(needle.replace(/^#/, "")));
 }
+// Una lectura por servidor, también al salir y volver durante el mismo minuto.
+const serverBanChecks = new Map();
+let serverBanRequest = null;
+function serverBanRow(player, ban, index, checkedAt) {
+  const { steam64, name, cftools_id } = player;
+  const key = "server-ban:" + steam64 + ":" + (ban.id || index);
+  const profile = /^[0-9a-f]{24}$/.test(cftools_id) ?
+    `<a class="cf-profile" href="https://app.cftools.cloud/profile/${cftools_id}" target="_blank" rel="noopener noreferrer" data-focus="${esc(key)}:profile">CFTools${icon("external")}<span class="sr-only"> de ${esc(name || steam64)} (nueva pestaña)</span></a>` : "";
+  const online = onlineOf(snapshotPlayers.get(steam64) || player);
+  const inactive = cfTimestamp(ban.expires_at) <= cfTimestamp(checkedAt) ? "Expirado" : "Inactivo";
+  return `<tr${ban.active ? "" : ' class="ban-inactive"'}><td><div class="ban-player">${playerLink(steam64, name || "Sin nombre", key)}${profile}</div></td>
+    <td>${connection(online)}</td><td>${ban.active ? badge("Activo", "bad") : badge(inactive)}</td>
+    <td>${esc(ban.reason || "Sin motivo indicado")}</td><td>${cfTime(ban.created_at)}</td>
+    <td>${ban.active && ban.expires_at == null ? "Permanente" : cfTime(ban.expires_at)}</td></tr>`;
+}
+function renderServerBans({ data, error, active }) {
+  const body = $("#server-bans-body"), status = $("#server-bans-status");
+  const current = [], inactive = [];
+  let message;
+  if (error) {
+    message = error.status === 503 ? "CFTools pide esperar por el límite de consultas. Se reintentará automáticamente." :
+      "No se pudieron consultar los baneos. " + esc(error.message);
+  } else if (!data) {
+    message = "Comprobando los baneos…";
+  } else if (!data.configured) {
+    message = "CFTools sin configurar. Falta <code>banlist_id</code> o faltan las credenciales.";
+  } else if (data.detail) {
+    message = "No se pudieron consultar los baneos. " + esc(data.detail);
+  } else {
+    for (const player of data.players) {
+      player.bans.forEach((ban, index) => {
+        (ban.active ? current : inactive).push(serverBanRow(player, ban, index, data.checked_at));
+      });
+    }
+    const unmatched = data.truncated ? `${number.format(data.unchecked)} sin comprobar` : `${number.format(data.clean)} sin baneos`;
+    message = [
+      `<strong class="nowrap">${number.format(data.players.length)} con baneo (${number.format(active.size)} ${active.size === 1 ? "activo" : "activos"})</strong>`,
+      `<span class="nowrap">${unmatched}</span>`,
+      `<span class="nowrap">${number.format(data.unknown)} sin identificar en CFTools</span>`,
+    ].join('<span class="separator"> · </span>');
+    if (data.truncated) message += '<span class="secondary">Lista incompleta. Puede haber más baneos de los que se muestran.</span>';
+    else if (!data.players.length) message += '<span class="secondary">Ningún jugador del servidor tiene baneos</span>';
+  }
+  put($("#server-bans-checked"), data?.configured && !data.detail ? "Lista propia · Comprobado " + cfTime(data.checked_at) : "");
+  const failed = !!(error || data?.detail);
+  status.classList.toggle("notice", failed || !!data?.truncated);
+  status.classList.toggle("error", failed);
+  status.classList.toggle("warn", !failed && !!data?.truncated);
+  put(status, message);
+  put(body, current.join("") + inactive.join(""));
+  body.closest(".table-wrap").hidden = !current.length && !inactive.length;
+  $("#server-bans").hidden = false;
+}
+function cancelServerBans() {
+  serverBanRequest?.controller.abort();
+  serverBanRequest = null;
+}
+function invalidateServerBans() {
+  // La lista es común a todos los servidores. Retirar también las marcas antiguas.
+  cancelServerBans();
+  serverBanChecks.clear();
+  $("#server-bans").hidden = true;
+  if (allowedView("players")) renderPlayers();
+  if (state.tab === "players") loadServerBans();
+}
+async function loadServerBans() {
+  if (state.tab !== "players" || !server || server.status === "unknown" || !allowedView("players") || !has("players.ban")) return;
+  const id = server.id, now = performance.now(), previous = serverBanChecks.get(id);
+  if (serverBanRequest?.id === id) return;
+  if (serverBanRequest) cancelServerBans();
+  if (previous && now < previous.nextRead) {
+    // La foto de conexión puede cambiar antes de que caduque la banlist.
+    renderServerBans(previous);
+    return;
+  }
+  if ($("#server-bans").hidden) renderServerBans({});
+  const controller = new AbortController();
+  serverBanRequest = { id, controller };
+  const check = { nextRead: now + CF_POLL_MS };
+  try {
+    check.data = await request(serverPath("cftools/bans-online"), undefined, "GET", controller.signal);
+  } catch (error) {
+    check.error = error;
+  }
+  if (controller.signal.aborted) return;
+  serverBanRequest = null;
+  if (server?.id !== id || state.tab !== "players" || !has("players.ban") || !allowedView("players")) return;
+  const players = check.data?.configured && !check.data.detail ? check.data.players : [];
+  check.active = new Set(players.filter((p) => p.bans.some((ban) => ban.active)).map((p) => p.steam64));
+  serverBanChecks.set(id, check);
+  renderServerBans(check);
+  const before = previous?.active || new Set();
+  if (before.size !== check.active.size || [...before].some((steam) => !check.active.has(steam))) renderPlayers();
+}
 function renderPlayers() {
   const data = state.data;
+  const activeBans = has("players.ban") ? serverBanChecks.get(server?.id)?.active : null;
   setCount("#metric-online", onlineCountKnown(data?.health) ? data.counts.online : null);
   setCount("#metric-players", data?.counts.players);
   setCount("#metric-groups", data?.counts.groups);
@@ -746,12 +841,13 @@ function renderPlayers() {
   setCount("#players-count", players?.length);
   const rows = players?.map((p) => {
     const key = playerKey(p), event = p.last_event, identified = validSteam(p.steam64);
+    const banMark = identified && activeBans?.has(p.steam64) ? " " + badge("Ban CFTools", "bad") : "";
     const activity = server && event && snapshotEvent(event);
     const eventLabel = activity ? [activity.label, activity.detail].filter(Boolean).join(" · ") :
       event ? eventNames[event.kind] || event.kind : "—";
     return `<tr data-player="${esc(key)}"${identified ? "" : ' title="' + esc(unidentifiedHint) + '"'}>
       <td class="identity">${identified ? playerLink(p.steam64, p.name || "Sin nombre", "player:" + key) :
-        esc(p.name || "Personaje sin identificar") + '<span class="sr-only"> · ' + esc(unidentifiedHint) + '</span>'}</td>
+        esc(p.name || "Personaje sin identificar") + '<span class="sr-only"> · ' + esc(unidentifiedHint) + '</span>'}${banMark}</td>
       <td class="mono steam-id">${identified ? steamProfileLink(p.steam64, "player-steam:" + key) : "Pendiente"}</td>
       <td data-label="Conexión">${onlineBadge(onlineOf(p), p.online_since)}</td>
       ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
@@ -1101,6 +1197,7 @@ function masterBansBusy(busy) {
   retry.textContent = busy ? "Cargando…" : "Reintentar";
 }
 function invalidateMasterBans() {
+  invalidateServerBans();
   masterBans.controller?.abort();
   masterBans.controller = null;
   masterBans.nextRead = 0;
@@ -5569,6 +5666,8 @@ const cfPolling = { lists: {}, ranking: {} };
 let currentRanking, killRanking, ownName;
 function resetServerViews() {
   taskBoard.reset();
+  cancelServerBans();
+  $("#server-bans").hidden = true;
   gameInfo = currentRanking = killRanking = ownName = null;
   for (const poll of Object.values(cfPolling)) {
     poll.controller?.abort();
@@ -5998,6 +6097,7 @@ async function refresh(retryImage = false) {
       if (server && server !== panelBoard) loadGameClock(retryMissingImage);
       renderHealth();
       if (allowedView("players")) { indexPlayers(); renderPlayers(); renderGroups(); }
+      loadServerBans();
       globalSearch.refresh();
       renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
@@ -6015,6 +6115,7 @@ async function refresh(retryImage = false) {
 }
 function switchTab(name, load = true) {
   if (!allowedView(name)) return;
+  if (name !== "players") cancelServerBans();
   if (state.tab === "tasks" && name !== "tasks") $("#task-detail").close();
   if (name !== "map") pendingEventPin = null;
   if (name !== "events") eventHistory?.polling?.abort();
@@ -6053,7 +6154,8 @@ function switchTab(name, load = true) {
   if (name !== "chatty") window.Chatty?.stop();
   activeTip = null;
   if (name === "map") scheduleMap();
-  if (load && !server && name === "self") loadCard(state.selected);
+  if (load && name === "players") loadServerBans();
+  else if (load && !server && name === "self") loadCard(state.selected);
   else if (load) loadView(name, true);
 }
 function bindTabs(tabs, activate) {

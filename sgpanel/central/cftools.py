@@ -31,7 +31,17 @@ el texto de ningún error. Lo único que se registra es el código HTTP.
 - whitelist y cola de prioridad, 60 s (se invalidan al escribir); ranking, 5 min
   por ``(servidor, stat, order, limit)``; información del servidor, 60 s;
 - la lista **entera** de baneos de la banlist, 60 s —también cuando la lectura
-  falló, para no martillear a CFTools—; un baneo o un desbaneo la invalidan.
+  falló, para no martillear a CFTools—; un baneo o un desbaneo la invalidan;
+- `banlist_id -> object_id`: si el TOML trae el UUID del grant, se traduce una
+  vez con ``GET /v1/@app/grants`` y se recuerda para toda la vida del proceso.
+  La ausencia de grant y los fallos se recuerdan 60 s por el límite de 1/minuto; un
+  429 respeta el `backoff` de la ruta `grants`. Con el `object_id` configurado
+  no se llama a `/v1/@app/grants`.
+
+**Banlist (medido el 18-12-2026).** ``GET /v1/banlist/{id}/bans`` solo
+responde con el `object_id` (24 hex); con el UUID del grant da 500
+``unexpected-error`` siempre. Por eso `list_bans`, `list_all_bans`, `add_ban` y
+`remove_ban` usan el id resuelto.
 
 **Identidades persistentes (BRIEF v2.2).** La caché ``cftools_id -> steam64``
 de arriba se pierde al reiniciar: por eso cada `lookup` correcto **también**
@@ -135,6 +145,11 @@ DETAIL_DISABLED = "CFTools no está configurado"
 DETAIL_FAILED = "CFTools no respondió como se esperaba"
 #: 429 (BRIEF § Robustez): 503 mientras dura la espera de esa ruta.
 DETAIL_WAIT = "CFTools pide esperar"
+#: El UUID configurado no aparece en `tokens.banlist` de los grants de la app.
+DETAIL_NO_BANLIST_GRANT = "la aplicación no tiene grant sobre esa banlist"
+
+#: Un grant ausente o un fallo de lectura se recuerda 60 s (límite de 1/minuto).
+GRANTS_MISSING_TTL_SECONDS = 60.0
 
 #: Códigos de error de CFTools que se pueden repetir en un `detail` (no son
 #: secretos ni datos de nadie).
@@ -390,6 +405,18 @@ class CftoolsClient:
         self._infos: dict[str, tuple[float, dict[str, Any]]] = {}
         #: La lista **entera** de baneos por `banlist_id` (también su fallo).
         self._bans: dict[str, tuple[float, BanList]] = {}
+        #: Una descarga para todos los servidores. Una escritura puede invalidarla
+        #: mientras se espera la red, sin quedarse bloqueada detrás del GET.
+        self._bans_lock = threading.Lock()
+        self._bans_version = 0
+        #: `banlist_id` UUID -> `object_id`, aprendido de `/v1/@app/grants` para
+        #: toda la vida del proceso.
+        self._banlist_objects: dict[str, str] = {}
+        #: UUID sin grant -> instante hasta el que no se vuelve a preguntar.
+        self._banlist_missing: dict[str, float] = {}
+        #: Un solo `/v1/@app/grants` a la vez (límite 1/minuto).
+        self._grants_lock = threading.Lock()
+        self._grants_failure: tuple[float, dict[str, Any]] | None = None
 
     # -- configuración -----------------------------------------------------
     def _variable(self, name: str) -> str:
@@ -877,13 +904,74 @@ class CftoolsClient:
             self._lists.pop(f"{kind}:{server_api_id}", None)
 
     # -- baneos (banlist) ---------------------------------------------------
+    def _resolve_banlist(self, banlist_id: str) -> str:
+        """`object_id` de la banlist con el que la API sí responde.
+
+        El TOML puede traer el `object_id` (24 hex): entonces no se llama a
+        `/v1/@app/grants`. Si trae el UUID del grant, se traduce **una vez**
+        (`tokens.banlist[].resource.id == uuid` → `resource.object_id`) y se
+        recuerda para toda la vida del proceso. Una ausencia o fallo se recuerda
+        :data:`GRANTS_MISSING_TTL_SECONDS` (60 s) para no pisar el límite de
+        1/minuto; un 429 del registro de grants respeta el `backoff` de su ruta
+        y sale como 503 «CFTools pide esperar».
+        """
+        value = str(banlist_id or "").strip()
+        if CFTOOLS_ID_RE.fullmatch(value):
+            return value
+        # Este bloqueo protege también las traducciones y los fallos de grants.
+        with self._grants_lock:
+            now = float(self._clock())
+            known = self._banlist_objects.get(value)
+            if known:
+                return known
+            if self._banlist_missing.get(value, 0) > now:
+                raise CftoolsError(502, DETAIL_NO_BANLIST_GRANT, retryable=False)
+            if self._grants_failure is not None:
+                until, failure = self._grants_failure
+                if until > now:
+                    raise CftoolsError(**failure)
+                self._grants_failure = None
+            try:
+                response = self._request(
+                    "GET",
+                    f"{self.base_url}/v1/@app/grants",
+                    tag="grants",
+                    max_bytes=CFTOOLS_MAX_LIST_BYTES,
+                )
+                if response.status != 200:
+                    raise _rejected("los grants de la aplicación", response)
+            except CftoolsError as exc:
+                # El 429 ya tiene su propio Retry-After. Conservar solo los datos
+                # seguros del error, sin su traceback ni el cuerpo de la respuesta.
+                if exc.status_code != 503:
+                    until = float(self._clock()) + GRANTS_MISSING_TTL_SECONDS
+                    self._grants_failure = (until, {
+                        "status_code": exc.status_code, "detail": exc.detail,
+                        "retryable": exc.retryable, "too_large": exc.too_large,
+                        "upstream_status": exc.upstream_status,
+                    })
+                raise
+            object_id = _banlist_object_of(response.body, value)
+            if not object_id:
+                self._banlist_missing[value] = float(self._clock()) + GRANTS_MISSING_TTL_SECONDS
+                logger.warning("CFTools no dio grant sobre la banlist configurada")
+                raise CftoolsError(502, DETAIL_NO_BANLIST_GRANT, retryable=False)
+            self._banlist_objects[value] = object_id
+            self._banlist_missing.pop(value, None)
+            return object_id
+
     def list_bans(
         self, banlist_id: str, identifier: str = ""
     ) -> tuple[list[dict[str, Any]], bool]:
         """Baneos de la lista (cada uno con su `identifier` interno) y `truncated`.
 
-        La forma real de un ban **no está medida** (el GET da 500 hoy): el lector
-        es tolerante y acepta `ban_id`/`id`/`uuid`, `expires_at`/`expiration`…
+        La URL usa el `object_id` resuelto: si el configurado es el UUID del
+        grant, se traduce con `/v1/@app/grants` (ver `_resolve_banlist`).
+
+        La forma medida de un ban (18-12-2026) trae exactamente ``created_at,
+        expires_at, hrefs, id, identifier, links, reason, status, updated_at``;
+        el lector sigue siendo tolerante con `ban_id`/`uuid`, `expiration`… y
+        `user.cftools_id`.
 
         La espera de un 429 va en su propia etiqueta (`bans_get`), separada de
         la de las escrituras: una lectura de un jugador sin permisos no puede
@@ -892,12 +980,13 @@ class CftoolsClient:
         Sin lista legible **no se sabe** nada: un cuerpo cortado o un 200 sin
         `bans`/`entries` es 502, nunca «no hay baneos» (P1-1).
         """
-        url = f"{self.base_url}/v1/banlist/{_quote(banlist_id)}/bans"
+        banlist = self._resolve_banlist(banlist_id)
+        url = f"{self.base_url}/v1/banlist/{_quote(banlist)}/bans"
         if identifier:
             url = f"{url}?filter={_quote(identifier)}"
         try:
             response = self._request(
-                "GET", url, tag=f"bans_get:{banlist_id}", max_bytes=CFTOOLS_MAX_LIST_BYTES
+                "GET", url, tag=f"bans_get:{banlist}", max_bytes=CFTOOLS_MAX_LIST_BYTES
             )
         except CftoolsError as exc:
             # > 2 MiB y no se parseó ni un ban: no hay forma de saber nada.
@@ -915,6 +1004,14 @@ class CftoolsClient:
         rows = [row for item in raw if (row := ban_row(item)) is not None]
         return rows, truncated
 
+    def _cached_bans(self, key: str) -> BanList | None:
+        with self._lock:
+            hit = self._bans.get(key)
+            if hit is None or hit[0] <= float(self._clock()):
+                return None
+            cached = hit[1]
+        return BanList(copy_rows(cached.rows), cached.truncated, cached.detail)
+
     def list_all_bans(self, banlist_id: str) -> BanList:
         """La lista **entera** de baneos con caché de 60 s (BRIEF v2.2).
 
@@ -924,25 +1021,32 @@ class CftoolsClient:
         menos que los 60 s—, así que sale como 503 «CFTools pide esperar».
 
         Un cuerpo cortado por tamaño o un 200 sin lista son «no se sabe», con su
-        `detail`: nunca una lista vacía a secas (P1-1).
+        `detail`: nunca una lista vacía a secas (P1-1). Un grant ausente para
+        el UUID configurado sale como `detail` claro, sin intentar la API.
         """
-        key = str(banlist_id or "")
-        with self._lock:
-            hit = self._bans.get(key)
-            if hit is not None and hit[0] > float(self._clock()):
-                cached = hit[1]
-                return BanList(copy_rows(cached.rows), cached.truncated, cached.detail)
-        try:
-            rows, truncated = self.list_bans(key)
-        except CftoolsError as exc:
-            if exc.status_code == 503:
-                raise
-            snapshot = BanList([], bool(exc.too_large), _banlist_detail(exc))
-        else:
-            snapshot = BanList(copy_rows(rows), bool(truncated))
-        with self._lock:
-            moment = float(self._clock())
-            _remember(self._bans, key, snapshot, moment, moment + LIST_TTL_SECONDS)
+        key = str(banlist_id or "").strip()
+        cached = self._cached_bans(key)
+        if cached is not None:
+            return cached
+        with self._bans_lock:
+            # El lector anterior puede haber rellenado la caché durante la espera.
+            cached = self._cached_bans(key)
+            if cached is not None:
+                return cached
+            with self._lock:
+                version = self._bans_version
+            try:
+                rows, truncated = self.list_bans(key)
+            except CftoolsError as exc:
+                if exc.status_code == 503:
+                    raise
+                snapshot = BanList([], bool(exc.too_large), _banlist_detail(exc))
+            else:
+                snapshot = BanList(rows, bool(truncated))
+            with self._lock:
+                if version == self._bans_version:
+                    moment = float(self._clock())
+                    _remember(self._bans, key, snapshot, moment, moment + LIST_TTL_SECONDS)
         return BanList(copy_rows(snapshot.rows), snapshot.truncated, snapshot.detail)
 
     def add_ban(
@@ -952,27 +1056,29 @@ class CftoolsClient:
         expires_at: str | None,
         reason: str,
     ) -> None:
-        """POST a la banlist: expulsa al jugador en el juego."""
+        """POST a la banlist (con su `object_id`): expulsa al jugador en el juego."""
+        banlist = self._resolve_banlist(banlist_id)
         response = self._request(
             "POST",
-            f"{self.base_url}/v1/banlist/{_quote(banlist_id)}/bans",
+            f"{self.base_url}/v1/banlist/{_quote(banlist)}/bans",
             payload={
                 "format": "cftools_id",
                 "identifier": cftools_id,
                 "expires_at": expires_at,
                 "reason": reason,
             },
-            tag=f"bans_write:{banlist_id}",
+            tag=f"bans_write:{banlist}",
         )
         _check_written("el baneo", response)
         self._forget_bans(banlist_id)
 
     def remove_ban(self, banlist_id: str, ban_id: str) -> None:
-        """DELETE de un ban por su `ban_id`."""
+        """DELETE de un ban por su `ban_id` (con el `object_id` resuelto)."""
+        banlist = self._resolve_banlist(banlist_id)
         response = self._request(
             "DELETE",
-            f"{self.base_url}/v1/banlist/{_quote(banlist_id)}/bans?ban_id={_quote(ban_id)}",
-            tag=f"bans_write:{banlist_id}",
+            f"{self.base_url}/v1/banlist/{_quote(banlist)}/bans?ban_id={_quote(ban_id)}",
+            tag=f"bans_write:{banlist}",
         )
         _check_written("el desbaneo", response)
         self._forget_bans(banlist_id)
@@ -980,7 +1086,8 @@ class CftoolsClient:
     def _forget_bans(self, banlist_id: str) -> None:
         """Tira la caché de la lista entera: un baneo o un desbaneo la cambian."""
         with self._lock:
-            self._bans.pop(str(banlist_id or ""), None)
+            self._bans_version += 1
+            self._bans.pop(str(banlist_id or "").strip(), None)
 
     # -- lo que el panel ya sabe de un jugador ------------------------------
     def steam64_of(self, cftools_id: str) -> str:
@@ -1066,6 +1173,8 @@ def _banlist_detail(exc: CftoolsError) -> str:
     Solo se dice lo que ya es seguro: el código HTTP de CFTools (o su tope de
     tamaño). Nada de cuerpos, rutas internas ni credenciales.
     """
+    if exc.detail == DETAIL_NO_BANLIST_GRANT:
+        return DETAIL_NO_BANLIST_GRANT
     if exc.too_large:
         megabytes = CFTOOLS_MAX_LIST_BYTES // (1024 * 1024)
         return f"CFTools devolvió una lista de baneos de más de {megabytes} MiB"
@@ -1075,6 +1184,30 @@ def _banlist_detail(exc: CftoolsError) -> str:
             f"(HTTP {int(exc.upstream_status)})"
         )
     return f"CFTools falló al leer la lista de baneos: {exc.detail}"
+
+
+def _banlist_object_of(body: Mapping[str, Any], banlist_uuid: str) -> str:
+    """`object_id` de la banlist cuyo `resource.id` es ese UUID; `\"\"` si no está.
+
+    Forma medida de ``GET /v1/@app/grants``: ``tokens.banlist[]`` con
+    ``resource.id`` (UUID) y ``resource.object_id`` (24 hex). El `object_id`
+    debe tener la forma de CFTools para llegar a una URL.
+    """
+    tokens = _table_of(body.get("tokens"))
+    entries = tokens.get("banlist")
+    if not isinstance(entries, list):
+        return ""
+    wanted = str(banlist_uuid or "").strip().lower()
+    for raw in entries:
+        resource = _table_of(_table_of(raw).get("resource"))
+        if _as_text(resource.get("id")).lower() != wanted:
+            continue
+        object_id = _as_text(resource.get("object_id"))
+        if CFTOOLS_ID_RE.fullmatch(object_id):
+            return object_id
+        logger.warning("CFTools dio un object_id de banlist con una forma inesperada")
+        return ""
+    return ""
 
 
 def _remember(
@@ -1421,12 +1554,18 @@ class BanList:
 def ban_row(raw: Any) -> dict[str, Any] | None:
     """Un ban normalizado e **interno** (lleva `identifier` para poder filtrar).
 
-    Forma real sin medir (el GET da 500 hoy): por eso se aceptan
-    `ban_id`/`id`/`uuid`, `expires_at`/`expiration` y `identifier`/`cftools_id`
-    —este último también bajo `user`, que es donde lo pone CFTools en las
-    listas—. Sin identificador de ban válido (`BAN_ID_RE`) no hay fila: sin él
-    no se puede desbanear, y uno con `?`, `#` o `..` alteraría la URL del
-    cliente (revisión de Neon, P1-6).
+    Forma medida el 18-12-2026: cada ban trae exactamente ``created_at,
+    expires_at, hrefs, id, identifier, links, reason, status, updated_at``, con
+    `identifier` = `cftools_id` y sin `user`. Aun así el lector es tolerante:
+    acepta `ban_id`/`id`/`uuid`, `expires_at`/`expiration` y
+    `identifier`/`cftools_id` (también bajo `user`, como en las demás listas).
+    Sin identificador de ban válido (`BAN_ID_RE`) no hay fila: sin él no se
+    puede desbanear, y uno con `?`, `#` o `..` alteraría la URL del cliente
+    (revisión de Neon, P1-6).
+
+    La fila lleva `id` (el del ban en CFTools), `status`, `created_at`,
+    `expires_at`, `reason`, `identifier` y `ban_id` (el mismo `id`, nombre del
+    contrato interno del panel) además de `active`.
 
     `steam64` y `name` salen **solo** de la propia fila (ninguna petición por
     ban, BRIEF v2.2): `steam64`/`user.steam64` si es un Steam64 válido y
@@ -1437,8 +1576,8 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
     if not item:
         return None
     ban_id = (
-        _as_text(item.get("ban_id"))
-        or _as_text(item.get("id"))
+        _as_text(item.get("id"))
+        or _as_text(item.get("ban_id"))
         or _as_text(item.get("uuid"))
     )
     if not BAN_ID_RE.fullmatch(ban_id):
@@ -1455,12 +1594,14 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
     )
     return {
         "ban_id": ban_id,
+        "id": ban_id,
         "identifier": (
             _as_text(item.get("identifier"))
             or _as_text(item.get("cftools_id"))
             or _as_text(user.get("cftools_id"))
         ),
         "reason": _as_text(item.get("reason")),
+        "status": _as_text(item.get("status")),
         "expires_at": expires_at,
         "created_at": _as_iso(item.get("created_at")),
         "active": active,
@@ -1471,20 +1612,13 @@ def ban_row(raw: Any) -> dict[str, Any] | None:
 
 
 def _row_active(item: Mapping[str, Any], expires_at: Any) -> bool:
-    """¿Sigue vivo el ban? Un `status` revocado o caducado manda sobre las fechas.
-
-    `active` explícito de CFTools se respeta; si no viene, se mira `status`
-    (`Ban.REVOKED`/`REVOKED`/`EXPIRED`) y, por último, la caducidad (P1-6).
-    """
+    """Solo Ban.ACTIVE puede seguir vigente. Ban.INACTIVE puede no tener fecha."""
     status = _as_text(item.get("status")).lower()
-    if "revok" in status or "expir" in status:
-        return False
-    active = item.get("active")
-    if isinstance(active, bool):
-        return active
-    if "active" in status or status in ("valid", "on"):
-        return True
-    return _active(expires_at)
+    return (
+        status in ("ban.active", "active")
+        and item.get("active") is not False
+        and _active(expires_at)
+    )
 
 
 def _active(expires_at: Any) -> bool:

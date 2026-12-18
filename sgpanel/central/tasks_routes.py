@@ -92,9 +92,9 @@ def _account(principal: Principal) -> str:
     return principal.steam64 or principal.kind or "password"
 
 
-def _author_name(principal: Principal, account: str) -> str:
-    """Nombre visible que se congela al escribir (como en el chat)."""
-    return (principal.name or "").strip() or account
+def _author_name(principal: Principal) -> str:
+    """Sin nombre, los comentarios lo resuelven desde el directorio al leer."""
+    return (principal.name or "").strip()
 
 
 def _viewer(principal: Principal) -> tuple[str, bool, bool]:
@@ -147,6 +147,14 @@ def _people(
 def _check_rate(request: Request, principal: Principal, moment: float) -> None:
     if not _store(request).allow_write(_account(principal), moment):
         raise HTTPException(429, "demasiadas escrituras (20 por minuto)")
+
+
+def _attachments(body: dict[str, Any]) -> list[tuple[bytes, str]]:
+    """Decodificar solo después de comprobar el límite de escrituras."""
+    try:
+        return validate_attachments(body.get("attachments"))
+    except TaskValidationError as exc:
+        raise _unprocessable(exc) from None
 
 
 def _board_exists(request: Request, server_id: str) -> bool:
@@ -320,7 +328,7 @@ async def api_task_create(
     request: Request,
     principal: Principal = Depends(require_perm(EDIT_PERM)),
 ) -> JSONResponse:
-    """Crea una tarea (por defecto en `pendiente`, al final de la columna)."""
+    """Crea la tarea y, si hay imágenes, su primer comentario."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
     body = await form_or_json(request)
@@ -349,7 +357,8 @@ async def api_task_create(
         assignee=assignee,
         assignables=assignables,
         author=account,
-        author_name=_author_name(principal, account),
+        author_name=_author_name(principal),
+        attachments=_attachments(body),
         viewer=_viewer(principal),
         directory=directory,
         at=moment,
@@ -376,7 +385,7 @@ async def api_task_update(
     request: Request,
     principal: Principal = Depends(require_perm(EDIT_PERM)),
 ) -> JSONResponse:
-    """Edita cualquiera de `title`, `body`, `label` o `assignee`."""
+    """Edita la tarea y añade las imágenes nuevas como comentario del editor."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
     body = await form_or_json(request)
@@ -410,11 +419,15 @@ async def api_task_update(
         raise _unprocessable(exc) from None
     moment = now(request)
     _check_rate(request, principal, moment)
+    account = _account(principal)
     try:
         task = store.update_task(
             board,
             task_id,
             changes=changes,
+            attachments=_attachments(body),
+            author=account,
+            author_name=_author_name(principal),
             assignables=assignables,
             viewer=_viewer(principal),
             directory=directory,
@@ -633,10 +646,7 @@ async def api_task_comment_create(
         raise HTTPException(422, "el comentario está vacío")
     moment = now(request)
     _check_rate(request, principal, moment)
-    try:
-        attachments = validate_attachments(raw_attachments)
-    except TaskValidationError as exc:
-        raise _unprocessable(exc) from None
+    attachments = _attachments(body)
     if not text and not attachments:
         raise HTTPException(422, "el comentario está vacío")
     account = _account(principal)
@@ -649,8 +659,7 @@ async def api_task_comment_create(
         board,
         task_id,
         author=account,
-        # Si falta el nombre, dejarlo vacío para que se resuelva con el directorio.
-        author_name=(principal.name or "").strip(),
+        author_name=_author_name(principal),
         text=text,
         mentions=mentions,
         attachments=attachments,

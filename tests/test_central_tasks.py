@@ -14,8 +14,11 @@ Todo se prueba por HTTP contra la app real con el `Principal` de test de
 from __future__ import annotations
 
 import base64
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from sgpanel import audit, users
 from sgpanel.auditmodel import Actor, null_writer
@@ -198,6 +201,117 @@ def test_full_happy_path(tmp_path: Path) -> None:
         assert client.get(f"/api/servers/nexo-1/tasks/{task_id}").status_code == 404
 
 
+def test_create_with_images_in_first_comment(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        response = _create(client, attachments=[_att(PNG, "image/jpeg"), _att(WEBP)])
+        assert response.status_code == 201, response.text
+        task = response.json()
+        assert (task["comment_count"], task["attachment_count"]) == (1, 2)
+        assert _tasks(client)["tasks"] == [task]
+        detail = client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()
+        assert detail["task"] == task
+        [comment] = detail["comments"]
+        assert comment["author"]["steam64"] == PLAYER
+        assert comment["author"]["name"] == task["created_by"]["name"]
+        assert comment["created_at"] == task["created_at"]
+        assert comment["text"] == "" and comment["mentions"] == []
+        assert comment["can_delete"] is True
+        for item, data, mime in zip(comment["attachments"], (PNG, WEBP), ("image/png", "image/webp"), strict=True):
+            image = client.get(item["url"])
+            assert image.status_code == 200 and image.content == data
+            assert image.headers["content-type"] == item["mime"] == mime
+            assert client.get(item["url"].replace("nexo-1", "nexo-2")).status_code == 404
+
+
+def test_create_without_images_has_no_comment(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        for extra in ({}, {"attachments": []}, {"attachments": None}):
+            response = _create(client, **extra)
+            assert response.status_code == 201, response.text
+            task = response.json()
+            assert task["comment_count"] == task["attachment_count"] == 0
+            assert client.get(f"/api/servers/nexo-1/tasks/{task['id']}").json()["comments"] == []
+
+
+def test_create_rejects_invalid_images_without_creating_task(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        for attachments, reason in [
+            ([_att(PNG), _att(b"GIF89a", "image/png")], "PNG, JPEG o WebP"),
+            ([{"data": "!"}], "base64"),
+            ([_att(JPEG)] * 5, "4 adjuntos"),
+            ([_att(PNG.ljust(2 * 1024 * 1024 + 1, b"0"))], "2 MiB"),
+        ]:
+            response = _create(client, attachments=attachments)
+            assert response.status_code == 422, response.text
+            assert reason in response.json()["detail"]
+        assert _tasks(client)["tasks"] == []
+
+
+def test_create_allows_four_images_and_exactly_two_mib_per_image(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        largest = JPEG.ljust(2 * 1024 * 1024, b"0")
+        response = _create(client, attachments=[_att(largest)] + [_att(PNG)] * 3)
+        assert response.status_code == 201, response.text
+        assert response.json()["attachment_count"] == 4
+
+
+def test_create_images_respects_total_request_limit(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        # Cada imagen cabe, pero juntas en base64 superan los 4 MiB del central.
+        image = _att(PNG.ljust(1_600_000, b"0"))
+        assert _create(client, attachments=[image, image]).status_code == 413
+        assert _tasks(client)["tasks"] == []
+
+
+def test_create_with_images_requires_edit_permission(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("tasks.view", steam64=PLAYER)) as client:
+        assert _create(client, attachments=[_att(PNG)]).status_code == 403
+        assert _tasks(client)["tasks"] == []
+
+
+def test_edit_adds_images_as_editor_and_preserves_previous_comments(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal(owner=True)) as client:
+        task = _create(client, attachments=[_att(PNG)]).json()
+        path = f"/api/servers/nexo-1/tasks/{task['id']}"
+    with central_client(cfg, principal("tasks.view", "tasks.edit", steam64=PLAYER)) as client:
+        assert post(client, path, {"title": "Cambio", "attachments": [_att(b"bad")]}).status_code == 422
+        assert client.get(path).json()["task"]["title"] == task["title"]
+        response = post(client, path, {"attachments": [_att(JPEG)]})
+        assert response.status_code == 200, response.text
+        assert response.json()["attachment_count"] == 2
+        assert post(client, path, {"title": "Cambio"}).json()["comment_count"] == 2
+        first, second = client.get(path).json()["comments"]
+        assert [c["author"]["steam64"] for c in (first, second)] == [OWNER, PLAYER]
+        assert [c["attachments"][0]["mime"] for c in (first, second)] == ["image/png", "image/jpeg"]
+
+
+def test_create_rolls_back_if_second_image_fails(tmp_path: Path) -> None:
+    store = tasks_mod.TaskStore(tmp_path / "rollback.db")
+    conn = audit.connect(store.db_path)
+    try:
+        conn.execute(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON task_attachments "
+            "WHEN NEW.mime = 'image/jpeg' BEGIN SELECT RAISE(ABORT, 'segunda imagen'); END"
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="segunda imagen"):
+            store.create_task(
+                "nexo-1", title="Con fotos", author=PLAYER,
+                attachments=[(PNG, "image/png"), (JPEG, "image/jpeg")],
+            )
+        for table in ("tasks", "task_comments", "task_attachments"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_comment_author_keeps_name_and_uses_current_avatar(tmp_path: Path) -> None:
     cfg = make_central_config(tmp_path)
     _seed_user(cfg, PLAYER, "Ana", "tasks.view", "tasks.edit", avatar=AVATAR)
@@ -229,6 +343,26 @@ def test_comment_author_without_name_uses_directory(tmp_path: Path) -> None:
         assert response.status_code == 201, response.text
         assert response.json()["author"] == expected
         assert client.get(path).json()["comments"][0]["author"] == expected
+
+
+def test_image_comments_without_name_follow_directory_on_create_and_edit(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    _seed_user(cfg, PLAYER, "Ana", "tasks.view", "tasks.edit", avatar=AVATAR)
+    who = replace(principal("tasks.view", "tasks.edit", steam64=PLAYER), name="")
+    with central_client(cfg, who) as client:
+        task = _create(client, attachments=[_att(PNG)]).json()
+        assert task["created_by"] == {"steam64": PLAYER, "name": PLAYER}
+        path = f"/api/servers/nexo-1/tasks/{task['id']}"
+        assert post(client, path, {"attachments": [_att(JPEG)]}).status_code == 200
+        assert post(client, path + "/comments", {"text": "manual"}).status_code == 201
+        comments = client.get(path).json()["comments"]
+        assert [c["author"]["name"] for c in comments] == ["Ana"] * 3
+
+        users.record_name_attempt(cfg.db_path, PLAYER, "Ana Nueva", T0, avatar_url=AVATAR_2, ok=True)
+        detail = client.get(path).json()
+        assert detail["task"]["created_by"] == task["created_by"]
+        expected = {"steam64": PLAYER, "name": "Ana Nueva", "avatar_url": AVATAR_2}
+        assert [c["author"] for c in detail["comments"]] == [expected] * 3
 
 
 def test_comments_are_ordered_oldest_first_and_counts_follow(tmp_path: Path) -> None:
@@ -579,8 +713,8 @@ def test_order_after_several_moves(tmp_path: Path) -> None:
 def test_rate_limit_20_writes_per_minute_and_user(tmp_path: Path) -> None:
     cfg = make_central_config(tmp_path)
     with central_client(cfg, principal(owner=True, steam64=PLAYER), clock=lambda: T0) as client:
-        task_id = _create(client).json()["id"]
-        # Ya gastada 1 escritura: 19 más valen.
+        task_id = _create(client, attachments=[_att(PNG)]).json()["id"]
+        # Crear con imágenes gasta una sola escritura: 19 más valen.
         for index in range(19):
             response = post(
                 client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": f"T{index}"}
@@ -589,6 +723,8 @@ def test_rate_limit_20_writes_per_minute_and_user(tmp_path: Path) -> None:
         blocked = post(client, f"/api/servers/nexo-1/tasks/{task_id}", {"title": "bloqueada"})
         assert blocked.status_code == 429
         assert isinstance(blocked.json().get("detail"), str)
+        # Al agotar la cuota se rechaza la petición antes de decodificar.
+        assert _create(client, attachments=[{"data": "!"}]).status_code == 429
         # Otra cuenta no está limitada.
     with central_client(cfg, principal("tasks.edit", steam64=OTHER), clock=lambda: T0) as client:
         assert _create(client).status_code == 201

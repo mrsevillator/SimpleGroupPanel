@@ -32,7 +32,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from .. import audit
 
@@ -290,6 +290,25 @@ def validate_attachments(raw: Any) -> list[tuple[bytes, str]]:
     return out
 
 
+def _checked_attachments(attachments: Iterable[tuple[bytes, str]] | None) -> list[tuple[bytes, str]]:
+    """Comprueba los pares ya decodificados también en llamadas directas al almacén."""
+    clean = []
+    for item in attachments or ():
+        if len(clean) >= MAX_ATTACHMENTS:
+            raise TaskValidationError(f"como mucho {MAX_ATTACHMENTS} adjuntos por comentario")
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise TaskValidationError("adjunto inválido")
+        data, mime = item
+        if not isinstance(data, (bytes, bytearray)) or not isinstance(mime, str):
+            raise TaskValidationError("adjunto inválido")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise TaskValidationError("adjunto demasiado grande (máximo 2 MiB)")
+        if sniff_image(data) != mime:
+            raise TaskValidationError("adjunto no es una imagen PNG, JPEG o WebP")
+        clean.append((bytes(data), mime))
+    return clean
+
+
 # -- filas -> contrato --------------------------------------------------------
 
 
@@ -374,6 +393,36 @@ def _attachment(row: Any, server_id: str) -> dict[str, Any]:
         "size": int(row["size"]),
         "url": f"/api/servers/{server_id}/tasks/attachments/{int(row['id'])}",
     }
+
+
+def _insert_comment(
+    conn: Any,
+    server_id: str,
+    task_id: int,
+    *,
+    author: str,
+    author_name: str,
+    stamp: int,
+    attachments: list[tuple[bytes, str]],
+    text: str = "",
+    mentions: Sequence[str] = (),
+) -> tuple[int, list[dict[str, Any]]]:
+    """Inserta el comentario y sus imágenes en la transacción de quien llama."""
+    cursor = conn.execute(
+        "INSERT INTO task_comments "
+        "(task_id, author, author_name, text, mentions, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (task_id, str(author), str(author_name or ""), text, json.dumps(mentions), stamp),
+    )
+    comment_id = int(cursor.lastrowid or 0)
+    stored = []
+    for data, mime in attachments:
+        cursor = conn.execute(
+            "INSERT INTO task_attachments (task_id, comment_id, mime, size, data) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (task_id, comment_id, mime, len(data), data),
+        )
+        stored.append(_attachment({"id": cursor.lastrowid, "mime": mime, "size": len(data)}, server_id))
+    return comment_id, stored
 
 
 def _comment_mentions(row: Any) -> list[str] | None:
@@ -688,6 +737,7 @@ class TaskStore:
         assignables: set[str] | frozenset[str] | None = None,
         author: str,
         author_name: str = "",
+        attachments: list[tuple[bytes, str]] | None = None,
         viewer: tuple[str, bool, bool] | None = None,
         directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
@@ -698,6 +748,7 @@ class TaskStore:
         clean_label = validate_label(label)
         clean_column = validate_column(column, default="pendiente")
         clean_assignee = validate_assignee(assignee, assignables=assignables)
+        attachments = _checked_attachments(attachments)
         stamp = self._stamp(at)
         conn = audit.connect(self.db_path)
         try:
@@ -721,12 +772,17 @@ class TaskStore:
                     position,
                     clean_assignee,
                     str(author),
-                    str(author_name or ""),
+                    str(author_name or author),
                     stamp,
                     stamp,
                 ),
             )
             task_id = int(cursor.lastrowid or 0)
+            if attachments:
+                _insert_comment(
+                    conn, server_id, task_id, author=author, author_name=author_name,
+                    stamp=stamp, attachments=attachments,
+                )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -749,12 +805,18 @@ class TaskStore:
         task_id: int,
         *,
         changes: dict[str, Any],
+        attachments: list[tuple[bytes, str]] | None = None,
+        author: str = "",
+        author_name: str = "",
         assignables: set[str] | frozenset[str] | None = None,
         viewer: tuple[str, bool, bool] | None = None,
         directory: dict[str, dict[str, Any]] | None = None,
         at: float | None = None,
     ) -> dict[str, Any] | None:
-        """Edita título, descripción, etiqueta y/o asignado; `None` si no es de ahí."""
+        """Edita la tarea y añade capturas sin sustituir las anteriores."""
+        attachments = _checked_attachments(attachments)
+        if attachments and not author:
+            raise TaskValidationError("falta el autor de las imágenes")
         clean: dict[str, Any] = {}
         if "title" in changes:
             clean["title"] = validate_title(changes.get("title"))
@@ -789,14 +851,21 @@ class TaskStore:
                     current=str(row["assignee"] or ""),
                     assignables=assignables,
                 )
-            if clean:
+            stamp = self._stamp(at)
+            if clean or attachments:
+                clean["updated_at"] = stamp
                 assignments = ", ".join(f"{name} = ?" for name in clean)
                 params = [clean[name] for name in clean]
-                params.extend([self._stamp(at), rid, str(server_id)])
+                params.extend([rid, str(server_id)])
                 conn.execute(
-                    f"UPDATE tasks SET {assignments}, updated_at = ? "
+                    f"UPDATE tasks SET {assignments} "
                     "WHERE id = ? AND server_id = ?",
                     params,
+                )
+            if attachments:
+                _insert_comment(
+                    conn, server_id, rid, author=author, author_name=author_name,
+                    stamp=stamp, attachments=attachments,
                 )
             conn.commit()
         except BaseException:
@@ -1006,20 +1075,7 @@ class TaskStore:
         """
         clean_text = validate_comment_text(text)
         clean_mentions = sorted({str(item) for item in mentions or () if str(item)})
-        # Las rutas ya llaman a `validate_attachments`; aquí se aceptan los
-        # pares `(bytes, mime)` ya validados.
-        clean_attachments: list[tuple[bytes, str]] = []
-        for item in attachments or []:
-            if not isinstance(item, tuple) or len(item) != 2:
-                raise TaskValidationError("adjunto inválido")
-            data, mime = item
-            if not isinstance(data, (bytes, bytearray)) or not isinstance(mime, str):
-                raise TaskValidationError("adjunto inválido")
-            if len(data) > MAX_ATTACHMENT_BYTES:
-                raise TaskValidationError("adjunto demasiado grande (máximo 2 MiB)")
-            if mime not in ("image/png", "image/jpeg", "image/webp"):
-                raise TaskValidationError("adjunto no es una imagen PNG, JPEG o WebP")
-            clean_attachments.append((bytes(data), mime))
+        clean_attachments = _checked_attachments(attachments)
         if not clean_text and not clean_attachments:
             raise TaskValidationError("el comentario está vacío")
         stamp = self._stamp(at)
@@ -1036,20 +1092,10 @@ class TaskStore:
             if row is None:
                 conn.rollback()
                 return None
-            cursor = conn.execute(
-                "INSERT INTO task_comments "
-                "(task_id, author, author_name, text, mentions, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    rid,
-                    str(author),
-                    str(author_name or ""),
-                    clean_text,
-                    json.dumps(clean_mentions),
-                    stamp,
-                ),
+            comment_id, stored = _insert_comment(
+                conn, server_id, rid, author=author, author_name=author_name,
+                stamp=stamp, attachments=clean_attachments, text=clean_text, mentions=clean_mentions,
             )
-            comment_id = int(cursor.lastrowid or 0)
             for target in clean_mentions:
                 if target == str(author):
                     continue
@@ -1058,22 +1104,6 @@ class TaskStore:
                     "(comment_id, steam64, server_id, task_id, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
                     (comment_id, target, str(server_id), rid, float(stamp)),
-                )
-            stored: list[dict[str, Any]] = []
-            for data, mime in clean_attachments:
-                attachment_cursor = conn.execute(
-                    "INSERT INTO task_attachments (task_id, comment_id, mime, size, data) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (rid, comment_id, mime, len(data), data),
-                )
-                attachment_id = int(attachment_cursor.lastrowid or 0)
-                stored.append(
-                    {
-                        "id": attachment_id,
-                        "mime": mime,
-                        "size": len(data),
-                        "url": f"/api/servers/{server_id}/tasks/attachments/{attachment_id}",
-                    }
                 )
             conn.commit()
         except BaseException:

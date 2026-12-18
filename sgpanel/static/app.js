@@ -6556,7 +6556,7 @@ const taskBoard = (() => {
   const editor = $("#task-editor"), mover = $("#task-move"), viewer = $("#task-image");
   const confirmation = $("#task-confirm"), detailBody = $("#task-detail > .dialog-pad");
   const boardError = $("#tasks-error"), detailStatus = $("#task-detail-status");
-  const compose = $("#task-compose"), text = $("#task-text"), files = $("#task-files");
+  const compose = $("#task-compose"), text = $("#task-text"), form = $("#task-form");
   const filters = $("#tasks-filter"), picker = $("#task-picker"), accounts = $("#task-accounts");
   const queryButton = $("#tasks-query");
   const filterKey = () => "sgp-tasks-filter-" + server.id;
@@ -6568,7 +6568,7 @@ const taskBoard = (() => {
   const inColumn = (id) => data.tasks.filter((task) => task.column === id && matchesFilter(task));
   const current = () => data.tasks.find((task) => task.id === selected);
   const columnName = (id) => data.columns.find((col) => col.id === id).label;
-  let data, selected, editing, timer, drag, writing, lastComments, pending = [], detailRequest = 0;
+  let data, selected, editing, timer, drag, writing, lastComments, detailRequest = 0;
   let missingControls = null, filter = "all", draftAssignee;
   let taskQuery = "", preferredFilter = "all", pendingRender = false, nextRead = 0;
   let mentionNames = [];
@@ -6829,15 +6829,18 @@ const taskBoard = (() => {
     // Una vez avisado, solo el cierre manual descarta el borrador.
     if (missingControls) return;
     picker.close();
-    if (!text.value.trim() && !pending.length && !editor.open) {
+    if (!text.value.trim() && !commentImages.hasImages && !editor.open) {
       closeDetail();
       message(boardError, reason);
       return;
     }
     detailRequest++;
     missingControls = $$(
-      "#task-compose button[type=submit], #task-form button[type=submit], #task-attach, .task-assignment button, " +
-      "#task-column, #task-edit, #task-delete, #task-comments .task-remove, #task-confirm-delete");
+      "#task-compose button[type=submit], #task-form button[type=submit], [data-attach], .task-preview button, " +
+      ".task-assignment button, #task-column, #task-edit, #task-delete, #task-comments .task-remove, #task-confirm-delete");
+    if (missingControls.includes(document.activeElement)) {
+      (editor.open ? $("#task-description") : text).focus({ preventScroll: true });
+    }
     missingControls.forEach((node) => { node.disabled = true; });
     const warning = "Esta tarea ya no existe; copia tu texto antes de cerrar.";
     message(detailStatus, warning, "error");
@@ -7144,7 +7147,7 @@ const taskBoard = (() => {
       detail.open ? detailStatus : boardError;
     message(errorBox);
     const controls = token.controls = $$(
-      "#task-form :is(input,textarea,select,button[type=submit]), #task-compose button, #task-text, " +
+      "#task-form :is(input,textarea,select,button[type=submit]), #task-images button, #task-compose button, #task-text, " +
       "#task-column, #task-edit, #task-delete, #task-new, .task-assignment button");
     controls.forEach((node) => { node.disabled = true; });
     let saved;
@@ -7248,7 +7251,12 @@ const taskBoard = (() => {
   function edit(task, column, opener) {
     if (writing || !editable()) return;
     editing = task;
+    formImages.clear();
     $("#task-editor-title").textContent = task ? "Editar tarea" : "Nueva tarea";
+    $("#task-images-label").textContent = task ? "Añadir imágenes" : "Imágenes";
+    $("#task-images-note").textContent = task
+      ? "Se añaden en un nuevo comentario. Las anteriores se conservan."
+      : "Se añaden en un comentario.";
     $("#task-form button[type=submit]").textContent = task ? "Guardar cambios" : "Crear tarea";
     $("#task-name").value = task?.title || "";
     $("#task-description").value = task?.body || "";
@@ -7256,7 +7264,6 @@ const taskBoard = (() => {
     $("#task-initial").parentElement.hidden = !!task;
     options($("#task-initial"), data.columns, column);
     showDraftAssignee(task?.assignee || null);
-    message($("#task-editor-error"));
     showDialog(editor, opener);
   }
   function newTask(event) {
@@ -7264,8 +7271,12 @@ const taskBoard = (() => {
   }
   $("#task-new").onclick = newTask;
   $("#task-edit").onclick = (event) => edit(current(), current().column, event.currentTarget);
-  $("#task-form").onsubmit = (event) => {
+  editor.addEventListener("close", () => {
+    if (!editor.open) formImages.clear();
+  });
+  form.onsubmit = (event) => {
     event.preventDefault();
+    if (missingControls) return;
     const title = $("#task-name").value.trim();
     if (!title) {
       message($("#task-editor-error"), "Escribe un título.");
@@ -7277,6 +7288,7 @@ const taskBoard = (() => {
     if (!editing || draftAssignee?.steam64 !== editing.assignee?.steam64) {
       body.assignee = draftAssignee?.steam64 || null;
     }
+    if (!formImages.addTo(body)) return;
     write(editing ? String(editing.id) : "", body, (task) => {
       if (editing) data.tasks = data.tasks.map((item) => item.id === task.id ? task : item);
       else data.tasks.push(task);
@@ -7284,8 +7296,14 @@ const taskBoard = (() => {
       if (!editing) editor.opener = $("#task-open-" + task.id) || editor.opener;
       editor.close();
       if (!editing && !matchesFilter(task)) toast("Tarea #" + task.id + " creada. El filtro actual la oculta.");
-      if (detail.open) showTask(task);
-      else $("#task-open-" + task.id)?.focus();
+      if (detail.open) {
+        showTask(task);
+        if (body.attachments) {
+          // El POST ya cuenta el nuevo comentario, pero la ficha aún no tiene sus imágenes.
+          $("#task-comments > p.muted")?.remove();
+          message(detailStatus, "Imágenes guardadas. Actualizando comentarios…");
+        }
+      } else $("#task-open-" + task.id)?.focus();
     });
   };
   function confirmDelete(opener, title, description, accept) {
@@ -7322,6 +7340,7 @@ const taskBoard = (() => {
   }
   function showTask(task) {
     $("#task-number").textContent = "Tarea #" + task.id;
+    $("#task-comment-count").textContent = task.comment_count;
     $("#task-tag").replaceChildren(tag(task.label));
     $("#task-title").textContent = task.title;
     $("#task-by").replaceChildren("Creada por ", authorName(task.created_by), " · ", stamp(task.created_at));
@@ -7407,7 +7426,6 @@ const taskBoard = (() => {
     clearDraft();
     showTask(task);
     $("#task-comments").replaceChildren();
-    $("#task-comment-count").textContent = task.comment_count;
     message(detailStatus, "Cargando comentarios…");
     showDialog(detail, opener);
     detailBody.scrollTop = 0;
@@ -7469,106 +7487,173 @@ const taskBoard = (() => {
     taskOptions.close();
     missingControls?.forEach((node) => { node.disabled = false; });
     missingControls = null;
-    pending = [];
     compose.reset();
-    compose.classList.remove("drop-zone");
-    $("#task-pending").replaceChildren();
-    message($("#task-compose-error"));
+    commentImages.clear();
   }
   function base64(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result.split(",")[1]);
-      reader.onerror = () => reject(new Error("No se pudo leer la captura."));
+      reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(file);
     });
   }
-  async function prepare(file, entry) {
+  async function prepare(file, node) {
     // Comprobar la firma incluso cuando el portapapeles no indica el tipo.
     const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
     const magic = String.fromCharCode(...bytes);
     if (!magic.startsWith("\x89PNG\r\n\x1a\n") && !magic.startsWith("\xff\xd8\xff") &&
         !(magic.startsWith("RIFF") && magic.slice(8) === "WEBP")) {
-      throw new Error("Usa una imagen PNG, JPEG o WebP.");
+      return null;
     }
-    entry.data = await base64(file);
+    const data = await base64(file);
     // La CSP no admite imágenes data: ni blob:. El fichero se dibuja directamente.
-    if (!window.createImageBitmap) return;
+    if (!window.createImageBitmap) return data;
     const bitmap = await createImageBitmap(file);
     const canvas = el("canvas");
     canvas.width = 180;
     canvas.height = 120;
+    canvas.setAttribute("aria-hidden", "true");
+    node.append(canvas);
     const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
     const w = bitmap.width * scale, h = bitmap.height * scale;
     canvas.getContext("2d").drawImage(bitmap, (180 - w) / 2, (120 - h) / 2, w, h);
     bitmap.close();
-    entry.node.prepend(canvas);
+    return data;
   }
-  function attach(images) {
-    if (!editable() || writing || missingControls) return;
-    const warning = $("#task-compose-error");
-    message(warning);
-    for (const file of images) {
-      if (pending.length >= 4) {
-        message(warning, "Puedes adjuntar hasta 4 capturas por comentario.");
-        break;
-      }
-      if (file.size > 2 * 1024 * 1024) {
-        message(warning, "Cada captura puede ocupar como máximo 2 MiB.");
-        continue;
-      }
-      const node = el("div", "task-preview"), entry = { node, ready: false };
-      const name = file.name || "captura";
-      const label = name + " · " + Math.ceil(file.size / 1024) + " KiB";
-      node.title = label;
-      function remove() {
-        pending = pending.filter((item) => item !== entry);
-        node.remove();
-      }
-      node.append(el("small", "", label), action("Quitar " + name, "icon-button", () => {
-        remove();
-        message(warning);
-        $("#task-attach").focus();
-      }, "close"));
-      pending.push(entry);
-      $("#task-pending").append(node);
-      prepare(file, entry).then(() => { entry.ready = true; }).catch((error) => {
-        if (!pending.includes(entry)) return;
-        remove();
-        message(warning, error.name === "InvalidStateError" ? "No se pudo abrir la imagen." : error.message);
-      });
+  // El editor puede abrirse sobre un comentario a medio escribir. Cada formulario
+  // conserva su propia selección, incluso si termina de leerse un fichero antiguo.
+  function setupAttachments(form, warning, zone = form, counter = null) {
+    const files = form.querySelector("input[type=file]"), button = form.querySelector("[data-attach]");
+    const previews = form.querySelector(".task-pending"), pending = [];
+    const max = 4, maxBytes = 4 * 1024 * 1024, preparing = "Espera a que se preparen las imágenes.";
+    let batch = null;
+    function count() {
+      if (counter) counter.textContent = pending.length + " de " + max;
     }
+    function clear() {
+      batch = null;
+      pending.length = 0;
+      files.value = "";
+      previews.replaceChildren();
+      previews.removeAttribute("aria-busy");
+      zone.classList.remove("drop-zone");
+      message(warning);
+      count();
+    }
+    function warn(reason) {
+      message(warning, reason);
+      warning.scrollIntoView({ block: "nearest" });
+      return false;
+    }
+    async function attach(images) {
+      if (!editable() || writing || missingControls || !images.length) return;
+      // Copiar el FileList antes de que termine el evento. Las entradas nuevas
+      // se suman en orden y solo ocupan plaza cuando se han podido abrir.
+      if (batch) {
+        batch.push(...images);
+        return;
+      }
+      const reading = batch = Array.from(images);
+      const problems = new Set();
+      message(warning);
+      previews.setAttribute("aria-busy", "true");
+      for (const file of reading) {
+        if (pending.length >= max) {
+          problems.add("Puedes adjuntar hasta " + max + " imágenes por envío.");
+          break;
+        }
+        if (file.size > 2 * 1024 * 1024) {
+          problems.add("Cada imagen puede ocupar como máximo 2 MiB.");
+          continue;
+        }
+        const encoded = pending.reduce((total, item) => total + item.data.length, 0);
+        if (encoded + Math.ceil(file.size / 3) * 4 >= maxBytes) {
+          problems.add("Se omitieron imágenes porque el envío codificado superaría los 4 MiB.");
+          continue;
+        }
+        const node = el("div", "task-preview");
+        let data;
+        try {
+          data = await prepare(file, node);
+          if (!data) problems.add("Usa una imagen PNG, JPEG o WebP.");
+        } catch {
+          problems.add("No se pudo abrir la imagen.");
+        }
+        if (batch !== reading) return; // Se cerró o se abrió otro borrador.
+        if (missingControls) break;
+        if (!data) continue;
+        const entry = { data };
+        node.setAttribute("role", "listitem");
+        const name = file.name || "imagen";
+        const label = name + " · " + Math.ceil(file.size / 1024) + " KiB";
+        node.title = label;
+        node.append(el("small", "", label), action("Quitar " + name, "icon-button", () => {
+          pending.splice(pending.indexOf(entry), 1);
+          node.remove();
+          count();
+          message(warning);
+          button.focus();
+        }, "close"));
+        pending.push(entry);
+        previews.append(node);
+        count();
+      }
+      batch = null;
+      previews.removeAttribute("aria-busy");
+      if (missingControls) return;
+      if (problems.size) warn([...problems].join(" "));
+      else if (warning.textContent === preparing) message(warning);
+    }
+    button.onclick = () => files.click();
+    files.onchange = () => { attach(files.files); files.value = ""; };
+    form.onpaste = (event) => {
+      if (!event.clipboardData.files.length) return;
+      event.preventDefault();
+      attach(event.clipboardData.files);
+    };
+    form.ondragover = (event) => {
+      if (!event.dataTransfer.types.includes("Files") || !editable() || writing || missingControls) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      zone.classList.add("drop-zone");
+    };
+    form.ondragleave = (event) => {
+      if (!form.contains(event.relatedTarget)) zone.classList.remove("drop-zone");
+    };
+    form.ondrop = (event) => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      zone.classList.remove("drop-zone");
+      attach(event.dataTransfer.files);
+    };
+    function addTo(body) {
+      if (batch) return warn(preparing);
+      if (!pending.length) return true;
+      body.attachments = pending.map(({ data }) => ({ data }));
+      if (new TextEncoder().encode(JSON.stringify(body)).length > maxBytes) {
+        return warn("El envío supera los 4 MiB al codificar las imágenes. Quita alguna o reduce su tamaño.");
+      }
+      return true;
+    }
+    return { clear, addTo, get hasImages() { return pending.length > 0 || batch !== null; } };
   }
-  $("#task-attach").onclick = () => files.click();
-  files.onchange = () => { attach(files.files); files.value = ""; };
-  compose.onpaste = (event) => {
-    if (!event.clipboardData.files.length) return;
+  const commentImages = setupAttachments(compose, $("#task-compose-error"));
+  const formImages = setupAttachments(form, $("#task-editor-error"), $("#task-drop"), $("#task-images-count > span"));
+  // El fondo del diálogo y el resto de la ficha quedan fuera de los formularios.
+  function preventFileNavigation(event) {
+    if ((!editor.open && !detail.open) || event.defaultPrevented || !event.dataTransfer?.types.includes("Files")) return;
     event.preventDefault();
-    attach(event.clipboardData.files);
-  };
-  compose.ondragover = (event) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
-    event.preventDefault();
-    compose.classList.add("drop-zone");
-  };
-  compose.ondragleave = (event) => {
-    if (!compose.contains(event.relatedTarget)) compose.classList.remove("drop-zone");
-  };
-  compose.ondrop = (event) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
-    event.preventDefault();
-    compose.classList.remove("drop-zone");
-    attach(event.dataTransfer.files);
-  };
+    if (event.type === "dragover") event.dataTransfer.dropEffect = "none";
+  }
+  window.addEventListener("dragover", preventFileNavigation);
+  window.addEventListener("drop", preventFileNavigation);
   compose.onsubmit = (event) => {
     event.preventDefault();
     const warning = $("#task-compose-error");
-    if (pending.some((entry) => !entry.ready)) return message(warning, "Espera a que se preparen las capturas.");
-    const body = { text: text.value.trim(), attachments: pending.map(({ data }) => ({ data })) };
-    if (!body.text && !pending.length) return message(warning, "Escribe un comentario o adjunta una captura.");
-    if (new TextEncoder().encode(JSON.stringify(body)).length > 4 * 1024 * 1024) {
-      return message(warning, "El envío supera los 4 MiB al codificar las capturas. Quita alguna o reduce su tamaño.");
-    }
+    const body = { text: text.value.trim() };
+    if (!body.text && !commentImages.hasImages) return message(warning, "Escribe un comentario o adjunta una captura.");
+    if (!commentImages.addTo(body)) return;
     write(selected + "/comments", body, (comment) => {
       if (!detail.open) return;
       clearDraft();

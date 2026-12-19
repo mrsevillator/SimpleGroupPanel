@@ -4,23 +4,40 @@
 (function () {
   const root = $("#tab-social"), list = $("#social-list"), status = $("#social-status");
   const more = $("#social-more"), dialog = $("#social-dialog"), viewer = $("#social-viewer");
-  const compose = $("#social-compose"), body = $("#social-body"), files = $("#social-files");
-  const publish = $("#social-publish"), add = $("#social-add"), previews = $("#social-previews");
+  const compose = $("#social-compose"), quoteDialog = $("#social-quote");
+  const thread = $("#social-thread"), commentList = $("#social-comments");
+  const commentForm = $("#social-comment-form"), commentBody = $("#social-comment");
+  const mentionsDialog = $("#task-mentions"), unreadList = $("#social-mentions-list");
   const MAX_PHOTOS = 6;
   const moderate = () => has("social.moderate");
   const mine = (author) => author.steam64 === me.steam64;
   let active = false, me = null, profile = null, feed = "following", handle = "", queue = "";
   let posts = [], reports = [], cursor = null, paged = false, loaded = false, reading = false;
+  let postId = 0, tag = "", alertsView = false, comments = [], alerts = [];
+  let targetComment = 0, focusComposer = false, returnAlert = 0, returnCard = 0;
   let missingProfile = false;
   let seq = 0, meSeq = 0, countSeq = 0, writing = 0, revision = 0;
-  let preparing = false, uploading = false;
-  const photos = [];
-  const pendingLikes = new Set();
+  const pendingLikes = new Set(), pendingReposts = new Set();
+  const homeView = () => !handle && !queue && !postId && !tag && !alertsView;
+  const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
+  const validId = (id) => Number.isSafeInteger(id) && id > 0;
 
   // request() también exige un recibo válido en las escrituras sin {ok: true}.
-  function validReceipt(path, method, data) {
+  function validReceipt(path, method, data, sent) {
+    if (!data || data.ok === false) return false;
     const route = path.slice("/api/social/".length);
-    if (method === "DELETE" && /^posts\/\d+$/.test(route)) return data.ok === true;
+    if (method === "DELETE" && /^(posts|comments)\/\d+$/.test(route)) return data.ok === true;
+    if (route === "alerts/read") return method === "POST" && validCount(data.unread);
+    if (/^posts\/\d+\/repost$/.test(route)) {
+      return ["POST", "DELETE"].includes(method) && data.reposted === (method === "POST") && validCount(data.repost_count);
+    }
+    const create = /^posts\/(\d+)\/comments$/.exec(route);
+    const change = /^comments\/(\d+)\/(hide|unhide)$/.exec(route);
+    if (create || change) {
+      return method === "POST" && validId(data.id) && validId(data.post_id) && typeof data.body === "string" &&
+        !!data.author?.handle && (create ? data.post_id === Number(create[1]) :
+          data.id === Number(change[1]) && data.hidden === (change[2] === "hide"));
+    }
     if (/^posts\/\d+\/like$/.test(route)) {
       return typeof data.liked === "boolean" && Number.isInteger(data.like_count);
     }
@@ -30,8 +47,14 @@
     if (route === "me" || route.startsWith("mute/")) {
       return !!data.handle && !!data.steam64 && (route !== "me" || typeof data.can_participate === "boolean");
     }
-    if (!Number.isInteger(data.id)) return false;
-    if (/^reports(?:\/\d+\/resolve)?$/.test(route)) return Number.isInteger(data.post_id);
+    if (!validId(data.id)) return false;
+    if (/^reports(?:\/\d+\/resolve)?$/.test(route)) {
+      if (method !== "POST" || !validId(data.post_id)) return false;
+      if (sent?.comment_id != null || data.kind === "comment" || data.comment_id != null) {
+        return validId(data.comment_id) && (!sent?.comment_id || sent.comment_id === data.comment_id) && !sent?.post_id;
+      }
+      return !sent?.post_id || data.post_id === sent.post_id;
+    }
     return method !== "DELETE" && /^posts(?:\/\d+(?:\/(?:hide|unhide))?)?$/.test(route) &&
       !!data.author && typeof data.body === "string" && Array.isArray(data.media);
   }
@@ -73,7 +96,7 @@
     const [unit, scale] = seconds < 60 ? ["second", 1] : seconds < 3600 ? ["minute", 60] :
       seconds < 86400 ? ["hour", 3600] : ["day", 86400];
     const label = seconds < 10 ? "ahora" : relative.format(-Math.floor(seconds / scale), unit);
-    return `<time datetime="${new Date(epoch * 1000).toISOString()}" title="${esc(absolute(epoch))}">${esc(label)}</time>`;
+    return `<time datetime="${esc(new Date(epoch * 1000).toISOString())}" title="${esc(absolute(epoch))}">${esc(label)}</time>`;
   }
 
   function mediaUrl(url) {
@@ -99,6 +122,9 @@
     const params = new URLSearchParams({ tab: "social", feed });
     if (handle) params.set("profile", handle);
     if (queue) params.set("reports", queue);
+    if (postId) params.set("post", postId);
+    if (tag) params.set("tag", tag);
+    if (alertsView) params.set("alerts", "1");
     link.hash = params;
     if (push) history.pushState({ nexoBack: true }, "", link);
     else history.replaceState(history.state, "", link);
@@ -106,11 +132,23 @@
   function readLink() {
     const params = new URLSearchParams(socialLink() ? location.hash.slice(1) : "");
     feed = params.get("feed") === "recent" ? "recent" : "following";
-    handle = params.get("profile") || "";
-    queue = !handle && moderate() && ["open", "resolved"].includes(params.get("reports")) ? params.get("reports") : "";
+    postId = validId(Number(params.get("post"))) ? Number(params.get("post")) : 0;
+    tag = !postId && params.get("tag") || "";
+    alertsView = !tag && !postId && params.get("alerts") === "1";
+    handle = !postId && !tag && !alertsView && params.get("profile") || "";
+    targetComment = 0;
+    focusComposer = false;
+    returnAlert = alertsView ? history.state?.alertId || 0 : 0;
+    returnCard = Number(history.state?.cardId) || 0;
+    queue = !postId && !tag && !alertsView && !handle && moderate() && ["open", "resolved"].includes(params.get("reports")) ? params.get("reports") : "";
   }
   function showSections() {
-    const home = !handle && !queue;
+    const home = homeView();
+    $("#social-heading").hidden = !tag && !alertsView && !postId;
+    $("#social-heading h2").textContent = tag ? "#" + tag : alertsView ? "Avisos" : "Publicación";
+    $("#social-read-all").hidden = !alertsView;
+    $("#social-alerts").setAttribute("aria-pressed", String(alertsView));
+    thread.hidden = !postId || !posts.length;
     $("#social-back").hidden = home;
     $("#social-feed").hidden = !home;
     $("#social-queue").hidden = !queue;
@@ -123,9 +161,13 @@
     for (const tab of $$("[data-queue]", root)) tab.setAttribute("aria-pressed", String(tab.dataset.queue === queue));
     if (!me) return;
     const reason = $("#social-reason");
-    reason.hidden = me.can_participate || !!queue;
+    reason.hidden = me.can_participate || !!queue || !thread.hidden;
     reason.textContent = me.participate_reason;
     compose.hidden = !me.can_participate;
+    const commentReason = $("#social-comment-reason");
+    commentReason.hidden = me.can_participate;
+    commentReason.textContent = me.can_participate ? "" : me.participate_reason;
+    updateCommentForm();
     put($("#social-avatar"), avatar(me));
   }
 
@@ -135,6 +177,12 @@
     profile = cursor = null;
     posts = [];
     reports = [];
+    comments = [];
+    alerts = [];
+    commentBody.value = "";
+    commentForm.querySelector("[role=alert]").hidden = true;
+    commentList.removeAttribute("aria-busy");
+    put(commentList, "");
     more.hidden = true;
     list.removeAttribute("aria-busy");
     put(list, "");
@@ -142,6 +190,27 @@
     showSections();
   }
   function navigate(next, push = false) {
+    if (!active) {
+      switchTab("social", false);
+      active = true;
+      // Desde otra pestaña del panel, «Volver» lleva al historial de avisos.
+      if (push) {
+        readLink();
+        alertsView = true;
+        saveLink();
+      }
+    }
+    if (push) {
+      const card = document.activeElement?.closest("[data-post], [data-report]");
+      const cardId = Number(card?.dataset.post || card?.dataset.report) || 0;
+      history.replaceState({ ...history.state, cardId, alertId: next.fromAlert || 0 }, "");
+    }
+    postId = next.post || 0;
+    tag = next.tag || "";
+    alertsView = !!next.alerts;
+    targetComment = next.comment || 0;
+    focusComposer = !!next.compose;
+    returnAlert = returnCard = 0;
     feed = next.feed || feed;
     handle = next.profile || "";
     queue = next.reports || "";
@@ -153,16 +222,18 @@
     }
     return me ? readPage() : load(true);
   }
+  $("#social-alerts").onclick = () => navigate({ alerts: true }, !alertsView);
   $("#social-mine").onclick = () => navigate({ profile: me.handle }, true);
   $("#social-reports").onclick = () => navigate({ reports: "open" }, !queue);
   $("#social-back").onclick = () => {
     if (history.state?.nexoBack) history.back();
-    else navigate({});
+    else { navigate({}); root.querySelector("h1").focus(); }
   };
   window.addEventListener("popstate", () => {
     if (!socialLink() || !allowedView("social")) return;
     if (!active) return switchTab("social");
     dialog.close();
+    quoteDialog.close();
     viewer.close();
     readLink();
     resetPage();
@@ -195,7 +266,7 @@
       saveLink();
       resetPage();
     }
-    if (missingProfile || (!force && (document.hidden || dialog.open || viewer.open || reading || writing))) return;
+    if (missingProfile || (!force && (document.hidden || $("dialog[open]") || reading || writing))) return;
     const ticket = ++meSeq, before = seq;
     try {
       const account = await request("/api/social/me");
@@ -208,7 +279,8 @@
       if (before !== seq || (writing && loaded)) return;
       // No perder páginas, el foco de una tarjeta ni un menú abierto por el sondeo.
       const refresh = force || !loaded || (!paged && !list.contains(document.activeElement) &&
-        !root.querySelector("details[open]") && !dialog.open && !viewer.open && window.scrollY < 120);
+        !thread.contains(document.activeElement) && !root.querySelector('details[open], [aria-expanded="true"]') &&
+        !$("dialog[open]") && window.scrollY < 120);
       if (queue !== "open" || !refresh) refreshCount();
       if (refresh) await readPage();
     } catch (error) {
@@ -228,42 +300,85 @@
     countSeq++;
     meSeq++;
     dialog.close();
+    quoteDialog.close();
     viewer.close();
     if (socialLink()) history.replaceState(null, "", location.pathname + location.search);
   }
 
+  function pageUrl(path, after) {
+    return after ? path + (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(after) : path;
+  }
+
   async function readPage(append = false) {
-    const ticket = ++seq, snapshot = revision;
+    const ticket = ++seq, snapshot = revision, version = alertVersion;
     const path = queue ? "/api/social/reports?state=" + queue :
-      handle ? "/api/social/profiles/" + encodeURIComponent(handle) : "/api/social/feed?tab=" + feed;
-    const suffix = append ? (handle ? "?" : "&") + "cursor=" + encodeURIComponent(cursor) : "";
+      handle ? "/api/social/profiles/" + encodeURIComponent(handle) :
+      postId ? "/api/social/posts/" + postId : tag ? "/api/social/tags/" + encodeURIComponent(tag) :
+      alertsView ? "/api/social/alerts" : "/api/social/feed?tab=" + feed;
     reading = true;
+    const items = postId ? commentList : list;
+    items.setAttribute("aria-busy", "true");
     list.setAttribute("aria-busy", "true");
     more.disabled = true;
     if (queue === "open") countSeq++;
     try {
-      const page = await request(path + suffix);
+      const after = append ? cursor : null;
+      const [page, detail] = postId ? await Promise.all([
+        request(pageUrl(path + "/comments", after)), append ? null : request(path),
+      ]) : [await request(pageUrl(path, after))];
       if (ticket !== seq) return;
-      // Un sondeo anterior a una escritura no puede deshacerla. Si aún
-      // falta la primera página o la siguiente, pedirla de nuevo ya al día.
+      // Buscar el comentario de un aviso o denuncia, o el aviso al volver al historial.
+      let multiplePages = append;
+      const target = postId ? targetComment : returnAlert;
+      const rows = postId ? page.comments : page.items;
+      while (target && page.next_cursor && !rows.some((item) => item.id === target)) {
+        const next = await request(pageUrl(postId ? path + "/comments" : path, page.next_cursor));
+        if (ticket !== seq) return;
+        rows.push(...(postId ? next.comments : next.items));
+        page.next_cursor = next.next_cursor;
+        multiplePages = true;
+      }
+      // Un sondeo anterior a una escritura no puede deshacerla.
       if (loaded && !append && (writing || snapshot !== revision)) return;
       if (snapshot !== revision) return readPage(append);
-      const firstNew = append ? posts.length : 0;
+      const firstNew = append ? items.childElementCount : 0;
+      const firstComment = append && postId && rows.find((row) => !comments.some((item) => item.id === row.id));
       if (queue) {
         reports = page.reports;
         if (queue === "open") showCount(reports.length);
+      } else if (postId) {
+        if (detail) posts = [detail];
+        // Un comentario recién enviado puede haber llegado antes que su página.
+        comments = append ? mergeRows(comments, rows).sort((a, b) => a.created_at - b.created_at || a.id - b.id) : rows;
+      } else if (alertsView) {
+        alerts = append ? mergeRows(alerts, rows) : rows;
+        if (version === alertVersion) setUnread(page.unread);
       } else {
         if (handle && !append) profile = page;
-        posts = append ? posts.concat(page.posts) : page.posts;
-        cursor = page.next_cursor;
+        if (tag && page.tag !== tag) { tag = page.tag; saveLink(); }
+        posts = append ? mergeRows(posts, page.posts) : page.posts;
       }
-      paged = append;
+      cursor = page.next_cursor;
+      paged = multiplePages;
       loaded = true;
       renderPage();
-      if (append) list.children[firstNew]?.focus();
+      if (firstComment) commentList.querySelector(`[data-comment="${firstComment.id}"]`)?.focus();
+      else if (append) (items.children[firstNew] || items.lastElementChild)?.focus();
+      else if (focusComposer) focusComments();
+      else if (target) {
+        const node = items.querySelector(postId ? `[data-comment="${target}"]` : `[data-alert="${target}"]`);
+        (node || $("#social-heading h2")).focus();
+        node?.scrollIntoView({ block: "center" });
+        if (!node && postId) toast("Ese comentario ya no está disponible.");
+      } else if (returnCard) {
+        const key = queue ? "report" : "post";
+        list.querySelector(`[data-${key}="${returnCard}"]`)?.focus();
+      }
+      focusComposer = false;
+      targetComment = returnAlert = returnCard = 0;
     } catch (error) {
       if (ticket !== seq) return;
-      if (handle && error.status === 404) {
+      if ((handle || postId) && error.status === 404) {
         resetPage();
         missingProfile = true;
       }
@@ -272,20 +387,30 @@
       if (ticket === seq) {
         reading = false;
         list.removeAttribute("aria-busy");
+        items.removeAttribute("aria-busy");
         more.disabled = false;
       }
     }
+  }
+  function mergeRows(current, batch) {
+    const known = new Set(current.map((item) => item.id));
+    return current.concat(batch.filter((item) => !known.has(item.id)));
   }
   more.onclick = () => readPage(true);
 
   function renderPage() {
     showSections();
     if (profile) put($("#social-profile"), profileCard(profile));
-    put(list, queue ? reports.map(reportCard).join("") : posts.map(postCard).join(""));
+    put(list, queue ? reports.map(reportCard).join("") : alertsView ? alerts.map(alertCard).join("") : posts.map(postCard).join(""));
+    if (postId) put(commentList, comments.map(commentCard).join(""));
     more.hidden = !cursor;
     let empty = "";
+    if (postId && posts.length && !comments.length) empty = "Aún no hay comentarios.";
     if (!list.childElementCount) {
       if (queue) empty = queue === "open" ? "No hay denuncias abiertas." : "Aún no hay denuncias resueltas.";
+      else if (alertsView) empty = "Aún no tienes avisos.";
+      else if (postId) empty = "Esta publicación ya no está disponible.";
+      else if (tag) empty = "Todavía no hay publicaciones con esta etiqueta.";
       else if (profile) empty = "Todavía no hay publicaciones.";
       else if (feed === "following") empty = `<p>${me.following ? "Todavía no hay publicaciones de las personas que sigues." :
         "Sigue a otros jugadores para ver aquí sus publicaciones."}</p><button class="button" data-feed="recent">Ver Recientes</button>`;
@@ -304,17 +429,55 @@
   }
   function photoSize({ width, height }) {
     if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) return "";
-    return ` width="${width}" height="${height}"`;
+    return ` width="${esc(width)}" height="${esc(height)}"`;
   }
-  function postCard(post) {
-    const { author, media } = post;
-    const pictures = media.map((photo, i) => `<button class="social-photo" data-photo="${i}"
+  function linkedText({ body, mentions = [] }, tags = false) {
+    const handles = new Map(mentions.map((m) => [m.handle, m.current_handle]));
+    const tokens = /(?<![\p{L}\p{N}_])@([A-Za-z0-9_]{3,20})(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_#])#([\p{L}\p{N}_]{1,50})(?![\p{L}\p{N}_])/gu;
+    let html = "", start = 0;
+    for (const match of body.matchAll(tokens)) {
+      html += esc(body.slice(start, match.index));
+      const [word, written, hashtag] = match;
+      const profile = written && handles.get(written.toLowerCase());
+      if (profile) html += textLink("profile", profile, word);
+      else if (tags && hashtag && /\p{L}/u.test(hashtag)) html += textLink("tag", hashtag, word);
+      else html += esc(word);
+      start = match.index + word.length;
+    }
+    return html + esc(body.slice(start));
+  }
+  function textLink(key, value, label) {
+    const hash = new URLSearchParams({ tab: "social", feed, [key]: value });
+    return `<a href="#${esc(hash)}" data-${key}="${esc(value)}">${esc(label)}</a>`;
+  }
+  function photosHtml(media) {
+    if (!media.length) return "";
+    const pictures = media.map((photo, i) => `<button type="button" class="social-photo" data-photo="${i}"
       aria-label="Ampliar foto ${i + 1}${photo.alt ? ": " + esc(photo.alt) : ""}">
       <img src="${esc(mediaUrl(photo.url))}"${photoSize(photo)} loading="lazy" alt="${esc(photo.alt)}"></button>`).join("");
+    return `<div class="social-photos social-grid-${esc(media.length)}">${pictures}</div>`;
+  }
+  function quoteCard(quote, preview = false) {
+    if (!quote) return "";
+    if (quote.unavailable) return '<p class="social-quote muted">Esta publicación ya no está disponible.</p>';
+    const { author } = quote;
+    return `<div class="social-quote">
+      <div class="social-row">${avatar(author)}<span><strong>${esc(author.display_name)}</strong>
+        <span class="social-handle">@${esc(author.handle)}</span></span>
+        <span class="social-time">${dateTag(quote.created_at)}</span></div>
+      ${quote.body ? `<p class="social-text" dir="auto">${esc(quote.body)}</p>` : ""}
+      ${preview ? "" : `<button class="social-quote-open" data-detail="${esc(quote.id)}" aria-label="Ver publicación de @${esc(author.handle)}"></button>`}
+      ${photosHtml(quote.media)}
+    </div>`;
+  }
+  function postCard(post) {
+    const { author, media, reposted_by: sharer, comment_count: replies = 0, repost_count: shares = 0 } = post;
     return `<article class="card social-post${post.hidden ? " social-hidden" : ""}" data-post="${esc(post.id)}" tabindex="-1">
+      ${sharer ? `<div class="social-shared">${icon("repost")}<span>${textLink("profile", sharer.handle, sharer.display_name)} ha compartido</span>${dateTag(post.reposted_at)}</div>` : ""}
       <div class="social-row">
         ${authorLink(author)}
-        <span class="social-time">${dateTag(post.created_at)}${post.edited_at ? " · editado" : ""}</span>
+        <button class="social-time" data-detail="${esc(post.id)}" title="Ver publicación"
+          aria-label="Ver publicación del ${esc(absolute(post.created_at))}${post.edited_at ? ", editada" : ""}">${dateTag(post.created_at)}${post.edited_at ? " · editado" : ""}</button>
         <details class="social-menu" name="social-menu">
           <summary aria-label="Más opciones">${icon("move")}</summary>
           <div>
@@ -326,10 +489,22 @@
         </details>
       </div>
       ${post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
-      ${post.body ? `<p class="social-text" dir="auto">${esc(post.body)}</p>` : ""}
-      ${pictures ? `<div class="social-photos social-grid-${media.length}">${pictures}</div>` : ""}
-      <button class="social-like" data-action="like" aria-label="Me gusta, ${esc(post.like_count)}"
+      ${post.body ? `<p class="social-text" dir="auto">${linkedText(post, true)}</p>` : ""}
+      ${photosHtml(media)}${quoteCard(post.quote)}
+      <div class="social-actions">
+        <button data-action="comment" aria-label="Comentar, ${esc(replies)}">${icon("chat")}${esc(replies)}</button>
+        <div class="social-share">
+          <button data-action="share" aria-haspopup="true" aria-expanded="false" aria-pressed="${!!post.reposted_by_me}"
+              aria-label="Compartir, ${esc(shares)}" ${pendingReposts.has(post.id) ? "disabled" : participantAttrs()}>${icon("repost")}<span>${esc(shares)}</span></button>
+          <div class="social-share-options" role="menu" aria-label="Compartir" hidden>
+            <button role="menuitem" data-action="repost" ${participantAttrs()}>${post.reposted_by_me ? "Dejar de compartir" : "Compartir"}</button>
+            <button role="menuitem" data-action="quote" ${participantAttrs()}>Citar</button>
+          </div>
+        </div>
+        <button class="social-like" data-action="like" aria-label="Me gusta, ${esc(post.like_count)}"
               aria-pressed="${!!post.liked_by_me}" ${pendingLikes.has(post.id) ? "disabled" : participantAttrs()}>${icon("heart")}<span>${esc(post.like_count)}</span></button>
+        ${post.quote_count ? `<span class="meta">${esc(post.quote_count)} ${post.quote_count === 1 ? "cita" : "citas"}</span>` : ""}
+      </div>
     </article>`;
   }
 
@@ -353,12 +528,19 @@
   }
 
   function reportCard(report) {
-    const post = report.post;
+    const comment = report.kind === "comment", post = comment ? report.comment : report.post;
+    const label = comment ? "comentario" : "publicación";
+    const parent = report.post;
+    const context = parent.hidden ? "Publicación oculta" : parent.body || "Publicación sin texto";
     return `<article class="card social-report" data-report="${esc(report.id)}" tabindex="-1">
+      <span class="badge build">${comment ? "Comentario" : "Publicación"}</span>
       <div class="social-row">${authorLink(post.author)}<span class="social-time">${dateTag(post.created_at)}</span></div>
-      ${post.deleted ? '<p class="social-label">Publicación borrada</p>' : post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
+      ${post.deleted ? `<p class="social-label">${comment ? "Comentario borrado" : "Publicación borrada"}</p>` : post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
       <p class="social-text" dir="auto">${esc(post.body) || "Publicación sin texto"}</p>
-      ${post.deleted ? "" : '<button class="button" data-action="view">Ver publicación</button>'}
+      ${comment ? (report.post.deleted ? '<p class="meta">Publicación borrada</p>' :
+        `<p class="meta social-report-context">En la publicación de @${esc(parent.author.handle)} · ${esc(context)}</p>
+        <button class="button" data-detail="${esc(report.post_id)}"${post.deleted ? "" : ` data-comment="${esc(report.comment_id)}"`}>Ver publicación</button>`) :
+        post.deleted ? "" : '<button class="button" data-action="view">Ver publicación</button>'}
       <div class="social-reason">
         <p class="meta">Denuncia de ${linkedPlayers(report.reporter, "reporter:" + report.id)} · ${dateTag(report.created_at)}</p>
         <p class="social-text" dir="auto">${esc(report.reason)}</p>
@@ -366,8 +548,8 @@
           <p class="social-text" dir="auto">${esc(report.resolution)}</p>` : ""}
       </div>
       ${queue === "open" ? `<div class="social-tools">
-        ${post.deleted ? "" : `<button class="button" data-action="hide">${post.hidden ? "Mostrar post" : "Ocultar post"}</button>
-          <button class="button danger" data-action="delete">Borrar post</button>`}
+        ${post.deleted || report.post.deleted ? "" : `<button class="button" data-action="hide">${post.hidden ? "Mostrar" : "Ocultar"} ${label}</button>
+          <button class="button danger" data-action="delete">Borrar ${label}</button>`}
         ${mine(post.author) ? "" : '<button class="button" data-action="mute">Silenciar autor</button>'}
         <button class="button accent" data-action="resolve">Resolver</button>
       </div>` : ""}
@@ -452,116 +634,193 @@
     throw new Error(`La foto sigue superando los ${maxMiB} MiB. Prueba con una imagen más pequeña.`);
   }
 
-  function updateComposer() {
-    const counter = $("#social-length");
-    counter.textContent = body.value.length + "/2000";
-    counter.classList.toggle("warn", body.value.length >= 1800);
-    $("#social-total").textContent = photos.length + "/" + MAX_PHOTOS;
-    add.disabled = preparing || uploading || photos.length >= MAX_PHOTOS;
-    publish.disabled = preparing || uploading || (!body.value.trim() && !photos.length);
-    publish.textContent = uploading ? "Publicando…" : preparing ? "Preparando…" : "Publicar";
-    compose.querySelector("fieldset").disabled = uploading;
-    compose.setAttribute("aria-busy", String(preparing || uploading));
-    publish.setAttribute("aria-busy", String(uploading));
+  function setupHandles(input, onChoose) {
+    const options = document.createElement("div");
+    options.className = "mention-options social-options";
+    options.id = input.id + "-options";
+    options.setAttribute("role", "listbox");
+    options.setAttribute("aria-label", "Personas");
+    options.hidden = true;
+    input.after(options);
+    input.setAttribute("aria-controls", options.id);
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-expanded", "false");
+    setupMentionOptions(input, options, async (query) => {
+      const result = await request("/api/social/handles?q=" + encodeURIComponent(query));
+      return result.items.slice(0, 8).map((person) => ({ ...person, name: person.handle }));
+    }, {
+      remote: true, onChoose,
+      renderOption(person) {
+        const node = document.createElement("span");
+        node.className = "social-row";
+        put(node, `${avatar(person)}<span>${esc(person.display_name)} <span class="social-handle">@${esc(person.handle)}</span></span>`);
+        return node;
+      },
+    });
   }
-  function addPreview(photo) {
-    const row = document.createElement("div");
-    const label = document.createElement("label");
-    label.className = "field";
-    const prompt = document.createElement("span");
-    prompt.className = "sr-only";
-    prompt.textContent = "Texto alternativo (opcional)";
-    const alt = document.createElement("input");
-    alt.maxLength = 300;
-    alt.placeholder = prompt.textContent;
-    label.append(prompt, alt);
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "icon-button";
-    remove.setAttribute("aria-label", "Quitar foto");
-    put(remove, icon("close"));
-    remove.onclick = () => {
-      photos.splice(photos.indexOf(photo), 1);
-      row.remove();
-      updateComposer();
-      add.focus();
+
+  // Partir de la misma plantilla vacía, sin compartir el borrador ni las fotos.
+  const composerTemplate = compose.cloneNode(true);
+  function openQuote(post, opener) {
+    const form = composerTemplate.cloneNode(true);
+    form.id = "quote-compose";
+    for (const field of $$("[id]", form)) field.id = field.id.replace("social-", "quote-");
+    form.querySelector("textarea").setAttribute("aria-describedby", "quote-length");
+    form.hidden = false;
+    const source = $("#social-source");
+    put(source, quoteCard(post, true));
+    source.onclick = (event) => {
+      const photo = event.target.closest("[data-photo]");
+      if (photo) viewPhotos(post.media, Number(photo.dataset.photo), photo);
     };
-    photo.alt = alt;
-    photos.push(photo);
-    row.append(photo.thumb, label, remove);
-    previews.append(row);
+    quoteDialog.querySelector("[role=alert]").hidden = true;
+    source.after(form);
+    put($("#quote-avatar"), avatar(me));
+    setupComposer(form, post);
+    quoteDialog.addEventListener("close", () => { form.remove(); source.onclick = null; }, { once: true });
+    showDialog(quoteDialog, opener);
+    form.querySelector("textarea").focus();
   }
-  async function addPhotos(selection) {
-    if (!selection.length) return;
-    if (uploading || preparing) return toast("Espera a que se preparen las fotos.", true);
-    const room = MAX_PHOTOS - photos.length;
-    if (selection.length > room) toast("Puedes añadir hasta 6 fotos por publicación.", true);
-    preparing = true;
-    updateComposer();
-    // Una decodificación a la vez, también si se arrastran seis fotos grandes.
-    for (const file of selection.slice(0, room)) {
-      try { addPreview(await reducePhoto(file, 2048, 4)); }
-      catch (error) { showError(error); }
-    }
-    preparing = false;
-    updateComposer();
+  function submitShortcut(form, button) {
+    return (event) => {
+      if (event.isComposing || event.defaultPrevented || event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      if (!event.repeat && !button.disabled) form.requestSubmit();
+    };
   }
-  body.oninput = updateComposer;
-  body.onkeydown = (event) => {
-    if (event.isComposing || event.defaultPrevented || event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
-    event.preventDefault();
-    if (!event.repeat && !publish.disabled) compose.requestSubmit();
-  };
-  add.onclick = () => files.click();
-  files.onchange = () => {
-    addPhotos([...files.files]);
-    files.value = "";
-  };
-  compose.ondragover = (event) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
-    event.preventDefault();
-    compose.classList.add("social-dropping");
-  };
-  compose.ondragleave = (event) => {
-    if (!compose.contains(event.relatedTarget)) compose.classList.remove("social-dropping");
-  };
-  compose.ondrop = (event) => {
-    event.preventDefault();
-    compose.classList.remove("social-dropping");
-    addPhotos([...event.dataTransfer.files]);
-  };
-  compose.onpaste = (event) => {
-    const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
-    if (!images.length) return;
-    event.preventDefault();
-    addPhotos(images);
-  };
-  compose.onsubmit = async (event) => {
-    event.preventDefault();
-    if (publish.disabled || !me?.can_participate) return;
-    uploading = true;
-    writing++;
-    updateComposer();
-    try {
-      const media = photos.map((photo) => ({ data: photo.data, alt: photo.alt.value }));
-      const post = await write("/api/social/posts", { body: body.value, media });
-      body.value = "";
-      photos.length = 0;
-      previews.replaceChildren();
-      if (active && !handle && !queue) {
-        posts = [post, ...posts.filter((item) => item.id !== post.id)];
-        renderPage();
-        list.firstElementChild.focus();
+  function setupComposer(compose, quote = null) {
+    const field = (name) => compose.querySelector("#" + (quote ? "quote-" : "social-") + name);
+    const body = field("body"), files = field("files"), publish = field("publish");
+    const add = field("add"), previews = field("previews"), photos = [];
+    let preparing = false, uploading = false;
+    function composerError(error) {
+      const message = showError(error);
+      if (quote && compose.isConnected) {
+        const alert = quoteDialog.querySelector("[role=alert]");
+        alert.hidden = false;
+        alert.textContent = message;
       }
-      toast("Publicación enviada.");
-    } catch (error) {
-      showError(error);
-    } finally {
-      writing--;
-      uploading = false;
+    }
+    function updateComposer() {
+      const counter = field("length");
+      counter.textContent = body.value.length + "/2000";
+      counter.classList.toggle("warn", body.value.length >= 1800);
+      field("total").textContent = photos.length + "/" + MAX_PHOTOS;
+      add.disabled = preparing || uploading || photos.length >= MAX_PHOTOS;
+      publish.disabled = preparing || uploading || (!body.value.trim() && !photos.length);
+      publish.textContent = uploading ? "Publicando…" : preparing ? "Preparando…" : "Publicar";
+      compose.querySelector("fieldset").disabled = uploading;
+      compose.setAttribute("aria-busy", String(preparing || uploading));
+      publish.setAttribute("aria-busy", String(uploading));
+    }
+    function addPreview(photo) {
+      const row = document.createElement("div");
+      const label = document.createElement("label");
+      label.className = "field";
+      const prompt = document.createElement("span");
+      prompt.className = "sr-only";
+      prompt.textContent = "Texto alternativo (opcional)";
+      const alt = document.createElement("input");
+      alt.maxLength = 300;
+      alt.placeholder = prompt.textContent;
+      label.append(prompt, alt);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button";
+      remove.setAttribute("aria-label", "Quitar foto");
+      put(remove, icon("close"));
+      remove.onclick = () => {
+        photos.splice(photos.indexOf(photo), 1);
+        row.remove();
+        updateComposer();
+        add.focus();
+      };
+      photo.alt = alt;
+      photos.push(photo);
+      row.append(photo.thumb, label, remove);
+      previews.append(row);
+    }
+    async function addPhotos(selection) {
+      if (!selection.length) return;
+      if (uploading || preparing) return toast("Espera a que se preparen las fotos.", true);
+      const room = MAX_PHOTOS - photos.length;
+      if (selection.length > room) toast("Puedes añadir hasta 6 fotos por publicación.", true);
+      preparing = true;
+      updateComposer();
+      // Una decodificación a la vez, también si se arrastran seis fotos grandes.
+      for (const file of selection.slice(0, room)) {
+        try { addPreview(await reducePhoto(file, 2048, 4)); }
+        catch (error) { composerError(error); }
+      }
+      preparing = false;
       updateComposer();
     }
-  };
+    setupHandles(body, updateComposer);
+    body.oninput = updateComposer;
+    body.onkeydown = submitShortcut(compose, publish);
+    add.onclick = () => files.click();
+    files.onchange = () => {
+      addPhotos([...files.files]);
+      files.value = "";
+    };
+    compose.ondragover = (event) => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      compose.classList.add("social-dropping");
+    };
+    compose.ondragleave = (event) => {
+      if (!compose.contains(event.relatedTarget)) compose.classList.remove("social-dropping");
+    };
+    compose.ondrop = (event) => {
+      event.preventDefault();
+      compose.classList.remove("social-dropping");
+      addPhotos([...event.dataTransfer.files]);
+    };
+    compose.onpaste = (event) => {
+      const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
+      if (!images.length) return;
+      event.preventDefault();
+      addPhotos(images);
+    };
+    compose.onsubmit = async (event) => {
+      event.preventDefault();
+      if (publish.disabled || !me?.can_participate) return;
+      uploading = true;
+      writing++;
+      updateComposer();
+      try {
+        const media = photos.map((photo) => ({ data: photo.data, alt: photo.alt.value }));
+        const data = { body: body.value, media };
+        if (quote) data.quote_of = quote.id;
+        const post = await write("/api/social/posts", data);
+        body.value = "";
+        photos.length = 0;
+        previews.replaceChildren();
+        const here = quote && compose.isConnected && quoteDialog.open;
+        const original = quote && posts.find((p) => p.id === quote.id);
+        if (original) original.quote_count = (original.quote_count || 0) + 1;
+        if (active && homeView()) {
+          posts = [post, ...posts.filter((item) => item.id !== post.id)];
+          renderPage();
+          if (here) quoteDialog.opener = list.firstElementChild;
+          else if (!quote) list.firstElementChild.focus();
+        } else if (active && original) {
+          renderPage();
+          if (here) quoteDialog.opener = list.querySelector(`[data-post="${original.id}"] [data-action=share]`);
+        }
+        if (here) quoteDialog.close();
+        toast("Publicación enviada.");
+      } catch (error) {
+        composerError(error);
+      } finally {
+        writing--;
+        uploading = false;
+        updateComposer();
+      }
+    };
+    updateComposer();
+  }
+  setupComposer(compose);
 
   // Cada envío conserva los campos y el error del servidor si hay que corregirlo.
   function openForm(title, html, label, opener, save, danger = false) {
@@ -630,7 +889,10 @@
         handle = updated.handle;
         saveLink();
         profile = updated;
-        for (const post of posts) post.author = updated;
+        for (const post of posts) {
+          if (mine(post.author)) post.author = updated;
+          if (post.reposted_by && mine(post.reposted_by)) post.reposted_by = updated;
+        }
         renderPage();
         dialog.opener = $("#social-profile [data-action=profile]");
       }
@@ -715,6 +977,169 @@
     finally { writing--; button.disabled = false; }
   }
 
+  function commentCard(comment) {
+    const { author } = comment;
+    return `<article class="card social-comment${comment.hidden ? " social-hidden" : ""}" data-comment="${esc(comment.id)}" tabindex="-1">
+      <div class="social-row">
+        ${authorLink(author)}<span class="social-time">${dateTag(comment.created_at)}</span>
+        <details class="social-menu" name="social-menu">
+          <summary aria-label="Opciones del comentario">${icon("move")}</summary>
+          <div>
+            ${comment.can_moderate && moderate() ? `<button data-action="hide">${comment.hidden ? "Mostrar" : "Ocultar"}</button>` : ""}
+            ${!mine(author) ? `<button data-action="report" ${participantAttrs()}>Denunciar</button>` : ""}
+            ${comment.can_delete ? '<button data-action="delete">Borrar</button>' : ""}
+          </div>
+        </details>
+      </div>
+      ${comment.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
+      <p class="social-text" dir="auto">${linkedText(comment)}</p>
+    </article>`;
+  }
+  function focusComments() {
+    (commentBody.disabled ? $("#social-comments-title") : commentBody).focus();
+  }
+  const commentSubmit = commentForm.querySelector("[type=submit]");
+  function updateCommentForm() {
+    const counter = $("#social-comment-length");
+    counter.textContent = commentBody.value.length + "/1000";
+    counter.classList.toggle("warn", commentBody.value.length >= 900);
+    commentBody.disabled = !me?.can_participate || commentForm.hasAttribute("aria-busy");
+    commentSubmit.disabled = commentBody.disabled || !commentBody.value.trim();
+  }
+  setupHandles(commentBody, updateCommentForm);
+  commentBody.oninput = updateCommentForm;
+  commentBody.onkeydown = submitShortcut(commentForm, commentSubmit);
+  function adjustComments(delta) {
+    const post = posts[0];
+    post.comment_count = Math.max(0, post.comment_count + delta);
+    renderPage();
+  }
+  commentForm.onsubmit = async (event) => {
+    event.preventDefault();
+    if (!postId || commentSubmit.disabled) return;
+    const id = postId, alert = commentForm.querySelector("[role=alert]");
+    alert.hidden = true;
+    writing++;
+    commentForm.setAttribute("aria-busy", "true");
+    updateCommentForm();
+    try {
+      const comment = await write("/api/social/posts/" + id + "/comments", { body: commentBody.value });
+      if (!active || id !== postId || !posts.length) return;
+      commentBody.value = "";
+      if (!comments.some((item) => item.id === comment.id)) {
+        comments.push(comment);
+        adjustComments(1);
+      }
+      if (cursor) paged = true;
+      commentList.lastElementChild?.focus();
+    } catch (error) {
+      if (!active || id !== postId) return;
+      alert.textContent = showError(error);
+      alert.hidden = false;
+    } finally {
+      writing--;
+      commentForm.removeAttribute("aria-busy");
+      updateCommentForm();
+      if (!alert.hidden) commentBody.focus();
+    }
+  };
+
+  function reportDialog(target, opener, comment = false) {
+    openForm(comment ? "Denunciar comentario" : "Denunciar publicación",
+      '<label class="field">Motivo<textarea name="reason" maxlength="500" required></textarea></label>',
+      "Denunciar", opener, async ({ reason }) => {
+        const data = comment ? { comment_id: target.id } : { post_id: target.id };
+        await write("/api/social/reports", { ...data, reason: reason.trim() });
+        toast("Denuncia enviada.");
+        refreshCount();
+      });
+  }
+  function commentAction(button, action, card, comment) {
+    const opener = card.querySelector("summary") || button;
+    if (action === "report") return reportDialog(comment, opener, true);
+    if (action === "mute") return muteDialog(comment.author, opener);
+    const path = "/api/social/comments/" + comment.id;
+    const container = card.parentElement, index = [...container.children].indexOf(card);
+    function apply(changes) {
+      const current = comments.find((item) => item.id === comment.id);
+      if (current) {
+        const delta = Number(!!current.hidden) - Number(!!(changes.deleted || changes.hidden));
+        if (changes.deleted) comments = comments.filter((item) => item !== current);
+        else Object.assign(current, changes);
+        adjustComments(delta);
+      }
+      if (queue) {
+        for (const report of reports) {
+          if (report.comment_id === comment.id) Object.assign(report.comment, changes);
+        }
+        renderPage();
+      }
+      return container.children[index] || container.lastElementChild || $("#social-comments-title");
+    }
+    if (action === "delete") {
+      openForm("Borrar comentario", "<p>Se borrará el comentario. ¿Quieres continuar?</p>", "Borrar", opener, async () => {
+        await write(path, undefined, "DELETE");
+        dialog.opener = apply({ deleted: true });
+        toast("Comentario borrado.");
+      }, true);
+    } else if (action === "hide") {
+      writing++;
+      button.disabled = true;
+      write(path + (comment.hidden ? "/unhide" : "/hide"), {}).then((updated) => {
+        const here = card.isConnected;
+        const next = apply(updated);
+        if (here) next.focus({ preventScroll: true });
+        toast(updated.hidden ? "Comentario ocultado." : "Comentario visible de nuevo.");
+      }).catch((error) => showError(error)).finally(() => { writing--; button.disabled = false; });
+    }
+  }
+
+  async function repost(post) {
+    const before = seq;
+    let removedAt = -1;
+    let shared = post.reposted_by_me, count = post.repost_count;
+    const paint = (pressed, total) => {
+      const current = posts.find((item) => item.id === post.id);
+      const button = list.querySelector(`[data-post="${post.id}"] [data-action=share]`);
+      if (!current || !button) return;
+      current.reposted_by_me = pressed;
+      current.repost_count = total;
+      list.renderedHTML = null;
+      button.disabled = pendingReposts.has(post.id) || !me.can_participate;
+      button.setAttribute("aria-pressed", String(pressed));
+      button.setAttribute("aria-label", "Compartir, " + total);
+      button.querySelector("span").textContent = total;
+      button.nextElementSibling.querySelector("[data-action=repost]").textContent = pressed ? "Dejar de compartir" : "Compartir";
+      return button;
+    };
+    writing++;
+    pendingReposts.add(post.id);
+    paint(!shared, count + (shared ? -1 : 1));
+    try {
+      const result = await write("/api/social/posts/" + post.id + "/repost", undefined, shared ? "DELETE" : "POST");
+      shared = result.reposted;
+      count = result.repost_count;
+      if (!shared && post.reposted_by && mine(post.reposted_by) && posts.includes(post)) {
+        post.reposted_by = null;
+        if (profile && mine(profile) && !mine(post.author)) {
+          removedAt = posts.indexOf(post);
+          posts.splice(removedAt, 1);
+        }
+        renderPage();
+      }
+    } catch (error) { showError(error); }
+    finally {
+      writing--;
+      pendingReposts.delete(post.id);
+      const button = paint(shared, count);
+      // No robar el foco si el usuario ha seguido navegando durante la escritura.
+      if (before === seq && document.activeElement === document.body) {
+        if (removedAt >= 0) focusAfter(removedAt).focus();
+        else button?.focus({ preventScroll: true });
+      }
+    }
+  }
+
   async function like(post) {
     let liked = post.liked_by_me, count = post.like_count;
     // Al cargar más se reconstruyen las tarjetas. Resolver sobre el botón actual.
@@ -751,12 +1176,21 @@
     if (current) {
       // profile_stats solo cuenta publicaciones visibles, incluso para el moderador.
       const hidden = changes.deleted || (changes.hidden ?? current.hidden);
-      if (profile && hidden !== current.hidden) {
+      if (profile?.steam64 === current.author.steam64 && hidden !== current.hidden) {
         profile.posts_count = Math.max(0, profile.posts_count + (hidden ? -1 : 1));
       }
       if (changes.deleted) {
         posts = posts.filter((item) => item !== current);
+        if (postId === post.id) {
+          cursor = null;
+          comments = [];
+        }
       } else Object.assign(current, changes);
+      for (const item of posts) {
+        if (item.quote?.id !== post.id) continue;
+        if (changes.deleted) item.quote = { id: post.id, unavailable: true };
+        else if (changes.body !== undefined) item.quote.body = changes.body;
+      }
     }
     // Varias personas pueden denunciar la misma publicación.
     for (const report of reports) {
@@ -772,6 +1206,19 @@
     const report = reports.find((r) => r.id === Number(card.dataset.report));
     const post = report?.post || posts.find((p) => p.id === Number(card.dataset.post));
     if (!post) return;
+    if (report?.kind === "comment" && action !== "resolve") return commentAction(button, action, card, report.comment);
+    if (action === "comment") {
+      if (postId) return focusComments();
+      return navigate({ post: post.id, compose: true }, true);
+    }
+    if (action === "share") return toggleShare(button, button.nextElementSibling.hidden);
+    if (action === "quote" || action === "repost") {
+      const share = card.querySelector("[data-action=share]");
+      toggleShare(share, false);
+      share.focus({ preventScroll: true });
+      if (action === "quote") return openQuote(post, share);
+      return repost(post);
+    }
     if (action === "like") return like(post);
     const opener = card.querySelector("summary") || button;
     const index = [...list.children].indexOf(card);
@@ -814,17 +1261,13 @@
         if (here) focusAfter(index).focus({ preventScroll: true });
       }).catch((error) => showError(error)).finally(() => { writing--; button.disabled = false; });
     } else if (action === "report") {
-      openForm("Denunciar publicación",
-        '<label class="field">Motivo<textarea name="reason" maxlength="500" required></textarea></label>',
-        "Denunciar", opener, async ({ reason }) => {
-          await write("/api/social/reports", { post_id: post.id, reason: reason.trim() });
-          toast("Denuncia enviada.");
-          refreshCount();
-        });
+      reportDialog(post, opener);
     } else if (action === "mute") {
       muteDialog(post.author, opener);
     } else if (action === "resolve") {
-      const replies = ["Post ocultado", "Post borrado", "Autor silenciado", "Sin infracción"];
+      const replies = report.kind === "comment" ? ["Comentario ocultado", "Comentario borrado"] :
+        ["Publicación ocultada", "Publicación borrada"];
+      replies.push("Autor silenciado", "Sin infracción");
       openForm("Resolver denuncia", `
         <fieldset class="presets"><legend>Respuestas rápidas</legend>
           ${replies.map((reply) => `<button type="button" class="button small" data-reply>${esc(reply)}</button>`).join("")}
@@ -851,7 +1294,215 @@
     }
   }
 
+  // Los avisos pertenecen a la sesión, incluso fuera de la pestaña Nexo.
+  const MAX_UNREAD_PAGES = 3;
+  let unread = null, baseline = null, alertVersion = 0, pollSeq = 0, groupSeq = 0;
+  let polling = false, marking = false, groupItems = [], pendingToast = null;
+  function renderAlertCount() {
+    updateHeaderCount("social", unread);
+    const nav = $("#nav-social");
+    if (nav) {
+      nav.title = unread ? `Nexo, ${unread} ${unread === 1 ? "aviso" : "avisos"} sin leer` : "Nexo";
+      nav.setAttribute("aria-label", nav.title);
+    }
+    $("#social-alerts .sr-only").hidden = !unread;
+    for (const id of ["#nav-social-count", "#social-unread"]) {
+      if (!$(id)) continue;
+      setCount(id, unread);
+      $(id).hidden = !unread;
+    }
+    $("#social-read-all").disabled = marking || !unread;
+    $("#social-read-group").hidden = !unread;
+    $("#social-read-group").disabled = marking;
+  }
+  function setUnread(value) {
+    if (!validCount(value)) return;
+    unread = value;
+    if (!unread) pendingToast = null;
+    renderAlertCount();
+  }
+  function alertPhrase(item) {
+    if (item.kind === "mention") return "te ha mencionado";
+    return {
+      comment: "ha comentado tu publicación", repost: "ha compartido tu publicación",
+      quote: "ha citado tu publicación", follow: "ha empezado a seguirte",
+    }[item.kind];
+  }
+  function alertCard(item) {
+    const { actor } = item;
+    const where = item.kind !== "mention" ? "" : item.comment_id ? " en un comentario" : " en una publicación";
+    return `<button type="button" class="social-alert card${item.read ? "" : " social-new"}" data-alert="${esc(item.id)}">
+      ${avatar(actor)}<span class="social-alert-body">
+        ${item.read ? "" : '<span class="sr-only">Sin leer. </span>'}
+        <span><strong>${esc(actor.display_name)}</strong> ${esc(alertPhrase(item))}${where}</span>
+        ${item.excerpt ? `<span dir="auto" class="muted">${esc(item.excerpt)}</span>` : ""}
+        ${dateTag(item.created_at)}
+      </span></button>`;
+  }
+  function renderGroup(error = "") {
+    const focused = unreadList.contains(document.activeElement) && document.activeElement.dataset.alert;
+    put(unreadList, groupItems.map((item) => `<li>${alertCard(item)}</li>`).join(""));
+    const incomplete = groupItems.length < unread;
+    $("#social-see-all").hidden = !incomplete && !error;
+    $("#social-mentions-status").textContent = error || (incomplete ? "Hay más avisos sin leer en el historial." :
+      groupItems.length ? "" : "No tienes avisos sin leer.");
+    if (focused) (unreadList.querySelector(`[data-alert="${focused}"]`) || mentionsDialog.querySelector("[data-close]")).focus();
+  }
+  async function showUnread() {
+    if (!allowedView("social") || marking) return;
+    const ticket = ++groupSeq, version = alertVersion;
+    const found = [];
+    unreadList.setAttribute("aria-busy", "true");
+    $("#social-mentions-status").textContent = "Cargando avisos…";
+    try {
+      // El servidor mezcla leídos y sin leer. Reservar la búsqueda larga para el historial.
+      let after = null;
+      for (let i = 0; i < MAX_UNREAD_PAGES; i++) {
+        const page = await request(pageUrl("/api/social/alerts", after));
+        if (ticket !== groupSeq || version !== alertVersion || !mentionsDialog.open) return;
+        setUnread(page.unread);
+        found.push(...page.items.filter((item) => !item.read));
+        after = page.next_cursor;
+        if (!after || found.length >= unread) break;
+      }
+      groupItems = found;
+      renderGroup();
+    } catch (error) {
+      if (ticket !== groupSeq || version !== alertVersion || !mentionsDialog.open) return;
+      groupItems = found;
+      renderGroup(error.receipt?.detail || error.message);
+    } finally {
+      if (ticket === groupSeq) unreadList.removeAttribute("aria-busy");
+    }
+  }
+  async function markRead(item) {
+    if (marking || !allowedView("social")) return false;
+    marking = true;
+    writing++;
+    pollSeq++;
+    alertVersion++;
+    renderAlertCount();
+    try {
+      const result = await write("/api/social/alerts/read", item ? { ids: [item.id] } : { all: true });
+      baseline = result.unread;
+      if (!item || pendingToast?.latest.id === item.id) pendingToast = null;
+      else if (pendingToast) {
+        pendingToast.count = Math.min(pendingToast.count - 1, result.unread);
+        if (pendingToast.count <= 0) pendingToast = null;
+      }
+      for (const row of alerts) {
+        if (!item || row.id === item.id) row.read = true;
+      }
+      groupItems = item ? groupItems.filter((row) => row.id !== item.id) : [];
+      setUnread(result.unread);
+      if (mentionsDialog.open) renderGroup();
+      if (active && alertsView && loaded) renderPage();
+      return true;
+    } catch (error) {
+      const message = showError(error);
+      if (mentionsDialog.open) $("#social-mentions-status").textContent = message;
+      return false;
+    } finally {
+      alertVersion++;
+      writing--;
+      marking = false;
+      renderAlertCount();
+    }
+  }
+  async function openAlert(item, fromDialog = false) {
+    if (!item || !allowedView("social")) return;
+    const before = seq, tab = state.tab;
+    if (!item.read && !(await markRead(item))) return;
+    if (before !== seq || tab !== state.tab) return;
+    if (fromDialog) {
+      if (!mentionsDialog.open) return;
+      mentionsDialog.opener = null;
+      mentionsDialog.close();
+    }
+    const destination = item.kind === "follow" ? { profile: item.actor.handle } :
+      { post: item.post_id, comment: item.comment_id };
+    navigate({ ...destination, fromAlert: item.id }, true);
+  }
+  $("#social-read-all").onclick = async () => {
+    if (await markRead()) $("#social-heading h2").focus();
+  };
+  $("#social-see-all").onclick = () => {
+    mentionsDialog.opener = null;
+    mentionsDialog.close();
+    navigate({ alerts: true }, active && !alertsView);
+  };
+  $("#social-read-group").onclick = async () => {
+    if (await markRead()) mentionsDialog.querySelector("[data-close]").focus();
+  };
+  unreadList.onclick = (event) => {
+    const button = event.target.closest("[data-alert]");
+    if (button) openAlert(groupItems.find((item) => item.id === Number(button.dataset.alert)), true);
+  };
+  function announceAlerts() {
+    if (!pendingToast || document.hidden || $("dialog[open]") || !allowedView("social")) return;
+    const { latest, count } = pendingToast;
+    pendingToast = null;
+    const single = count === 1;
+    toast(single ? `@${latest.actor.handle} ${alertPhrase(latest)}` : `Tienes ${count} avisos nuevos en Nexo`, false, {
+      label: single ? "Ver" : "Ver avisos",
+      run() {
+        put($("#toast"), "");
+        if (single) openAlert(latest);
+        else navigate({ alerts: true }, active && !alertsView);
+      },
+    });
+  }
+  async function checkAlerts() {
+    if (!allowedView("social") || document.hidden || marking) return;
+    const ticket = ++pollSeq;
+    try {
+      const result = await request("/api/social/alerts/count");
+      if (ticket !== pollSeq || !validCount(result.unread) || document.hidden) return;
+      const changed = result.unread !== unread;
+      setUnread(result.unread);
+      if (baseline !== null && unread > baseline) {
+        const page = await request("/api/social/alerts");
+        if (ticket !== pollSeq || document.hidden) return;
+        const latest = page.items.find((item) => !item.read);
+        if (latest && page.unread > baseline) {
+          pendingToast = { latest, count: (pendingToast?.count || 0) + page.unread - baseline };
+        }
+        setUnread(page.unread);
+      }
+      baseline = unread;
+      if (changed && mentionsDialog.open) showUnread();
+      announceAlerts();
+    } catch {
+      // Conservar el último total si falla el sondeo. Se reintenta en el próximo ciclo.
+    }
+  }
+  function startAlerts() {
+    if (polling || !allowedView("social")) return;
+    polling = true;
+    setInterval(checkAlerts, TASK_POLL_MS);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) checkAlerts(); });
+    document.addEventListener("close", announceAlerts, true);
+    checkAlerts();
+  }
+
+  function toggleShare(button, open) {
+    button.setAttribute("aria-expanded", String(open));
+    button.nextElementSibling.hidden = !open;
+    if (open) button.nextElementSibling.querySelector("button").focus({ preventScroll: true });
+  }
+  root.addEventListener("toggle", (event) => {
+    const menu = event.target;
+    if (!menu.matches(".social-menu[open]")) return;
+    const { top, bottom } = menu.getBoundingClientRect();
+    const limit = Math.min(innerHeight, $(".statusline").getBoundingClientRect().top,
+      $("#toast:not(:empty)")?.getBoundingClientRect().top ?? innerHeight);
+    const height = menu.querySelector("div").offsetHeight;
+    menu.classList.toggle("up", bottom + height > limit && top >= height);
+  }, true);
   function closeMenus(event) {
+    for (const share of $$('[data-action=share][aria-expanded="true"]', root)) {
+      if (!share.parentElement.contains(event.target)) toggleShare(share, false);
+    }
     for (const menu of $$(".social-menu[open]", root)) {
       if (!menu.contains(event.target)) menu.open = false;
     }
@@ -859,6 +1510,17 @@
   document.addEventListener("click", closeMenus);
   document.addEventListener("focusin", closeMenus);
   root.addEventListener("keydown", (event) => {
+    const share = event.target.closest(".social-share")?.querySelector('[aria-expanded="true"]');
+    if (share && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const options = share.nextElementSibling;
+      const first = event.key === "Home" || (event.key !== "End" && event.target === options.lastElementChild);
+      (first ? options.firstElementChild : options.lastElementChild).focus();
+    }
+    if (event.key === "Escape" && share) {
+      toggleShare(share, false);
+      share.focus();
+    }
     const menu = event.target.closest(".social-menu[open]");
     if (event.key === "Escape" && menu) {
       menu.open = false;
@@ -866,7 +1528,11 @@
     }
   });
   root.addEventListener("click", (event) => {
-    const button = event.target.closest("button");
+    const button = event.target.closest("button, a[data-profile], a[data-tag]");
+    if (button?.matches("a")) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+    }
     if (!button || button.disabled) return;
     const menu = button.closest(".social-menu");
     if (menu) {
@@ -879,17 +1545,27 @@
     if (feed) return navigate({ feed });
     if (queue) return navigate({ reports: queue });
     if (profile) return navigate({ profile }, true);
+    if (button.dataset.tag) return navigate({ tag: button.dataset.tag }, true);
+    if (button.dataset.alert) return openAlert(alerts.find((item) => item.id === Number(button.dataset.alert)));
+    if (button.dataset.detail) {
+      const id = Number(button.dataset.detail);
+      if (postId === id) return list.firstElementChild.focus();
+      return navigate({ post: id, comment: Number(button.dataset.comment) || 0 }, true);
+    }
+    const comment = button.closest("[data-comment]");
+    if (comment && action) return commentAction(button, action, comment, comments.find((item) => item.id === Number(comment.dataset.comment)));
     if (button.closest("#social-profile")) return profileAction(button, action);
     const card = button.closest("[data-post], [data-report]");
     if (!card) return;
     if (photo !== undefined) {
       const post = posts.find((item) => item.id === Number(card.dataset.post));
-      return viewPhotos(post.media, Number(photo), button);
+      return viewPhotos(button.closest(".social-quote") ? post.quote.media : post.media, Number(photo), button);
     }
     if (action) postAction(button, action, card);
   });
 
-  window.Social = { load, stop, validReceipt };
+  window.Social = { load, stop, validReceipt, startAlerts, checkAlerts, renderAlertCount, showUnread };
+  if (allowedView("social")) startAlerts();
   // El arranque de app.js puede haber elegido Nexo antes de descargar este módulo.
   if (state.tab === "social") load(true);
 })();

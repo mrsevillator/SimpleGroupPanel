@@ -52,9 +52,9 @@ def test_social_uses_panel_requests_and_both_feeds():
     for action in ("/like", "/hide", "/unhide", "/resolve"):
         assert f'"{action}"' in SOCIAL
     assert 'data-feed="following"' in HTML and 'data-feed="recent"' in HTML
-    assert "next_cursor" in SOCIAL and "encodeURIComponent(cursor)" in SOCIAL
+    assert "next_cursor" in SOCIAL and "encodeURIComponent(after)" in SOCIAL
     assert "request(" in SOCIAL and "fetch(" not in SOCIAL
-    assert "window.Social?.validReceipt(path, method, payload)" in APP
+    assert "window.Social?.validReceipt(path, method, payload, body)" in APP
     assert "can_participate" in SOCIAL and "participate_reason" in SOCIAL
     assert "Vas demasiado rápido" in SOCIAL
 
@@ -125,15 +125,32 @@ def test_social_moderation_is_named_and_restricted():
     assert 'name="resolution" maxlength="300" required' in SOCIAL
 
 
-#: Acciones de auditoría de la red social de la fase 2 pendientes de
-#: incorporar a `auditActions` en `app.js` (la interfaz va en otra tanda).
-PENDING_SOCIAL_AUDIT_UI: frozenset[str] = frozenset(
-    {
-        "social_comment_delete",
-        "social_comment_hide",
-        "social_comment_unhide",
-    }
-)
+def test_social_phase_two_routes_and_receipts():
+    for path in ("tags/", "alerts", "alerts/count", "alerts/read", "handles?q=", "comments/"):
+        assert f'"/api/social/{path}"' in SOCIAL
+    for action in ("/comments", "/repost"):
+        assert f'"{action}"' in SOCIAL
+    for field in ("quote_of", "comment_id", "reposted_by_me", "comment_count", "quote_count"):
+        assert field in SOCIAL
+    for param in ("post", "tag", "alerts"):
+        assert f'params.set("{param}"' in SOCIAL and f'params.get("{param}")' in SOCIAL
+    receipts = SOCIAL.split("function validReceipt(", 1)[1].split("async function write(", 1)[0]
+    for field in ("id", "post_id", "comment_id", "body", "unread", "reposted", "repost_count"):
+        assert f"data.{field}" in receipts
+    assert 'maxlength="1000"' in HTML
+    assert "setupComposer(form, post)" in SOCIAL and "setupComposer(compose)" in SOCIAL
+    assert "setupMentionOptions(" in SOCIAL and "setupHandles(commentBody," in SOCIAL
+
+
+def test_social_alerts_share_the_header_without_requiring_tasks():
+    assert 'if (allowedView("social")) window.Social?.startAlerts()' in APP
+    assert "unreadCounts.tasks + unreadCounts.social" in APP
+    assert 'updateHeaderCount("tasks", unread)' in APP
+    assert 'updateHeaderCount("social", unread)' in SOCIAL
+    assert "setInterval(checkAlerts, TASK_POLL_MS)" in SOCIAL
+    assert 'if (!allowedView("social") || document.hidden' in SOCIAL
+    assert "Avisos sin leer" in HTML and 'id="social-mentions-list"' in HTML and 'id="task-mentions-list"' in HTML
+    assert "#nav-social-count" in SOCIAL and "#social-unread" in SOCIAL
 
 
 def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported():
@@ -141,7 +158,10 @@ def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported()
     recorded = set(re.findall(r'_audit\(\s*request,\s*principal,\s*"(social_\w+)"', routes))
     actions = APP.split("Object.assign(auditActions, {", 1)[1].split("});", 1)[0]
     named = set(re.findall(r'\b(social_\w+): "[^"]+"', actions))
-    assert len(recorded) == 12 and named == recorded - PENDING_SOCIAL_AUDIT_UI
+    assert len(recorded) == 12 and named == recorded
+    for key, label in (("comment_delete", "Borrar comentario"), ("comment_hide", "Ocultar comentario"),
+                       ("comment_unhide", "Mostrar comentario"), ("report", "Denunciar")):
+        assert f'social_{key}: "{label}"' in actions
     options = APP.split('put($("#audit-action-list")', 1)[1].split(".map(", 1)[0]
     assert re.search(r'server \? [^:]+:\s*[^:]+!key\.startsWith\("social_"\)', options)
     card = SOCIAL.split("function postCard(", 1)[1].split("function profileCard(", 1)[0]
@@ -150,7 +170,13 @@ def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported()
 
 
 def test_social_escapes_text_in_cards_and_forms():
-    assert "innerHTML" not in SOCIAL and "insertAdjacentHTML" not in SOCIAL
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML", SOCIAL)
+    linked = SOCIAL.split("function linkedText(", 1)[1].split("function photosHtml(", 1)[0]
+    assert "esc(body.slice(start, match.index))" in linked and "esc(body.slice(start))" in linked
+    assert "esc(word)" in linked and "esc(value)" in linked and "esc(label)" in linked
+    assert "handles.get(written.toLowerCase())" in linked and "m.current_handle" in linked
+    assert r"tags && hashtag && /\p{L}/u" in linked
+    assert "linkedText(post, true)" in SOCIAL and "linkedText(comment)" in SOCIAL and "esc(quote.body)" in SOCIAL
     for field in ("post.body", "author.display_name", "person.display_name", "person.bio",
                   "me.display_name", "me.bio", "report.reason", "report.resolution", "photo.alt"):
         assert f"esc({field})" in SOCIAL

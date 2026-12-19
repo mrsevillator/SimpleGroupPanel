@@ -15,6 +15,7 @@ Congela el contrato de las dos rutas nuevas:
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -47,28 +48,60 @@ def _agent(
     *,
     server_id: str = "nexo-1",
     token: str = "tok-machine-a",
+    wait: float = 5.0,
 ) -> threading.Thread:
-    """Hilo que hace de agente: recibe órdenes y contesta con `answer`."""
+    """Hilo que hace de agente: recibe órdenes y contesta con `answer`.
+
+    Vuelve cuando el cliente del agente ya está arrancado: con la CPU cargada,
+    arrancar un `TestClient` tarda segundos, y ese arranque no puede comerse la
+    espera del central (`command_wait_seconds`) que empieza con la orden.
+
+    Después sondea hasta contestar algo o hasta que pasen `wait` segundos. Una
+    orden que `answer` no contesta (el refresco que un test deja pendiente a
+    propósito) vuelve al instante en cada sondeo: si el hilo sondea antes de que
+    el GET encole la suya, sigue sondeando en vez de irse sin contestar.
+    """
     app = ui.app
+    ready = threading.Event()
 
     def loop() -> None:
-        with TestClient(app, base_url="https://testserver") as agent:
-            received = agent.get(
-                "/agent/v1/commands",
-                params={"server_id": server_id, "wait": 5},
-                headers=bearer(token),
-            )
-            commands = received.json().get("commands") or []
-            results = answer(commands) if commands else []
-            if results:
-                agent.post(
-                    "/agent/v1/results",
-                    json={"server_id": server_id, "results": results},
-                    headers=bearer(token),
-                )
+        try:
+            with TestClient(app, base_url="https://testserver") as agent:
+                ready.set()
+                deadline = time.monotonic() + wait
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return
+                    received = agent.get(
+                        "/agent/v1/commands",
+                        params={"server_id": server_id, "wait": left},
+                        headers=bearer(token),
+                    )
+                    commands = received.json().get("commands") or []
+                    results = answer(commands) if commands else []
+                    if results:
+                        agent.post(
+                            "/agent/v1/results",
+                            json={"server_id": server_id, "results": results},
+                            headers=bearer(token),
+                        )
+                        return
+                    if commands:
+                        # Solo había órdenes ajenas, que vuelven al instante en
+                        # cada sondeo. Con 0,1 s entre sondeos, los 5 s de espera
+                        # son unas 50 peticiones, lejos del límite por IP del
+                        # panel (120 de golpe y 2 por segundo): sondear más
+                        # deprisa lo agota y el resultado acaba en un 429.
+                        time.sleep(0.1)
+        finally:
+            ready.set()  # también si el arranque falla: quien espera no se queda colgado
 
     thread = threading.Thread(target=loop, daemon=True)
     thread.start()
+    # El tope solo evita colgar la suite si el arranque se atasca: pasado, el
+    # test sigue y falla en sus aserciones, como antes de esperar al arranque.
+    ready.wait(60.0)
     return thread
 
 
@@ -393,7 +426,11 @@ def test_a_third_party_cannot_refresh_without_inventory_view(tmp_path: Path):
 
 
 def test_a_pending_refresh_is_reported_and_its_photo_wins(tmp_path: Path):
-    cfg = make_central_config(tmp_path, central={"command_wait_seconds": 0.05})
+    # La misma espera que el resto de tests con agente. Con 0,05 s, el hilo que
+    # hace de agente tenía 50 ms para contestar a cada GET y, con la CPU
+    # cargada, no llegaba (503 y `KeyError: 'pending'`). El POST sin agente
+    # agota estos 5 s antes de dar el 202.
+    cfg = make_central_config(tmp_path, central={"command_wait_seconds": 5})
     stored = realistic_inventory(PLAYER, taken_at="2026-12-12T10:00:00Z")
     fresh = realistic_inventory(PLAYER, name="Recién", taken_at="2026-12-12T18:00:00Z")
     with central_client(cfg, principal(steam64=PLAYER)) as ui:

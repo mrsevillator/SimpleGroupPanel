@@ -9,10 +9,11 @@ foto sigue fresca aunque se evalúe «un día después».
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 from pathlib import Path
 
 from sgpanel import audit
-from sgpanel.central.chatty import name_score, normalize_loose
+from sgpanel.central.chatty import ChattyStore, init_db, name_score, normalize_loose
 from sgpanel.central.chatty_match import build_matcher, find_matches
 
 from .central_helpers import (
@@ -23,12 +24,14 @@ from .central_helpers import (
     central_client,
     make_central_config,
     online_player,
+    post,
     principal,
     snapshot_payload,
 )
 from .chatty_helpers import Clock
 
 RULE = "stream_sniping_suspect"
+RULE_POSSIBLE = "stream_sniping_possible"
 
 #: El streamer del canal de demo: juega en nexo-1, como el sospechoso.
 STREAMER = "76561190000000077"
@@ -77,8 +80,12 @@ def env(tmp_path: Path, *, players=None, chatty: dict | None = None):
         yield client, central, cfg, channel, clock
 
 
-def _incidents(cfg) -> list[dict]:
-    return audit.active_incidents(cfg.db_path, RULE)
+def _incidents(cfg, rule: str = RULE) -> list[dict]:
+    return audit.active_incidents(cfg.db_path, rule)
+
+
+def _possible(cfg) -> list[dict]:
+    return _incidents(cfg, RULE_POSSIBLE)
 
 
 def _viewers(central, channel, *logins: str, at: float) -> None:
@@ -537,3 +544,256 @@ def test_canal_sin_steam64_del_streamer_no_avisa(tmp_path: Path):
         _viewers(central, channel, "sniperjoe", at=clock() - 30)
         central.evaluate_incidents(clock())
         assert _incidents(cfg) == []
+        found = _possible(cfg)
+        assert len(found) == 1
+        assert found[0]["evidence"]["reason"] == "no_streamer_steam64"
+        assert "streamer_server_id" not in found[0]["evidence"]
+
+
+# -- historial de posibles stream sniping (18-12-2026) -----------------------
+
+
+def test_jugador_en_otro_servidor_deja_posible_sin_aviso(tmp_path: Path):
+    """El parecido es de un jugador de nexo-2 con el streamer en nexo-1."""
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-2",
+            token=TOKEN_B,
+        )
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+        found = _possible(cfg)
+        assert len(found) == 1
+        incident = found[0]
+        assert incident["severity"] == "info"
+        assert incident["server_id"] == "nexo-2"
+        assert incident["title"].startswith("Posible stream sniping: ")
+        evidence = incident["evidence"]
+        assert evidence["reason"] == "other_server"
+        assert evidence["streamer_server_id"] == "nexo-1"
+        assert evidence["server_id"] == "nexo-2"
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert len(rows) == 1
+        assert rows[0]["kind"] == "possible"
+        assert rows[0]["server_id"] == "nexo-2"
+        assert rows[0]["incident_id"] == int(incident["id"])
+        # Bandeja del servidor donde juega, filtrable por severidad `info`.
+        tray = client.get("/api/servers/nexo-2/incidents", params={"severity": "info"}).json()
+        assert [item["rule"] for item in tray["incidents"]] == [RULE_POSSIBLE]
+
+
+def test_streamer_desconectado_deja_posible_con_motivo(tmp_path: Path):
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        body = snapshot_payload(
+            "nexo-1", players=[online_player(PLAYER, name="Sn1per Joe")], sent_at=clock()
+        )
+        response = client.post(
+            "/agent/v1/snapshot", json=body, headers={"Authorization": f"Bearer {TOKEN_A}"}
+        )
+        assert response.status_code == 200, response.text
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert _incidents(cfg) == []
+        found = _possible(cfg)
+        assert len(found) == 1
+        assert found[0]["severity"] == "info"
+        assert found[0]["server_id"] == "nexo-1"
+        assert found[0]["evidence"]["reason"] == "streamer_offline"
+        assert "streamer_server_id" not in found[0]["evidence"]
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert [row["kind"] for row in rows] == ["possible"]
+
+
+def test_mismo_servidor_guarda_kind_sniping(tmp_path: Path):
+    with env(tmp_path, players=[online_player(PLAYER, name="Sn1per Joe")]) as (
+        client,
+        central,
+        cfg,
+        channel,
+        clock,
+    ):
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert len(_incidents(cfg)) == 1
+        assert _possible(cfg) == []
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert [row["kind"] for row in rows] == ["sniping"]
+        listed = client.get("/api/chatty/matches", params={"steam64": PLAYER}).json()["matches"]
+        assert listed[0]["kind"] == "sniping"
+
+
+def test_possible_sube_a_sniping_y_no_baja(tmp_path: Path):
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-2",
+            token=TOKEN_B,
+        )
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        channel_id = int(channel["id"])
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert [row["kind"] for row in rows] == ["possible"]
+        match_id = int(rows[0]["id"])
+
+        # El jugador pasa a nexo-1 (mismo servidor que el streamer): sube.
+        _send_snapshot(client, [], now=clock(), server_id="nexo-2", token=TOKEN_B)
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-1",
+            token=TOKEN_A,
+        )
+        central.evaluate_incidents(clock() + 1)
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert [row["kind"] for row in rows] == ["sniping"]
+        assert int(rows[0]["id"]) == match_id
+
+        # Una coincidencia `possible` posterior no rebaja la fila `sniping`.
+        row = rows[0]
+        central.chatty_store.upsert_match(
+            channel_id=channel_id,
+            steam64=PLAYER,
+            viewer_login=row["viewer_login"],
+            player_name=row["player_name"],
+            name_source=row["name_source"],
+            score=1.0,
+            at=clock() + 2,
+            server_id="nexo-2",
+            kind="possible",
+        )
+        rows = central.chatty_store.matches(steam64=PLAYER)
+        assert [item["kind"] for item in rows] == ["sniping"]
+        assert [item["kind"] for item in central.chatty_store.matches(kind="possible")] == []
+
+
+def test_info_no_suma_a_los_contadores_de_cabecera(tmp_path: Path):
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-2",
+            token=TOKEN_B,
+        )
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        assert len(_possible(cfg)) == 1
+        counts = audit.incident_counts(cfg.db_path)
+        assert counts["open_critical"] == 0
+        assert counts["open_warning"] == 0
+        assert counts["open_info"] == 1
+        tray = client.get("/api/servers/nexo-2/incidents").json()
+        assert tray["counts"] == {"open_critical": 0, "open_warning": 0, "open_info": 1}
+        state = client.get("/api/servers/nexo-2/state").json()
+        assert state["incidents"] == {"open_critical": 0, "open_warning": 0, "open_info": 1}
+
+
+def test_filtro_kind_en_la_ruta_y_400_con_valor_raro(tmp_path: Path):
+    with env(tmp_path) as (client, central, cfg, channel, clock):
+        channel_id = int(channel["id"])
+        for index, kind in enumerate(("possible", "sniping")):
+            central.chatty_store.upsert_match(
+                channel_id=channel_id,
+                steam64=PLAYER,
+                viewer_login=f"cuenta{index}",
+                player_name="Jugador",
+                name_source="steam_current",
+                score=0.9,
+                at=clock() + index,
+                kind=kind,
+            )
+        all_rows = client.get("/api/chatty/matches").json()["matches"]
+        assert sorted(row["kind"] for row in all_rows) == ["possible", "sniping"]
+        only_possible = client.get("/api/chatty/matches", params={"kind": "possible"}).json()
+        assert [row["kind"] for row in only_possible["matches"]] == ["possible"]
+        only_sniping = client.get("/api/chatty/matches", params={"kind": "sniping"}).json()
+        assert [row["kind"] for row in only_sniping["matches"]] == ["sniping"]
+        bad = client.get("/api/chatty/matches", params={"kind": "raro"})
+        assert bad.status_code == 400
+        assert "kind" in bad.json()["error"]
+
+
+def test_ignorar_cierra_desde_el_central_y_no_reaparece_ese_dia(tmp_path: Path):
+    with env(tmp_path, players=[]) as (client, central, cfg, channel, clock):
+        _send_snapshot(
+            client,
+            [online_player(PLAYER, name="Sn1per Joe")],
+            now=clock(),
+            server_id="nexo-2",
+            token=TOKEN_B,
+        )
+        _viewers(central, channel, "sniperjoe", at=clock() - 30)
+        central.evaluate_incidents(clock())
+        incident = _possible(cfg)[0]
+        path = f"/api/incidents/{int(incident['id'])}/close"
+        # Sin token CSRF no se cierra: la incidencia sigue activa.
+        nonce = client.post(path, json={"note": "Ignorada a mano"}, follow_redirects=False)
+        assert nonce.status_code == 403
+        assert len(_possible(cfg)) == 1
+        response = post(client, path, {"note": "Ignorada a mano"})
+        assert response.status_code == 200, response.text
+        closed = response.json()["incident"]
+        assert closed["state"] == "closed"
+        assert closed["note"] == "Ignorada a mano"
+        assert closed["closed_by"] != "system"
+        # Sigue el espectador y el jugador conectado: no se reabre ese día.
+        central.evaluate_incidents(clock() + 5)
+        assert _possible(cfg) == []
+        # Sin permiso de gestión, 403.
+        with central_client(cfg, principal("incidents.view")) as viewer:
+            denied = post(
+                viewer,
+                f"/api/incidents/{int(incident['id'])}/close",
+                {"note": "Ignorada a mano"},
+            )
+            assert denied.status_code == 403
+
+
+def test_migracion_anade_kind_a_chatty_matches(tmp_path: Path):
+    db_path = tmp_path / "chatty.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE chatty_matches (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id   INTEGER NOT NULL,
+                steam64      TEXT NOT NULL,
+                server_id    TEXT NOT NULL DEFAULT '',
+                viewer_login TEXT NOT NULL,
+                player_name  TEXT NOT NULL,
+                name_source  TEXT NOT NULL,
+                match_rule   TEXT NOT NULL DEFAULT 'approx',
+                score        REAL NOT NULL DEFAULT 0,
+                first_at     REAL NOT NULL,
+                last_at      REAL NOT NULL,
+                incident_id  INTEGER
+            );
+            INSERT INTO chatty_matches
+                (channel_id, steam64, viewer_login, player_name, name_source, first_at, last_at)
+            VALUES (1, '76561190000000002', 'sniperjoe', 'Sn1per Joe', 'steam_current', 1, 2);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    init_db(db_path)
+    store = ChattyStore(db_path)
+    rows = store.matches(steam64=PLAYER)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "sniping"
+    assert store.matches(kind="possible") == []
+    conn = sqlite3.connect(db_path)
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(chatty_matches)")}
+    finally:
+        conn.close()
+    assert "kind" in columns

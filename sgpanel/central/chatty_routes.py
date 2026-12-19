@@ -33,7 +33,15 @@ from .. import audit
 from ..config import STEAM64_RE
 from ..deps import Principal, form_or_json, get_config, now, require_csrf, require_perm
 from ..routes.orders import actor_text
-from .chatty import KINDS, MAX_EVENT_PAGE, MAX_EVENT_QUERY, MAX_FILTER_CHANNELS, ChattyError, parse_stamp
+from .chatty import (
+    KINDS,
+    MATCH_KINDS,
+    MAX_EVENT_PAGE,
+    MAX_EVENT_QUERY,
+    MAX_FILTER_CHANNELS,
+    ChattyError,
+    parse_stamp,
+)
 from .chatty_twitch import TwitchError
 
 router = APIRouter()
@@ -759,6 +767,7 @@ async def api_chatty_matches(
     channel: list[str] | None = Query(None),
     steam64: str | None = Query(None),
     since: str | None = Query(None),
+    kind: str | None = Query(None),
     limit: int = Query(500),
     principal: Principal = Depends(require_perm(VIEW_PERM)),
 ) -> JSONResponse:
@@ -771,6 +780,11 @@ async def api_chatty_matches(
     exact = str(steam64 or "").strip()
     if exact and not STEAM64_RE.fullmatch(exact):
         return _error("steam64 inválido")
+    selected_kind = str(kind or "").strip().lower() or None
+    if selected_kind is not None and selected_kind not in MATCH_KINDS:
+        return _error(
+            f"kind inválido: {selected_kind!r} (usa {', '.join(MATCH_KINDS)})"
+        )
     moment = None
     if str(since or "").strip():
         try:
@@ -784,6 +798,7 @@ async def api_chatty_matches(
         steam64=exact or None,
         since=moment,
         limit=min(int(limit), 1000),
+        kind=selected_kind,
     )
     profiles = await run_in_threadpool(
         _central(request).identities.ids_by_steam64, [row["steam64"] for row in items]

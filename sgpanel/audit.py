@@ -1654,4 +1654,8 @@ def incident_counts(db_path: str | Path) -> dict[str, int]:
     finally:
         conn.close()
     counts = {row["severity"]: int(row["total"]) for row in rows}
-    return {"open_critical": counts.get("critical", 0), "open_warning": counts.get("warning", 0)}
+    return {
+        "open_critical": counts.get("critical", 0),
+        "open_warning": counts.get("warning", 0),
+        "open_info": counts.get("info", 0),
+    }

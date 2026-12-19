@@ -153,6 +153,28 @@ def stub_builder(classes: dict[str, dict] | None = None, calls: list[int] | None
     return build
 
 
+def gated_builder(
+    release: threading.Event,
+    classes: dict[str, dict] | None = None,
+    calls: list[int] | None = None,
+):
+    """Como `stub_builder`, pero la construcción no acaba hasta que se suelta `release`.
+
+    Para comprobar `building` sin depender del reparto de hilos: con un builder
+    que vuelve al instante, el hilo del catálogo podía terminar antes de que el
+    test leyera el estado (pasaba aislado y fallaba con la CPU cargada). El test
+    suelta `release` en un `finally`, así que la espera no necesita tope.
+    """
+
+    def build(server_dir, mods, cache_dir):
+        if calls is not None:
+            calls.append(len(mods))
+        release.wait()
+        return StubCatalog(classes)
+
+    return build
+
+
 # --------------------------------------------------------------------------- #
 # Catálogo: hilo aparte y revalidación por stat
 # --------------------------------------------------------------------------- #
@@ -234,11 +256,21 @@ def test_revalidate_without_changes_does_not_rebuild(tmp_path: Path) -> None:
 
 
 def test_revalidate_rebuilds_when_a_pbo_changes(tmp_path: Path) -> None:
-    """Con un PBO tocado se reconstruye; el estado vuelve a `ready`."""
+    """Con un PBO tocado se reconstruye; el estado vuelve a `ready`.
+
+    La reconstrucción espera a que el test la suelte: `building` se comprueba
+    con la construcción todavía en curso, tarde lo que tarde el hilo principal.
+    """
     server = make_server(tmp_path)
     calls: list[int] = []
-    manager = invdb.CatalogManager(server, tmp_path / "cache", builder=stub_builder(calls=calls))
+    entry = {"size": [5, 7]}
+    release = threading.Event()
+    release.set()  # la primera construcción, síncrona, no espera
+    builder = gated_builder(release, classes={"demopack": entry}, calls=calls)
+    manager = invdb.CatalogManager(server, tmp_path / "cache", builder=builder)
     manager.build()
+    assert manager.lookup("DemoPack") == entry
+    release.clear()  # la reconstrucción no acaba hasta el `finally`
 
     pbo = server / "Addons" / "demo.pbo"
     stat = pbo.stat()
@@ -247,12 +279,17 @@ def test_revalidate_rebuilds_when_a_pbo_changes(tmp_path: Path) -> None:
 
     os.utime(pbo, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
 
-    assert manager.revalidate() is True
-    assert manager.meta()["state"] == "building"
-    assert manager.lookup("DemoPack") is None
+    try:
+        assert manager.revalidate() is True
+        assert manager.meta()["state"] == "building"
+        # El catálogo anterior no se sirve mientras se reconstruye.
+        assert manager.lookup("DemoPack") is None
+    finally:
+        release.set()
     manager.join(5.0)
 
     assert manager.meta()["state"] == "ready"
+    assert manager.lookup("DemoPack") == entry
     assert calls == [0, 0]
 
 
@@ -636,18 +673,35 @@ def test_without_a_row_the_answer_is_still_ok(tmp_path: Path) -> None:
 
 
 def test_while_the_catalog_is_building_the_mod_photo_is_served(tmp_path: Path) -> None:
+    """La construcción que lanza la orden espera a que el test la suelte."""
     server = make_server(tmp_path)
     path = tmp_path / "players.db"
     make_db(path, [(STEAM64, 1, ex.nested())]).close()
     cfg = agent_cfg(tmp_path, server_dir=server, players_db=path)
-    service = invdb.AgentInventory(cfg, cmdline_reader=lambda: [], online_uids=lambda: None)
+    calls: list[int] = []
+    release = threading.Event()
+    service = invdb.AgentInventory(
+        cfg,
+        builder=gated_builder(release, calls=calls),
+        cmdline_reader=lambda: [],
+        online_uids=lambda: None,
+    )
     _write_mod_photo(cfg.dayz.profile_dir)
     executor = CommandExecutor(cfg, clock=lambda: NOW, groups_reader=lambda: None, inventory=service)
 
-    result = executor.handle(_command("inventory_photo", {"steam64": STEAM64}))
+    try:
+        result = executor.handle(_command("inventory_photo", {"steam64": STEAM64}))
 
-    assert result["data"]["source_mod"] == "storagelogger"
-    assert service.catalog.meta()["state"] == "building"
+        assert result["data"]["source_mod"] == "storagelogger"
+        assert service.catalog.meta()["state"] == "building"
+    finally:
+        release.set()
+    service.join(5.0)
+
+    # El `building` de arriba era una construcción en curso lanzada por la orden,
+    # no el estado inicial de un catálogo que nunca arrancó.
+    assert calls == [0]
+    assert service.catalog.meta()["state"] == "ready"
 
 
 def test_a_document_too_big_for_the_batch_falls_back_to_the_mod_photo(

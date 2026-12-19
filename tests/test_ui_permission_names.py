@@ -15,10 +15,8 @@ from sgpanel.perms import PERMISSIONS
 
 APP_JS = Path(__file__).resolve().parents[1] / "sgpanel" / "static" / "app.js"
 
-#: Permisos nuevos solo del central cuya interfaz aún no se ha añadido (la red
-#: social «Nexo» es primero solo backend; la interfaz va en otra tanda). Cuando
-#: `app.js` los liste, este conjunto debe quedarse vacío.
-PENDING_UI: frozenset[str] = frozenset({"social.moderate"})
+#: Permisos del central pendientes de incorporar a la interfaz.
+PENDING_UI: frozenset[str] = frozenset()
 
 
 def _ui_permission_names() -> set[str]:

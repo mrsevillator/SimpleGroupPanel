@@ -4,7 +4,7 @@ Congela el contrato de V2 (`feat/v2c-panel`): la app registra exactamente las 28
 rutas (método, ruta) que tenía `sgpanel/app.py` antes de partirla en routers,
 y los cinco routers de V3 (rutas de §7) están registrados.
 
-Desde el Panel 2.0 congela también la lista del **modo central** (144 pares): es
+Desde el Panel 2.0 congela también la lista del **modo central** (156 pares): es
 otra app, con las rutas globales, las propias del central y las del agente.
 """
 
@@ -107,11 +107,13 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("DELETE", "/api/me/alts/{alt}"),
     ("DELETE", "/api/servers/{server_id}/priority/{steam64}"),
     ("DELETE", "/api/servers/{server_id}/whitelist/{steam64}"),
-    # Red social «Nexo» (fase 1).
+    # Red social «Nexo» (fases 1 y 2).
+    ("DELETE", "/api/social/comments/{comment_id}"),
     ("DELETE", "/api/social/follow/{handle}"),
     ("DELETE", "/api/social/mute/{handle}"),
     ("DELETE", "/api/social/posts/{post_id}"),
     ("DELETE", "/api/social/posts/{post_id}/like"),
+    ("DELETE", "/api/social/posts/{post_id}/repost"),
     ("DELETE", "/api/users/{steam64}/alts/{alt}"),
     ("DELETE", "/api/users/{steam64}/grants/{perm}"),
     ("GET", "/"),
@@ -171,13 +173,18 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/whitelist"),
     ("GET", "/api/sessions"),
     ("GET", "/api/state"),
-    # Red social «Nexo» (fase 1): feeds, perfiles, posts, fotos y denuncias.
+    # Red social «Nexo» (fases 1 y 2): feeds, perfiles, posts, fotos, comentarios y avisos.
+    ("GET", "/api/social/alerts"),
+    ("GET", "/api/social/alerts/count"),
     ("GET", "/api/social/feed"),
+    ("GET", "/api/social/handles"),
     ("GET", "/api/social/me"),
     ("GET", "/api/social/media/{media_id}"),
     ("GET", "/api/social/posts/{post_id}"),
+    ("GET", "/api/social/posts/{post_id}/comments"),
     ("GET", "/api/social/profiles/{handle}"),
     ("GET", "/api/social/reports"),
+    ("GET", "/api/social/tags/{tag}"),
     # Avisos de menciones en comentarios de tareas.
     ("GET", "/api/tasks/mentions"),
     ("GET", "/api/users"),
@@ -239,12 +246,17 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/servers/{server_id}/whitelist"),
     ("POST", "/api/session/touch"),
     ("POST", "/api/sessions/{session_id}/close"),
-    # Red social «Nexo» (fase 1).
+    # Red social «Nexo» (fases 1 y 2).
+    ("POST", "/api/social/alerts/read"),
+    ("POST", "/api/social/comments/{comment_id}/hide"),
+    ("POST", "/api/social/comments/{comment_id}/unhide"),
     ("POST", "/api/social/follow/{handle}"),
     ("POST", "/api/social/mute/{handle}"),
     ("POST", "/api/social/posts"),
+    ("POST", "/api/social/posts/{post_id}/comments"),
     ("POST", "/api/social/posts/{post_id}/hide"),
     ("POST", "/api/social/posts/{post_id}/like"),
+    ("POST", "/api/social/posts/{post_id}/repost"),
     ("POST", "/api/social/posts/{post_id}/unhide"),
     ("POST", "/api/social/reports"),
     ("POST", "/api/social/reports/{report_id}/resolve"),
@@ -291,7 +303,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 144
+    assert len(actual) == len(CENTRAL_ROUTES) == 156
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

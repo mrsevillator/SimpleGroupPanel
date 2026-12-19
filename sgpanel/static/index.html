@@ -125,7 +125,7 @@
   <div class="top-actions">
     <button id="open-health" class="button" aria-label="Salud del servidor" aria-haspopup="dialog" aria-controls="health-dialog"><span data-icon="pulse"></span>Salud<i id="health-dot" class="signal" aria-hidden="true"></i></button>
     <button id="open-incidents" class="button" aria-controls="tab-incidents" aria-label="Abrir incidencias" hidden><span data-icon="alert"></span><span id="header-incidents-count">— abiertas</span><span id="header-critical" class="badge bad" hidden></span></button>
-    <button id="open-mentions" class="button" aria-label="Menciones sin leer" aria-describedby="header-mentions-count" aria-haspopup="dialog" aria-controls="task-mentions" hidden><span aria-hidden="true">@</span><span id="header-mentions-count" class="count"></span></button>
+    <button id="open-mentions" class="button" aria-label="Avisos sin leer" aria-describedby="header-mentions-count" aria-haspopup="dialog" aria-controls="task-mentions" hidden><span data-icon="inbox"></span><span id="header-mentions-count" class="count"></span></button>
     <button id="refresh" class="icon-button" aria-label="Actualizar vista" title="Actualizar vista"><span data-icon="refresh"></span></button>
   </div>
   <fieldset class="theme-switch">
@@ -173,25 +173,30 @@
       <div class="view-title">
         <h1 tabindex="-1">Nexo</h1>
         <div class="social-tools">
+          <button id="social-alerts" class="button" aria-pressed="false"><span data-icon="inbox"></span>Avisos <span id="social-unread" class="count" hidden></span><span class="sr-only" hidden> sin leer</span></button>
           <button id="social-reports" class="button" hidden>Denuncias <span id="social-count" class="count">—</span><span class="sr-only"> abiertas</span></button>
           <button id="social-mine" class="button" disabled><span data-icon="user"></span>Mi perfil</button>
         </div>
       </div>
       <button id="social-back" hidden><span data-icon="arrow"></span>Volver</button>
+      <div id="social-heading" class="social-tools" hidden>
+        <h2 tabindex="-1"></h2>
+        <button id="social-read-all" class="button" hidden>Marcar todo como leído</button>
+      </div>
       <p id="social-reason" class="notice warn" role="status" hidden></p>
       <div id="social-feed" hidden>
         <div class="social-tabs" role="group" aria-label="Publicaciones">
           <button data-feed="following" aria-pressed="true">Siguiendo</button>
           <button data-feed="recent" aria-pressed="false">Recientes</button>
         </div>
-        <form id="social-compose" class="card" hidden>
+        <form id="social-compose" class="card social-composer" hidden>
           <fieldset>
             <div class="social-writing">
               <span id="social-avatar"></span>
               <textarea id="social-body" rows="2" maxlength="2000" aria-label="Texto de la publicación"
                         aria-describedby="social-length" placeholder="¿Qué quieres compartir?"></textarea>
             </div>
-            <div id="social-previews"></div>
+            <div id="social-previews" class="social-previews"></div>
             <div class="social-tools">
               <input id="social-files" type="file" accept="image/*" multiple hidden>
               <button type="button" id="social-add" title="Añade, arrastra o pega hasta 6 fotos">
@@ -209,6 +214,20 @@
         <button data-queue="resolved" aria-pressed="false">Resueltas</button>
       </div>
       <div id="social-list"></div>
+      <section id="social-thread" aria-labelledby="social-comments-title" hidden>
+        <h2 id="social-comments-title" tabindex="-1">Comentarios</h2>
+        <form id="social-comment-form" class="card social-composer">
+          <p id="social-comment-reason" class="notice warn" hidden></p>
+          <textarea id="social-comment" rows="2" maxlength="1000" aria-label="Escribe un comentario"
+                    aria-describedby="social-comment-length social-comment-reason" placeholder="Escribe un comentario…" required disabled></textarea>
+          <div class="social-tools">
+            <span id="social-comment-length" class="meta">0/1000</span>
+            <button type="submit" class="button accent" disabled>Comentar</button>
+          </div>
+          <p role="alert" class="notice error" hidden></p>
+        </form>
+        <div id="social-comments"></div>
+      </section>
       <div id="social-status" role="status" tabindex="-1"></div>
       <button id="social-more" class="button" hidden>Cargar más</button>
     </section>
@@ -736,6 +755,16 @@
     </div>
   </form>
 </dialog>
+<dialog id="social-quote" class="modal" aria-labelledby="social-quote-title">
+  <div class="dialog-bar">
+    <h2 id="social-quote-title">Citar publicación</h2>
+    <button type="button" class="icon-button" data-close aria-label="Cerrar"><span data-icon="close"></span></button>
+  </div>
+  <div class="dialog-pad">
+    <div id="social-source"></div>
+    <p class="notice error" role="alert" hidden></p>
+  </div>
+</dialog>
 <dialog id="social-viewer" class="modal" aria-label="Visor de fotos">
   <button class="icon-button" data-close aria-label="Cerrar visor"><span data-icon="close"></span></button>
   <img alt="">
@@ -749,11 +778,21 @@
 
 <dialog id="task-mentions" class="modal" aria-labelledby="task-mentions-title">
   <div class="dialog-bar">
-    <h2 id="task-mentions-title">Menciones sin leer</h2>
-    <button class="icon-button" data-close aria-label="Cerrar menciones"><span data-icon="close"></span></button>
+    <h2 id="task-mentions-title">Avisos sin leer</h2>
+    <button class="icon-button" data-close aria-label="Cerrar avisos"><span data-icon="close"></span></button>
   </div>
-  <p id="task-mentions-status" class="meta" role="status" hidden></p>
-  <ol id="task-mentions-list"></ol>
+  <section id="social-mentions-group" hidden>
+    <h3>Nexo</h3>
+    <p id="social-mentions-status" class="meta" role="status"></p>
+    <ol id="social-mentions-list"></ol>
+    <button id="social-see-all" class="button small" hidden>Ver todos los avisos</button>
+    <button id="social-read-group" class="button small" hidden>Marcar los de Nexo como leídos</button>
+  </section>
+  <section id="task-mentions-group" hidden>
+    <h3>Tareas</h3>
+    <p id="task-mentions-status" class="meta" role="status" hidden></p>
+    <ol id="task-mentions-list"></ol>
+  </section>
 </dialog>
 
 <dialog id="task-detail" class="drawer" aria-labelledby="task-title">

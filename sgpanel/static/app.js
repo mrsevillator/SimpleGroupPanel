@@ -274,6 +274,7 @@ function configureAccount(me) {
   renderNavigation();
   // Preparar una sola vez las vistas disponibles al volver a un servidor real.
   if (permittedView("tasks")) taskBoard.startMentions();
+  if (allowedView("social")) window.Social?.startAlerts();
   if (permittedView("chat")) setupChat();
   if (permittedView("events")) setupEventHistory();
   if (permittedView("chatty")) window.Chatty?.setup();
@@ -306,13 +307,14 @@ function renderNavigation() {
     const heading = category !== section ? '<span class="nav-label" aria-hidden="true">' + category + "</span>" : "";
     section = category;
     const count = id === "incidents" ? ' <span id="nav-incidents-count" class="count">—</span>' :
-      id === "chat" || id === "tasks" ? ` <span id="nav-${id}-count" class="count" hidden></span>` : "";
+      ["chat", "tasks", "social"].includes(id) ? ` <span id="nav-${id}-count" class="count" hidden></span>` : "";
     const tab = `<button id="nav-${id}" class="tab" data-tab="${id}" role="tab" aria-selected="false" aria-controls="tab-${id}" tabindex="-1">${icon(glyph)}${label}${count}</button>`;
     return heading + tab;
   }).join("");
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
   if (permittedView("tasks")) taskBoard.renderMentionCount();
+  if (allowedView("social")) window.Social?.renderAlertCount();
   $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
   $(".statusline .clock").hidden = server === panelBoard;
   const hideHealth = !!server && !allowedView("players");
@@ -325,6 +327,7 @@ function renderNavigation() {
     "<div><dt>Mostrar atajos</dt><dd><kbd>?</kbd></dd></div>");
 }
 const icons = {
+  repost: '<path d="m16 2 4 4-4 4M4 13V9a3 3 0 0 1 3-3h13M8 22l-4-4 4-4m12-3v4a3 3 0 0 1-3 3H4"/>',
   social: '<circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>',
   heart: '<path d="M20.5 5.5a5.3 5.3 0 0 0-7.5 0l-1 1-1-1a5.3 5.3 0 0 0-7.5 7.5l8.5 8 8.5-8a5.3 5.3 0 0 0 0-7.5Z"/>',
   tasks: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/>',
@@ -503,7 +506,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
   // Nexo devuelve directamente el recurso o los contadores actualizados.
   const socialRoute = path.startsWith("/api/social/");
   const validWrite = method === "GET" || (socialRoute ?
-    payload && window.Social?.validReceipt(path, method, payload) : payload?.ok === true);
+    payload && window.Social?.validReceipt(path, method, payload, body) : payload?.ok === true);
   if (!response.ok || !payload || payload.ok === false || !validWrite) {
     let detail = payload?.error || payload?.detail;
     if (!taskRoute && response.status === 429 && detail === "demasiadas subidas en curso") detail = "Ya hay cuatro subidas en curso desde tu IP (429).";
@@ -1147,7 +1150,8 @@ Object.assign(auditActions, {
   task_delete: "Borrar tarea", task_comment_delete: "Borrar comentario de tarea",
   social_post_create: "Crear publicación", social_post_edit: "Editar publicación", social_post_delete: "Borrar publicación",
   social_post_hide: "Ocultar publicación", social_post_unhide: "Mostrar publicación",
-  social_report: "Denunciar publicación", social_report_resolve: "Resolver denuncia",
+  social_comment_delete: "Borrar comentario", social_comment_hide: "Ocultar comentario", social_comment_unhide: "Mostrar comentario",
+  social_report: "Denunciar", social_report_resolve: "Resolver denuncia",
   social_mute: "Silenciar cuenta en Nexo", social_unmute: "Quitar silencio en Nexo",
 });
 const endReasons = { logout: "Salió del panel", idle_timeout: "Inactividad", absolute_timeout: "Tope de duración", revoked: "Revocada", disabled: "Cuenta deshabilitada" };
@@ -5318,9 +5322,12 @@ async function loadChat(session, older = false) {
 }
 
 // Cada editor conserva su lista y su selección. El foco sigue en el texto.
-function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, onShow } = {}) {
-  let completing = false;
+function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, onShow, remote = false } = {}) {
+  let completing = false, timer, version = 0;
   function close() {
+    version++;
+    clearTimeout(timer);
+    list.removeAttribute("aria-busy");
     completing = false;
     list.hidden = true;
     input.setAttribute("aria-expanded", "false");
@@ -5339,13 +5346,29 @@ function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, o
     const prefix = input.value.slice(0, input.selectionStart);
     const at = prefix.lastIndexOf("@"), query = prefix.slice(at + 1).toLowerCase();
     if (at < 0 || input.selectionStart !== input.selectionEnd || query.includes("\n") ||
-        (at && /[\p{L}\p{N}_]/u.test(prefix[at - 1]))) return;
-    const people = getPeople();
+        (at && /[\p{L}\p{N}_]$/u.test(remote ? prefix.slice(0, at) : prefix[at - 1]))) return;
+    if (!remote) return display(getPeople(), at, query);
+    if (!query || /\s/.test(query) || [...query].length > 20 || query.includes("@")) return;
+    const ticket = version;
+    list.setAttribute("aria-busy", "true");
+    timer = setTimeout(async () => {
+      try {
+        const people = await getPeople(query);
+        if (ticket === version && input === document.activeElement && input.selectionEnd === prefix.length &&
+            input.value.startsWith(prefix)) display(people, at, query);
+      } catch {
+        // Las sugerencias son opcionales. Se puede seguir escribiendo sin ellas.
+      } finally {
+        if (ticket === version) list.removeAttribute("aria-busy");
+      }
+    }, 200);
+  }
+  function display(people, at, query) {
     if (!people) return;
     completing = true;
     // setRangeText no impone el límite. Contar también la @, el espacio y el texto tras el cursor.
     const tail = input.value.length - input.selectionStart;
-    const matches = people.filter(({ name }) => name.toLowerCase().includes(query) &&
+    const matches = people.filter(({ name }) => (remote || name.toLowerCase().includes(query)) &&
       (input.maxLength < 0 || at + name.length + 2 + tail <= input.maxLength));
     if (!matches.length) return;
     list.replaceChildren(...matches.map((person, i) => {
@@ -5391,6 +5414,7 @@ function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, o
   input.addEventListener("input", show);
   input.addEventListener("click", show);
   input.addEventListener("keydown", (event) => {
+    if (remote && ["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Escape"].includes(event.key) && list.hidden) close();
     if (event.isComposing || list.hidden) return;
     const key = event.key, current = list.querySelector('[aria-selected="true"]');
     if (key === "Escape") { event.preventDefault(); close(); return; }
@@ -6901,6 +6925,7 @@ function setup() {
     for (const node of $$(".profile-cftools")) if (node.profile) node.profile.nextRead = 0;
     if (chatSession?.open) loadChat(chatSession);
     taskBoard.checkTaskMentions();
+    if (allowedView("social")) window.Social?.checkAlerts();
     refresh(true);
   });
   $("#logout").addEventListener("click", async () => {
@@ -6926,6 +6951,17 @@ function setup() {
   setInterval(refresh, POLL_MS);
   setInterval(updateInventoryAge, 1000);
   setInterval(updateOnlineTimes, 20000);
+}
+
+// Cada origen mantiene su propio sondeo y comunica solo el total visible.
+const unreadCounts = { tasks: 0, social: 0 };
+function updateHeaderCount(source, count) {
+  unreadCounts[source] = count || 0;
+  const total = unreadCounts.tasks + unreadCounts.social;
+  const shortcut = $("#open-mentions");
+  shortcut.hidden = !total;
+  shortcut.title = total === 1 ? "Ver 1 aviso sin leer" : "Ver " + total + " avisos sin leer";
+  setCount("#header-mentions-count", total);
 }
 
 // Tareas del central. El tablero y la ficha tienen lecturas independientes.
@@ -6961,13 +6997,11 @@ const taskBoard = (() => {
   let unread = null, alerts = [], mentionTimer, checkingMentions, readVersion = 0;
   const knownMentions = new Set(), marking = new Set();
   function renderMentionCount() {
-    const nav = $("#nav-tasks"), shortcut = $("#open-mentions");
+    const nav = $("#nav-tasks");
     const count = unread === 1 ? "1 mención sin leer" : (unread || 0) + " menciones sin leer";
     nav.title = unread ? "Tareas, " + count : "Tareas";
     nav.setAttribute("aria-label", nav.title);
-    shortcut.hidden = !unread;
-    shortcut.title = "Ver " + count;
-    setCount("#header-mentions-count", unread);
+    updateHeaderCount("tasks", unread);
     for (const id of ["#nav-tasks-count", "#tasks-mentions-count"]) {
       setCount(id, unread);
       $(id).hidden = !unread;
@@ -6996,10 +7030,15 @@ const taskBoard = (() => {
     if (!focus.isConnected) recoverFocus(document.getElementById(focus.id) || mentionsDialog.querySelector("[data-close]"));
   }
   function showMentions(event) {
-    renderMentions();
+    const tasks = permittedView("tasks") && !!mentionTimer;
+    $("#task-mentions-group").hidden = !tasks;
+    $("#social-mentions-group").hidden = !allowedView("social");
+    if (tasks) renderMentions();
     alertsList.scrollTop = 0;
     showDialog(mentionsDialog, event?.currentTarget || $("#open-mentions"));
-    checkTaskMentions();
+    mentionsDialog.scrollTop = 0;
+    if (tasks) checkTaskMentions();
+    if (allowedView("social")) window.Social?.showUnread();
   }
   $("#tasks-mentions").onclick = showMentions;
   $("#open-mentions").onclick = showMentions;
@@ -7070,7 +7109,8 @@ const taskBoard = (() => {
       if (error.status === 403) {
         clearInterval(mentionTimer);
         mentionTimer = null;
-        mentionsDialog.close();
+        $("#task-mentions-group").hidden = true;
+        if (!allowedView("social")) mentionsDialog.close();
         $("#tasks-mentions").hidden = true;
         alerts = [];
         unread = 0;

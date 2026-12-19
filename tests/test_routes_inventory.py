@@ -105,6 +105,11 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("DELETE", "/api/me/alts/{alt}"),
     ("DELETE", "/api/servers/{server_id}/priority/{steam64}"),
     ("DELETE", "/api/servers/{server_id}/whitelist/{steam64}"),
+    # Red social «Nexo» (fase 1).
+    ("DELETE", "/api/social/follow/{handle}"),
+    ("DELETE", "/api/social/mute/{handle}"),
+    ("DELETE", "/api/social/posts/{post_id}"),
+    ("DELETE", "/api/social/posts/{post_id}/like"),
     ("DELETE", "/api/users/{steam64}/alts/{alt}"),
     ("DELETE", "/api/users/{steam64}/grants/{perm}"),
     ("GET", "/"),
@@ -164,6 +169,13 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/whitelist"),
     ("GET", "/api/sessions"),
     ("GET", "/api/state"),
+    # Red social «Nexo» (fase 1): feeds, perfiles, posts, fotos y denuncias.
+    ("GET", "/api/social/feed"),
+    ("GET", "/api/social/me"),
+    ("GET", "/api/social/media/{media_id}"),
+    ("GET", "/api/social/posts/{post_id}"),
+    ("GET", "/api/social/profiles/{handle}"),
+    ("GET", "/api/social/reports"),
     # Avisos de menciones en comentarios de tareas.
     ("GET", "/api/tasks/mentions"),
     ("GET", "/api/users"),
@@ -190,6 +202,9 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/chatty/accounts/device"),
     ("POST", "/api/chatty/channels"),
     ("PATCH", "/api/chatty/channels/{channel_id}"),
+    # Red social «Nexo» (fase 1).
+    ("PATCH", "/api/social/me"),
+    ("PATCH", "/api/social/posts/{post_id}"),
     ("POST", "/api/groups/{group_id}/dissolve"),
     ("POST", "/api/groups/{group_id}/members/{steam64}/remove"),
     # BRIEF sniping-history: seen/close de incidencias del central (Chatty…).
@@ -220,6 +235,15 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/servers/{server_id}/whitelist"),
     ("POST", "/api/session/touch"),
     ("POST", "/api/sessions/{session_id}/close"),
+    # Red social «Nexo» (fase 1).
+    ("POST", "/api/social/follow/{handle}"),
+    ("POST", "/api/social/mute/{handle}"),
+    ("POST", "/api/social/posts"),
+    ("POST", "/api/social/posts/{post_id}/hide"),
+    ("POST", "/api/social/posts/{post_id}/like"),
+    ("POST", "/api/social/posts/{post_id}/unhide"),
+    ("POST", "/api/social/reports"),
+    ("POST", "/api/social/reports/{report_id}/resolve"),
     ("POST", "/api/users/{steam64}/alts"),
     ("POST", "/api/users/{steam64}/disable"),
     ("POST", "/api/users/{steam64}/grants"),
@@ -263,7 +287,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 122
+    assert len(actual) == len(CENTRAL_ROUTES) == 142
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

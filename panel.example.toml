@@ -20,8 +20,8 @@ max_failures = 5               # fallos por IP antes del bloqueo (mode = "passwo
 lockout_minutes = 15
 session_hours = 12             # mode = "password"
 owner_steam64 = []             # mode = "steam": uno o más; dueños irrevocables (7656119XXXXXXXXXX)
-idle_minutes = 30              # mode = "steam": cierre por inactividad
-absolute_hours = 12            # mode = "steam": tope absoluto de sesión
+idle_minutes = 43200           # mode = "steam": cierre por inactividad (43200 = 30 días)
+absolute_hours = 720           # mode = "steam": tope absoluto de sesión (720 = 30 días)
 emergency_link = false         # true: permite `python -m sgpanel emergency-link` (acceso de emergencia)
 
 [dayz]

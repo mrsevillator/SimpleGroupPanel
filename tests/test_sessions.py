@@ -620,3 +620,23 @@ def test_revoke_emergency_sessions_no_deja_cierres_si_la_auditoria_falla(tmp_pat
         sessions.revoke_emergency_sessions(db, 2000.0, boom)
 
     assert _row(db, info.session_id)["ended_at"] is None
+
+
+def test_with_the_default_config_a_quiet_session_lasts_thirty_days(tmp_path: Path):
+    """Sin `idle_minutes` ni `absolute_hours` en `panel.toml`, una sesión con el
+    panel abierto y solo sondeos aguanta 29 días y se cierra al pasar los 30."""
+    from sgpanel.config import AuthConfig
+
+    auth = AuthConfig()
+    idle_s = auth.idle_minutes * 60.0
+    absolute_s = auth.absolute_hours * 3600.0
+    db = tmp_path / "panel.db"
+    sessions.init(db)
+    write, _entries = memory_writer()
+    token, info = _open(db, write, 0.0)
+    day = 86400.0
+
+    still = sessions.validate(db, token, 29 * day, idle_s, absolute_s, False, write)
+    assert still is not None and still.session_id == info.session_id
+    assert sessions.validate(db, token, 30 * day + 1, idle_s, absolute_s, False, write) is None
+    assert _row(db, info.session_id)["end_reason"] == "idle_timeout"

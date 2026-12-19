@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
@@ -9,7 +10,8 @@ from cryptography.fernet import Fernet
 
 from sgpanel.central import config as central_config
 from sgpanel.central.chatty import ChattyStore
-from sgpanel.central.chatty_twitch import ChattyAccounts
+from sgpanel.central.chatty_capture import VALIDATE_SECONDS
+from sgpanel.central.chatty_twitch import CHATTY_KEY_FILE, ChattyAccounts, HttpResult
 
 from .central_helpers import central_client, make_central_config, principal, post
 from .chatty_helpers import Clock, FakeHttp, PausingHttp
@@ -455,3 +457,121 @@ def test_ruta_device_completa_con_fake_http(tmp_path: Path):
             headers={"X-CSRF-Token": "central-csrf"},
         )
         assert removed.status_code == 200 and removed.json() == {"ok": True}
+
+
+class StrictTwitch:
+    """Twitch de mentira con las reglas de un cliente público.
+
+    Según la documentación de Twitch (leída el 2026-12-19), el refresh token de
+    un cliente público es de un solo uso y caduca a los 30 días de generarse, y
+    el token de acceso dura 4 horas. Aquí un refresh token ya usado o con más de
+    30 días da 400, y un token de acceso caducado da 401 al validarlo.
+    """
+
+    REFRESH_LIFE = 30 * 86400.0
+    ACCESS_LIFE = 4 * 3600.0
+
+    def __init__(self) -> None:
+        self.clock: Clock | None = None
+        self.live_refresh: dict[str, float] = {}
+        self.access_expiry: dict[str, float] = {}
+        self.issued = 0
+        self.rejected = 0
+
+    def issue(self) -> tuple[str, str]:
+        assert self.clock is not None
+        self.issued += 1
+        now = self.clock()
+        access, refresh = f"access-{self.issued}", f"refresh-{self.issued}"
+        self.access_expiry[access] = now + self.ACCESS_LIFE
+        self.live_refresh[refresh] = now
+        return access, refresh
+
+    @staticmethod
+    def _reply(status: int, body: dict) -> HttpResult:
+        return HttpResult(status=status, body=json.dumps(body).encode("utf-8"), headers={})
+
+    def request(self, method, url, *, headers=None, form=None, timeout=20.0) -> HttpResult:
+        assert self.clock is not None
+        now = self.clock()
+        if method == "POST" and "oauth2/token" in url:
+            born = self.live_refresh.pop(str((form or {}).get("refresh_token") or ""), None)
+            if born is None or now - born > self.REFRESH_LIFE:
+                self.rejected += 1
+                return self._reply(400, {"status": 400, "message": "Invalid refresh token"})
+            access, refresh = self.issue()
+            return self._reply(
+                200,
+                {
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "expires_in": int(self.ACCESS_LIFE),
+                    "scope": VALID["scopes"],
+                    "token_type": "bearer",
+                },
+            )
+        if method == "GET" and "oauth2/validate" in url:
+            token = str((headers or {}).get("Authorization") or "").removeprefix("OAuth ")
+            expiry = self.access_expiry.get(token)
+            if expiry is None or expiry <= now:
+                return self._reply(401, {"status": 401, "message": "invalid access token"})
+            return self._reply(200, {**VALID, "expires_in": int(expiry - now)})
+        return self._reply(404, {"message": "no route"})
+
+
+def test_una_cuenta_sigue_viva_mas_de_30_dias_con_la_validacion_horaria(tmp_path: Path):
+    """La validación de cada hora renueva el token antes de que caduque y guarda el
+    refresh token nuevo: pasados 35 días la cuenta sigue sin pasar a «Caducada»."""
+    twitch = StrictTwitch()
+    _cfg, _spec, _store, accounts, clock = _accounts(tmp_path, twitch)
+    twitch.clock = clock
+    access, refresh = twitch.issue()
+    accounts._write_tokens(
+        user_id="77",
+        login="cuenta_bot",
+        display_name="CuentaBot",
+        scopes="moderator:read:chatters user:read:moderated_channels chat:read",
+        access=access,
+        refresh=refresh,
+        expires_at=clock() + StrictTwitch.ACCESS_LIFE,
+        validated_at=clock(),
+        now=clock(),
+    )
+    start = clock()
+    while clock() - start < 35 * 86400.0:
+        clock.advance(VALIDATE_SECONDS)
+        assert accounts.validate_all(clock()) == 1, (clock() - start) / 86400.0
+    row = accounts.account_rows()[0]
+    assert row["status"] == "ok"
+    assert twitch.rejected == 0
+    # Un refresco cada 4 horas: más de 200 en 35 días, cada uno con un token nuevo.
+    assert twitch.issued > 200
+    assert accounts.box is not None
+    assert accounts.box.decrypt(row["refresh_enc"]) == f"refresh-{twitch.issued}"
+
+
+def test_las_cuentas_siguen_tras_reiniciar_el_central(tmp_path: Path):
+    """Sin `SGPANEL_CHATTY_KEY` la clave se genera una sola vez en `chatty.key`,
+    junto a la base: el central reiniciado la reutiliza y las cuentas siguen."""
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    spec = central_config.load(cfg)
+    clock = Clock()
+    env = {"SGPANEL_TWITCH_CLIENT_ID": "cid"}
+
+    def boot() -> ChattyAccounts:
+        store = ChattyStore(cfg.db_path, spec.chatty, clock=clock)
+        return ChattyAccounts(
+            cfg.db_path, spec.chatty, store, env=env, http=FakeHttp(), clock=clock
+        )
+
+    first = boot()
+    _stored_account(first, clock)
+    key_file = Path(cfg.db_path).parent / CHATTY_KEY_FILE
+    assert key_file.is_file()
+    key = key_file.read_bytes()
+
+    again = boot()
+    assert key_file.read_bytes() == key  # no se genera otra clave
+    row = again.account_rows()[0]
+    assert row["status"] == "ok"
+    assert again.access_token(row, clock()) == "access-viejo"

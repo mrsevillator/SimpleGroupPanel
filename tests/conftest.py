@@ -228,6 +228,10 @@ def make_config(
         max_failures=5,
         lockout_minutes=15,
         session_hours=12,
+        # Plazos cortos y fijos de la configuración de test: los tests de
+        # vencimiento cuentan con ellos, no con los 30 días por defecto.
+        idle_minutes=30,
+        absolute_hours=12,
     )
     cfg.dayz = DayzConfig(
         profile_dir=profile_dir,

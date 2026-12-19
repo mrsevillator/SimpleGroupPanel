@@ -81,8 +81,9 @@ def test_steam_defaults(tmp_path: Path):
     assert cfg.server.public_url == PUBLIC_URL
     assert cfg.server.trusted_proxies == ("127.0.0.1/32", "::1/128")
     assert cfg.auth.owner_steam64 == (STEAM_A,)
-    assert cfg.auth.idle_minutes == 30
-    assert cfg.auth.absolute_hours == 12
+    # Sin las dos claves, la sesión web dura 30 días sin actividad y en total.
+    assert cfg.auth.idle_minutes == 43200
+    assert cfg.auth.absolute_hours == 720
     assert cfg.auth.emergency_link is False
     assert cfg.auth.password_hash == ""
     assert cfg.ratelimit.per_ip_per_minute == 120
@@ -130,8 +131,8 @@ def test_defaults_without_any_config_keys(tmp_path: Path):
     cfg = Config()
     assert cfg.server.bind == "0.0.0.0"
     assert cfg.server.trusted_proxies == ("127.0.0.1/32", "::1/128")
-    assert cfg.auth.idle_minutes == 30
-    assert cfg.auth.absolute_hours == 12
+    assert cfg.auth.idle_minutes == 30 * 24 * 60
+    assert cfg.auth.absolute_hours == 30 * 24
     assert cfg.ratelimit.per_ip_per_minute == 120
     assert cfg.conflict.scope == "privileged"
     assert cfg.audit.retention_days == 180

@@ -123,6 +123,12 @@ class ServerConfig:
     tls: str = "self"
 
 
+# V3 §5: la sesión web dura 30 días por defecto, sin actividad y en total, para
+# no tener que volver a entrar cada día. `panel.toml` puede acortarla.
+DEFAULT_IDLE_MINUTES = 30 * 24 * 60
+DEFAULT_ABSOLUTE_HOURS = 30 * 24
+
+
 @dataclass
 class AuthConfig:
     password_hash: str = ""
@@ -134,8 +140,8 @@ class AuthConfig:
     # V3 §2/§4: dueños irrevocables. Vacío por defecto: en V2 no hay dueños.
     owner_steam64: tuple[str, ...] = ()
     # V3 §5: vencimiento de sesión por inactividad y en absoluto.
-    idle_minutes: int = 30
-    absolute_hours: int = 12
+    idle_minutes: int = DEFAULT_IDLE_MINUTES
+    absolute_hours: int = DEFAULT_ABSOLUTE_HOURS
     # V3 §12: permite `python -m sgpanel emergency-link`.
     emergency_link: bool = False
 
@@ -749,8 +755,12 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
         session_hours=_as_int(auth.get("session_hours"), "auth.session_hours", 12),
         mode=mode,
         owner_steam64=_as_str_list(auth.get("owner_steam64"), "auth.owner_steam64", ()),
-        idle_minutes=_as_int(auth.get("idle_minutes"), "auth.idle_minutes", 30),
-        absolute_hours=_as_int(auth.get("absolute_hours"), "auth.absolute_hours", 12),
+        idle_minutes=_as_int(
+            auth.get("idle_minutes"), "auth.idle_minutes", DEFAULT_IDLE_MINUTES
+        ),
+        absolute_hours=_as_int(
+            auth.get("absolute_hours"), "auth.absolute_hours", DEFAULT_ABSOLUTE_HOURS
+        ),
         emergency_link=_as_bool(auth.get("emergency_link"), "auth.emergency_link", False),
     )
     cfg.dayz = DayzConfig(

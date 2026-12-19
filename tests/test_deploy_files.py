@@ -249,8 +249,9 @@ def test_example_config_carries_the_v3_keys_the_recipe_tells_you_to_set():
     assert cfg.server.trusted_proxies == ("127.0.0.1/32", "::1/128")
     assert cfg.auth_mode == "password"  # el ejemplo es V2; la receta lo cambia a steam
     assert cfg.auth.owner_steam64 == ()
-    assert cfg.auth.idle_minutes == 30
-    assert cfg.auth.absolute_hours == 12
+    # 30 días: la receta ya no cierra la sesión a la media hora sin actividad.
+    assert cfg.auth.idle_minutes == 43200
+    assert cfg.auth.absolute_hours == 720
     assert cfg.auth.emergency_link is False
 
 

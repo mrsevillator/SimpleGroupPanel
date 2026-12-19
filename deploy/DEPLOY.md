@@ -203,8 +203,8 @@ tls = "proxy"                                       # Caddy termina TLS; el pane
 [auth]
 mode = "steam"
 owner_steam64 = ["76561190000000001"]               # dueños irrevocables (pon los tuyos)
-idle_minutes = 30
-absolute_hours = 12
+idle_minutes = 43200                                # 30 días sin actividad
+absolute_hours = 720                                # 30 días como máximo
 emergency_link = false                              # §12; ver paso 7
 password_hash = ""                                  # no se usa con mode = "steam"
 
@@ -221,6 +221,13 @@ recent_logout_minutes = 0
 [audit]
 retention_days = 180
 ```
+
+`idle_minutes` y `absolute_hours` cierran la sesión web: la primera tras ese
+tiempo sin actividad y la segunda aunque se esté usando. Sin esas dos líneas el
+panel usa 30 días para las dos. Un `panel.toml` copiado antes de la 2.0.0a18
+trae `idle_minutes = 30` y `absolute_hours = 12`, que cierran la sesión a la
+media hora sin tocar nada: cámbialas o bórralas y reinicia el panel. Las
+sesiones se guardan en `panel.db`, así que un reinicio no echa a nadie.
 
 La sección nueva `[storage.categories]` (BRIEF H7) agrupa por categoría los
 classnames que escribe `SimpleGroup/admin/storage_counts.json`; el panel no toca

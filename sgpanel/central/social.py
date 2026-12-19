@@ -1,20 +1,24 @@
-"""Red social «Nexo» (fase 1) del modo central (Panel 2.0).
+"""Red social «Nexo» (fases 1 y 2) del modo central (Panel 2.0).
 
 Persistido en la base del central (`cfg.db_path`), con una tabla por concepto:
 
 - `social_profiles`: perfil social de cada cuenta (handle único, nombre visible,
   foto propia, bio, silencio temporal);
 - `social_posts`: posts de texto con contadores precalculados, borrado lógico
-  (`deleted_at`) y ocultación por moderación (`hidden_at` / `hidden_by`);
+  (`deleted_at`) y ocultación por moderación (`hidden_at` / `hidden_by`),
+  menciones guardadas y cita opcional (`quote_of`);
+- `social_comments`: comentarios planos de los posts, con borrado lógico y
+  ocultación;
 - `social_media`: fotos como BLOB (PNG, JPEG o WebP; el tipo se detecta por los
   bytes mágicos, como `tasks.sniff_image`);
 - `social_post_media`: qué fotos van en cada post y en qué orden;
-- `social_likes`, `social_follows`: likes y seguimientos idempotentes;
-- `social_reports`: denuncias de posts, con una sola denuncia abierta por
-  persona y post (índice único parcial).
-
-Las columnas preparadas para fases posteriores (`quote_of`, `repost_count`,
-`comment_count`) existen ya en el esquema pero no tienen rutas todavía.
+- `social_likes`, `social_follows`, `social_reposts`: likes, seguimientos y
+  reposts sin cita idempotentes;
+- `social_hashtags`: etiquetas normalizadas de cada post;
+- `social_alerts`: avisos de menciones, comentarios, citas, reposts y
+  seguidores, sin duplicados por sucesos;
+- `social_reports`: denuncias de posts y comentarios, con una sola denuncia
+  abierta por persona y objetivo (índice único parcial).
 
 Este módulo no sabe de HTTP: la autorización, el CSRF, el límite de ritmo
 HTTP y la auditoría viven en `sgpanel/central/social_routes.py`.
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import sqlite3
 import threading
@@ -61,9 +66,30 @@ MAX_POST_BODY_BYTES = 36 * 1024 * 1024
 #: Paginación de los feeds.
 FEED_PAGE_SIZE = 20
 
+#: Fase 2: comentarios, menciones, hashtags, reposts y avisos.
+MAX_COMMENT_BODY_CHARS = 1000
+COMMENT_PAGE_SIZE = 50
+TAG_PAGE_SIZE = 20
+MAX_MENTIONS = 10
+MAX_HASHTAGS = 10
+MAX_TAG_CHARS = 50
+MAX_EXCERPT_CHARS = 140
+MAX_HANDLE_QUERY_CHARS = 20
+HANDLES_AUTOCOMPLETE_LIMIT = 8
+ALERTS_PAGE_SIZE = 30
+MAX_ALERTS_READ_IDS = 1000
+ALERT_RETENTION_SECONDS = 90 * 86400
+ALERT_CLEANUP_INTERVAL_SECONDS = 3600.0
+
+#: Menciones `@handle` y hashtags `#etiqueta` en el texto (Unicode).
+MENTION_RE = re.compile(r"(?<![\w])@([A-Za-z0-9_]{3,20})(?![\w])")
+HASHTAG_RE = re.compile(r"(?<![\w#])#(\w{1,50})(?!\w)")
+TAG_RE = re.compile(r"\w{1,50}")
+
 #: Límite de ritmo por cuenta (en memoria, como `TaskStore.allow_write`).
 POSTS_PER_HOUR = 10
 LIKES_PER_HOUR = 60
+COMMENTS_PER_HOUR = 60
 RATE_WINDOW_SECONDS = 3600.0
 
 #: Denuncias, silencios y moderación.
@@ -107,7 +133,9 @@ CREATE TABLE IF NOT EXISTS social_posts (
     deleted_at    INTEGER,
     like_count    INTEGER NOT NULL DEFAULT 0,
     repost_count  INTEGER NOT NULL DEFAULT 0,
-    comment_count INTEGER NOT NULL DEFAULT 0
+    comment_count INTEGER NOT NULL DEFAULT 0,
+    quote_count   INTEGER NOT NULL DEFAULT 0,
+    mentions      TEXT DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_social_posts_author
     ON social_posts(author, created_at DESC);
@@ -154,9 +182,60 @@ CREATE TABLE IF NOT EXISTS social_follows (
 CREATE INDEX IF NOT EXISTS idx_social_follows_followee
     ON social_follows(followee);
 
+CREATE TABLE IF NOT EXISTS social_comments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id    INTEGER NOT NULL,
+    author     TEXT NOT NULL,
+    body       TEXT NOT NULL DEFAULT '',
+    mentions   TEXT DEFAULT NULL,
+    created_at INTEGER NOT NULL,
+    hidden_at  INTEGER,
+    hidden_by  TEXT,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_social_comments_post
+    ON social_comments(post_id, created_at, id);
+
+CREATE TABLE IF NOT EXISTS social_reposts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id    INTEGER NOT NULL,
+    steam64    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (post_id, steam64)
+);
+CREATE INDEX IF NOT EXISTS idx_social_reposts_steam
+    ON social_reposts(steam64, created_at);
+
+CREATE TABLE IF NOT EXISTS social_hashtags (
+    post_id    INTEGER NOT NULL,
+    tag        TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_social_hashtags_tag
+    ON social_hashtags(tag, created_at DESC, post_id DESC);
+
+CREATE TABLE IF NOT EXISTS social_alerts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    steam64    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    actor      TEXT NOT NULL,
+    post_id    INTEGER,
+    comment_id INTEGER,
+    created_at INTEGER NOT NULL,
+    read_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_social_alerts_recipient
+    ON social_alerts(steam64, read_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_social_alerts_unique
+    ON social_alerts(
+        steam64, kind, actor, COALESCE(post_id, 0), COALESCE(comment_id, 0)
+    );
+
 CREATE TABLE IF NOT EXISTS social_reports (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id     INTEGER NOT NULL,
+    comment_id  INTEGER,
     reporter    TEXT NOT NULL,
     reason      TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
@@ -167,7 +246,8 @@ CREATE TABLE IF NOT EXISTS social_reports (
 CREATE INDEX IF NOT EXISTS idx_social_reports_state
     ON social_reports(resolved_at, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_social_reports_open
-    ON social_reports(post_id, reporter) WHERE resolved_at IS NULL;
+    ON social_reports(post_id, COALESCE(comment_id, 0), reporter)
+    WHERE resolved_at IS NULL;
 """
 
 
@@ -217,10 +297,41 @@ class ReportAlreadyResolved(SocialError):
 
 
 def init_db(db_path: str | Path) -> None:
-    """Crea las tablas de la red social. Idempotente."""
+    """Crea las tablas de la red social. Idempotente.
+
+    En una base de la fase 1 añade (antes de ejecutar `SCHEMA`, para que los
+    índices nuevos puedan crearse) `social_posts.mentions`,
+    `social_posts.quote_count` y `social_reports.comment_id`, y sustituye el
+    índice abierto de denuncias por el que incluye el comentario. Las tablas
+    nuevas las crea `SCHEMA` con `IF NOT EXISTS`. Abrir dos veces no falla.
+    """
     audit.init_db(db_path)
     conn = audit.connect(db_path)
     try:
+        post_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(social_posts)")
+        }
+        if post_columns:
+            if "mentions" not in post_columns:
+                conn.execute(
+                    "ALTER TABLE social_posts ADD COLUMN mentions TEXT DEFAULT NULL"
+                )
+            if "quote_count" not in post_columns:
+                conn.execute(
+                    "ALTER TABLE social_posts ADD COLUMN "
+                    "quote_count INTEGER NOT NULL DEFAULT 0"
+                )
+        report_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(social_reports)")
+        }
+        if report_columns and "comment_id" not in report_columns:
+            conn.execute("ALTER TABLE social_reports ADD COLUMN comment_id INTEGER")
+        old_index = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_social_reports_open'"
+        ).fetchone()
+        if old_index is not None and "comment_id" not in str(old_index["sql"] or ""):
+            conn.execute("DROP INDEX idx_social_reports_open")
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
@@ -461,6 +572,115 @@ def validate_mute_reason(value: Any) -> str:
     return reason
 
 
+def validate_comment_body(value: Any) -> str:
+    """Texto de comentario: 1–1000 caracteres tras `strip`, sin fotos."""
+    if not isinstance(value, str):
+        raise SocialValidationError("el comentario debe ser texto")
+    body = value.strip()
+    if not body:
+        raise SocialValidationError("el comentario está vacío")
+    if len(body) > MAX_COMMENT_BODY_CHARS:
+        raise SocialValidationError(
+            f"el comentario supera {MAX_COMMENT_BODY_CHARS} caracteres"
+        )
+    return body
+
+
+def validate_tag(value: Any) -> str:
+    """Etiqueta de `/api/social/tags/{tag}`: válida y normalizada."""
+    if (
+        not isinstance(value, str)
+        or TAG_RE.fullmatch(value) is None
+        or not any(ch.isalpha() for ch in value)
+    ):
+        raise SocialValidationError("etiqueta inválida")
+    return value.casefold()
+
+
+def _truncate_excerpt(text: str) -> str:
+    """Texto de un aviso: como mucho 140 caracteres, con «…» si se corta."""
+    value = str(text or "")
+    if len(value) <= MAX_EXCERPT_CHARS:
+        return value
+    return value[: MAX_EXCERPT_CHARS - 1] + "…"
+
+
+def extract_hashtags(body: str) -> list[str]:
+    """Hashtags del texto: normalizados con `casefold`, distintos y máx. 10."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in HASHTAG_RE.finditer(str(body or "")):
+        raw = match.group(1)
+        if not any(ch.isalpha() for ch in raw):
+            continue
+        tag = raw.casefold()
+        if tag in seen:
+            continue
+        if len(out) >= MAX_HASHTAGS:
+            break
+        seen.add(tag)
+        out.append(tag)
+    return out
+
+
+def _mention_candidates(body: str) -> list[str]:
+    """Handles escritos en el texto, en orden de aparición y sin repetir."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in MENTION_RE.finditer(str(body or "")):
+        handle = match.group(1).lower()
+        if handle in seen:
+            continue
+        seen.add(handle)
+        out.append(handle)
+    return out
+
+
+def _stored_mentions(raw: Any) -> list[dict[str, str]]:
+    """Lista guardada en la columna `mentions` (JSON) ya saneada."""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        written = str(item.get("written") or "")
+        steam64 = str(item.get("steam64") or "")
+        if written and steam64:
+            out.append({"written": written, "steam64": steam64})
+    return out
+
+
+def _mentions_json(
+    mentions: Sequence[dict[str, str]],
+    profiles: dict[str, dict[str, Any]],
+) -> list[dict[str, str]]:
+    """`mentions` del contrato: handle escrito y perfil actual de cada persona."""
+    out: list[dict[str, str]] = []
+    for item in mentions:
+        written = item["written"]
+        profile = profiles.get(item["steam64"])
+        out.append(
+            {
+                "handle": written,
+                "current_handle": str(profile["handle"]) if profile else written,
+                "display_name": str(profile["display_name"]) if profile else "",
+            }
+        )
+    return out
+
+
+def _escape_like(value: str) -> str:
+    """Escapa `%`, `_` y el propio escape (`!`) para un `LIKE ... ESCAPE '!'`."""
+    return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
 def image_size(data: bytes, mime: str) -> tuple[int | None, int | None]:
     """Anchura y altura leídas de las cabeceras (mejor esfuerzo; `None` si no)."""
     try:
@@ -613,23 +833,47 @@ def _author_json(
 
 
 _REPORT_SELECT = """
-SELECT r.id, r.post_id, r.reporter, r.reason, r.created_at,
+SELECT r.id, r.post_id, r.comment_id, r.reporter, r.reason, r.created_at,
        r.resolved_by, r.resolved_at, r.resolution,
        p.author AS post_author, p.body AS post_body,
        p.created_at AS post_created_at, p.hidden_at AS post_hidden_at,
        p.deleted_at AS post_deleted_at,
-       a.handle AS post_handle, a.display_name AS post_display_name
+       a.handle AS post_handle, a.display_name AS post_display_name,
+       c.id AS comment_row_id, c.author AS comment_author,
+       c.body AS comment_body, c.created_at AS comment_created_at,
+       c.hidden_at AS comment_hidden_at, c.deleted_at AS comment_deleted_at,
+       ca.handle AS comment_handle, ca.display_name AS comment_display_name
 FROM social_reports r
 JOIN social_posts p ON p.id = r.post_id
 LEFT JOIN social_profiles a ON a.steam64 = p.author
+LEFT JOIN social_comments c ON c.id = r.comment_id
+LEFT JOIN social_profiles ca ON ca.steam64 = c.author
 """
 
 
 def _report_json(row: Any) -> dict[str, Any]:
     author = str(row["post_author"])
+    comment_id = None if row["comment_id"] is None else int(row["comment_id"])
+    comment_json = None
+    if comment_id is not None and row["comment_row_id"] is not None:
+        comment_author = str(row["comment_author"])
+        comment_json = {
+            "id": int(row["comment_row_id"]),
+            "author": {
+                "steam64": comment_author,
+                "handle": str(row["comment_handle"] or ""),
+                "display_name": str(row["comment_display_name"] or comment_author),
+            },
+            "body": str(row["comment_body"] or ""),
+            "created_at": int(row["comment_created_at"]),
+            "hidden": row["comment_hidden_at"] is not None,
+            "deleted": row["comment_deleted_at"] is not None,
+        }
     return {
         "id": int(row["id"]),
         "post_id": int(row["post_id"]),
+        "comment_id": comment_id,
+        "kind": "comment" if comment_id is not None else "post",
         "reporter": str(row["reporter"]),
         "reason": str(row["reason"]),
         "created_at": int(row["created_at"]),
@@ -648,6 +892,7 @@ def _report_json(row: Any) -> dict[str, Any]:
             "hidden": row["post_hidden_at"] is not None,
             "deleted": row["post_deleted_at"] is not None,
         },
+        "comment": comment_json,
     }
 
 
@@ -662,6 +907,7 @@ class SocialStore:
         self._lock = threading.Lock()
         self._writes: dict[tuple[str, str], deque[float]] = {}
         self._played_cache: dict[str, tuple[bool, float]] = {}
+        self._alerts_cleanup_at: float | None = None
         init_db(self.db_path)
 
     def _stamp(self, at: float | None = None) -> int:
@@ -688,6 +934,100 @@ class SocialStore:
     def allow_like(self, account: str, now: float | None = None) -> bool:
         """¿Puede dar like o seguir ahora? 60 en total por hora y cuenta."""
         return self._allow("like", account, LIKES_PER_HOUR, now)
+
+    def allow_comment(self, account: str, now: float | None = None) -> bool:
+        """¿Puede comentar ahora? 60 comentarios por hora y cuenta."""
+        return self._allow("comment", account, COMMENTS_PER_HOUR, now)
+
+    # -- avisos ------------------------------------------------------------
+
+    def _maybe_cleanup_alerts(self, conn: Any, moment: float) -> None:
+        """Borra avisos de más de 90 días, como mucho una vez por hora."""
+        with self._lock:
+            last = self._alerts_cleanup_at
+            if last is not None and moment - last < ALERT_CLEANUP_INTERVAL_SECONDS:
+                return
+            self._alerts_cleanup_at = moment
+        conn.execute(
+            "DELETE FROM social_alerts WHERE created_at < ?",
+            (int(moment - ALERT_RETENTION_SECONDS),),
+        )
+
+    def _insert_alert(
+        self,
+        conn: Any,
+        *,
+        steam64: str,
+        kind: str,
+        actor: str,
+        post_id: int | None,
+        comment_id: int | None,
+        moment: int,
+    ) -> None:
+        """Un aviso por suceso y persona; nunca a uno mismo."""
+        target = str(steam64 or "")
+        source = str(actor or "")
+        if not target or target == source:
+            return
+        conn.execute(
+            "INSERT OR IGNORE INTO social_alerts "
+            "(steam64, kind, actor, post_id, comment_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (target, kind, source, post_id, comment_id, int(moment)),
+        )
+
+    # -- menciones y hashtags ----------------------------------------------
+
+    def _resolve_mentions(self, conn: Any, body: str) -> list[dict[str, str]]:
+        """Handles del texto que existen en `social_profiles` (máximo 10)."""
+        candidates = _mention_candidates(body)
+        if not candidates:
+            return []
+        placeholders = ", ".join("?" * len(candidates))
+        rows = conn.execute(
+            f"SELECT steam64, handle FROM social_profiles "
+            f"WHERE handle IN ({placeholders})",
+            tuple(candidates),
+        ).fetchall()
+        by_handle = {str(row["handle"]).lower(): str(row["steam64"]) for row in rows}
+        out: list[dict[str, str]] = []
+        for handle in candidates:
+            steam64 = by_handle.get(handle)
+            if steam64 is None:
+                continue
+            out.append({"written": handle, "steam64": steam64})
+            if len(out) >= MAX_MENTIONS:
+                break
+        return out
+
+    @staticmethod
+    def _store_hashtags(conn: Any, post_id: int, tags: Sequence[str], stamp: int) -> None:
+        for tag in tags:
+            conn.execute(
+                "INSERT OR IGNORE INTO social_hashtags (post_id, tag, created_at) "
+                "VALUES (?, ?, ?)",
+                (int(post_id), str(tag), int(stamp)),
+            )
+
+    @staticmethod
+    def _refresh_comment_count(conn: Any, post_id: int) -> None:
+        conn.execute(
+            "UPDATE social_posts SET comment_count = ("
+            "SELECT COUNT(*) FROM social_comments "
+            "WHERE post_id = ? AND deleted_at IS NULL AND hidden_at IS NULL"
+            ") WHERE id = ?",
+            (int(post_id), int(post_id)),
+        )
+
+    @staticmethod
+    def _refresh_quote_count(conn: Any, post_id: int) -> None:
+        conn.execute(
+            "UPDATE social_posts SET quote_count = ("
+            "SELECT COUNT(*) FROM social_posts "
+            "WHERE quote_of = ? AND deleted_at IS NULL AND hidden_at IS NULL"
+            ") WHERE id = ?",
+            (int(post_id), int(post_id)),
+        )
 
     # -- «ha jugado» y valores por defecto --------------------------------
 
@@ -985,25 +1325,58 @@ class SocialStore:
         rows: Sequence[Any],
         viewer: tuple[str, bool] | None,
         steam_avatars: dict[str, str] | None,
+        *,
+        repost_events: dict[int, tuple[str, int]] | None = None,
     ) -> list[dict[str, Any]]:
         if not rows:
             return []
         post_ids = [int(row["id"]) for row in rows]
-        authors = sorted({str(row["author"]) for row in rows})
-        placeholders = ", ".join("?" * len(authors))
-        author_rows = conn.execute(
-            f"SELECT * FROM social_profiles WHERE steam64 IN ({placeholders})",
-            tuple(authors),
-        ).fetchall()
-        profiles = {str(item["steam64"]): _profile_row(item) for item in author_rows}
+        quote_ids = sorted(
+            {int(row["quote_of"]) for row in rows if row["quote_of"] is not None}
+        )
+        quoted_rows: dict[int, Any] = {}
+        if quote_ids:
+            quote_placeholders = ", ".join("?" * len(quote_ids))
+            for item in conn.execute(
+                f"SELECT * FROM social_posts WHERE id IN ({quote_placeholders})",
+                tuple(quote_ids),
+            ).fetchall():
+                quoted_rows[int(item["id"])] = item
+        mentions_by_post: dict[int, list[dict[str, str]]] = {
+            int(row["id"]): _stored_mentions(row["mentions"]) for row in rows
+        }
+        author_ids = {str(row["author"]) for row in rows}
+        author_ids.update(str(item["author"]) for item in quoted_rows.values())
+        author_ids.update(
+            str(event[0])
+            for event in (repost_events or {}).values()
+            if event and event[0]
+        )
+        author_ids.update(
+            mention["steam64"]
+            for items in mentions_by_post.values()
+            for mention in items
+        )
+        profiles: dict[str, dict[str, Any]] = {}
+        if author_ids:
+            sorted_authors = sorted(author_ids)
+            author_placeholders = ", ".join("?" * len(sorted_authors))
+            author_rows = conn.execute(
+                f"SELECT * FROM social_profiles WHERE steam64 IN ({author_placeholders})",
+                tuple(sorted_authors),
+            ).fetchall()
+            profiles = {
+                str(item["steam64"]): _profile_row(item) for item in author_rows
+            }
 
-        media_placeholders = ", ".join("?" * len(post_ids))
+        all_post_ids = sorted(set(post_ids) | set(quoted_rows))
+        media_placeholders = ", ".join("?" * len(all_post_ids))
         media_rows = conn.execute(
             "SELECT pm.post_id, pm.position, m.id, m.width, m.height, m.alt "
             "FROM social_post_media pm JOIN social_media m ON m.id = pm.media_id "
             f"WHERE pm.post_id IN ({media_placeholders}) "
             "ORDER BY pm.post_id ASC, pm.position ASC",
-            tuple(post_ids),
+            tuple(all_post_ids),
         ).fetchall()
         media_by_post: dict[int, list[dict[str, Any]]] = {}
         for item in media_rows:
@@ -1017,21 +1390,86 @@ class SocialStore:
                 }
             )
 
+        post_placeholders = ", ".join("?" * len(post_ids))
         viewer_account = str(viewer[0]) if viewer is not None else None
         can_moderate = bool(viewer[1]) if viewer is not None else False
         liked: set[int] = set()
+        reposted_by_me: set[int] = set()
         if viewer_account:
             like_rows = conn.execute(
                 f"SELECT post_id FROM social_likes WHERE steam64 = ? "
-                f"AND post_id IN ({media_placeholders})",
+                f"AND post_id IN ({post_placeholders})",
                 (viewer_account, *post_ids),
             ).fetchall()
             liked = {int(item["post_id"]) for item in like_rows}
+            repost_rows = conn.execute(
+                f"SELECT post_id FROM social_reposts WHERE steam64 = ? "
+                f"AND post_id IN ({post_placeholders})",
+                (viewer_account, *post_ids),
+            ).fetchall()
+            reposted_by_me = {int(item["post_id"]) for item in repost_rows}
+
+        hashtags_by_post: dict[int, list[str]] = {}
+        for item in conn.execute(
+            f"SELECT post_id, tag FROM social_hashtags "
+            f"WHERE post_id IN ({post_placeholders}) ORDER BY post_id ASC, tag ASC",
+            tuple(post_ids),
+        ).fetchall():
+            hashtags_by_post.setdefault(int(item["post_id"]), []).append(
+                str(item["tag"])
+            )
 
         out: list[dict[str, Any]] = []
         for row in rows:
             author = str(row["author"])
             post_id = int(row["id"])
+            quote: dict[str, Any] | None = None
+            if row["quote_of"] is not None:
+                quoted_id = int(row["quote_of"])
+                quoted = quoted_rows.get(quoted_id)
+                quote_visible = False
+                if quoted is not None and quoted["deleted_at"] is None:
+                    if quoted["hidden_at"] is None or can_moderate:
+                        quote_visible = True
+                    elif (
+                        viewer_account is not None
+                        and viewer_account == str(quoted["author"])
+                    ):
+                        quote_visible = True
+                if quote_visible and quoted is not None:
+                    quoted_author = str(quoted["author"])
+                    quote = {
+                        "id": quoted_id,
+                        "author": _author_json(
+                            profiles.get(quoted_author), quoted_author, steam_avatars
+                        ),
+                        "body": str(quoted["body"] or ""),
+                        "media": media_by_post.get(quoted_id, []),
+                        "created_at": int(quoted["created_at"]),
+                        "edited_at": (
+                            None
+                            if quoted["edited_at"] is None
+                            else int(quoted["edited_at"])
+                        ),
+                        "quote_of": (
+                            None
+                            if quoted["quote_of"] is None
+                            else int(quoted["quote_of"])
+                        ),
+                        "unavailable": False,
+                    }
+                else:
+                    quote = {"id": quoted_id, "unavailable": True}
+            repost_event = (repost_events or {}).get(post_id)
+            if repost_event is not None:
+                repost_actor = str(repost_event[0])
+                reposted_by = _author_json(
+                    profiles.get(repost_actor), repost_actor, steam_avatars
+                )
+                reposted_at = int(repost_event[1])
+            else:
+                reposted_by = None
+                reposted_at = None
             out.append(
                 {
                     "id": post_id,
@@ -1044,12 +1482,23 @@ class SocialStore:
                     ),
                     "like_count": int(row["like_count"]),
                     "liked_by_me": post_id in liked,
+                    "repost_count": int(row["repost_count"]),
+                    "reposted_by_me": post_id in reposted_by_me,
+                    "quote_count": int(row["quote_count"]),
+                    "comment_count": int(row["comment_count"]),
                     "can_delete": bool(
                         can_moderate
                         or (viewer_account is not None and viewer_account == author)
                     ),
                     "can_moderate": can_moderate,
                     "hidden": row["hidden_at"] is not None,
+                    "quote": quote,
+                    "mentions": _mentions_json(
+                        mentions_by_post.get(post_id, []), profiles
+                    ),
+                    "hashtags": hashtags_by_post.get(post_id, []),
+                    "reposted_by": reposted_by,
+                    "reposted_at": reposted_at,
                 }
             )
         return out
@@ -1117,20 +1566,44 @@ class SocialStore:
         *,
         body: Any,
         media: Any = None,
+        quote_of: int | None = None,
         at: float | None = None,
         viewer: tuple[str, bool] | None = None,
         steam_avatars: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Crea un post con su texto y fotos (valida y decodifica)."""
+        """Crea un post con su texto, fotos, menciones, hashtags y cita opcional."""
         clean_media = _checked_media(media)
         clean_body = validate_body(body, has_media=bool(clean_media))
         stamp = self._stamp(at)
+        quote_rid: int | None = None
+        if quote_of is not None:
+            quote_rid = _record_id(quote_of)
+            if quote_rid is None:
+                raise SocialValidationError("post citado no encontrado")
         conn = audit.connect(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            quote_target = None
+            if quote_rid is not None:
+                quote_target = conn.execute(
+                    "SELECT id, author, deleted_at FROM social_posts WHERE id = ?",
+                    (quote_rid,),
+                ).fetchone()
+                if quote_target is None or quote_target["deleted_at"] is not None:
+                    raise SocialValidationError("post citado no encontrado")
+            mentions = self._resolve_mentions(conn, clean_body)
+            hashtags = extract_hashtags(clean_body)
             cursor = conn.execute(
-                "INSERT INTO social_posts (author, body, created_at) VALUES (?, ?, ?)",
-                (str(author), clean_body, stamp),
+                "INSERT INTO social_posts "
+                "(author, body, quote_of, created_at, mentions) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    str(author),
+                    clean_body,
+                    quote_rid,
+                    stamp,
+                    json.dumps(mentions) if mentions else None,
+                ),
             )
             post_id = int(cursor.lastrowid or 0)
             for position, item in enumerate(clean_media):
@@ -1164,6 +1637,34 @@ class SocialStore:
                     "VALUES (?, ?, ?)",
                     (post_id, media_id, position),
                 )
+            self._store_hashtags(conn, post_id, hashtags, stamp)
+            actor = str(author)
+            alerted: set[str] = set()
+            targets: list[tuple[str, str]] = []
+            if quote_target is not None and quote_rid is not None:
+                quote_author = str(quote_target["author"])
+                alerted.add(quote_author)
+                targets.append((quote_author, "quote"))
+                self._refresh_quote_count(conn, quote_rid)
+            for mention in mentions:
+                target = mention["steam64"]
+                if target == actor or target in alerted:
+                    continue
+                alerted.add(target)
+                targets.append((target, "mention"))
+            targets = [(target, kind) for target, kind in targets if target != actor]
+            if targets:
+                self._maybe_cleanup_alerts(conn, stamp)
+                for target, kind in targets:
+                    self._insert_alert(
+                        conn,
+                        steam64=target,
+                        kind=kind,
+                        actor=actor,
+                        post_id=post_id,
+                        comment_id=None,
+                        moment=stamp,
+                    )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1184,7 +1685,10 @@ class SocialStore:
         viewer: tuple[str, bool] | None = None,
         steam_avatars: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        """Cambia solo el texto de un post vivo; `None` si no existe o borrado."""
+        """Cambia solo el texto de un post vivo; `None` si no existe o borrado.
+
+        Recalcula menciones y hashtags; solo avisa a las menciones nuevas.
+        """
         rid = _record_id(post_id)
         if rid is None:
             return None
@@ -1193,7 +1697,7 @@ class SocialStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id, author, deleted_at, "
+                "SELECT id, author, created_at, deleted_at, quote_of, "
                 "(SELECT COUNT(*) FROM social_post_media pm WHERE pm.post_id = social_posts.id) AS media_count "
                 "FROM social_posts WHERE id = ?",
                 (rid,),
@@ -1202,10 +1706,46 @@ class SocialStore:
                 conn.rollback()
                 return None
             clean_body = validate_body(body, has_media=int(row["media_count"]) > 0)
+            mentions = self._resolve_mentions(conn, clean_body)
+            hashtags = extract_hashtags(clean_body)
             conn.execute(
-                "UPDATE social_posts SET body = ?, edited_at = ? WHERE id = ?",
-                (clean_body, stamp, rid),
+                "UPDATE social_posts SET body = ?, edited_at = ?, mentions = ? "
+                "WHERE id = ?",
+                (
+                    clean_body,
+                    stamp,
+                    json.dumps(mentions) if mentions else None,
+                    rid,
+                ),
             )
+            conn.execute("DELETE FROM social_hashtags WHERE post_id = ?", (rid,))
+            self._store_hashtags(conn, rid, hashtags, int(row["created_at"]))
+            author = str(row["author"])
+            skip_targets: set[str] = {author}
+            if row["quote_of"] is not None:
+                quoted = conn.execute(
+                    "SELECT author FROM social_posts WHERE id = ?",
+                    (int(row["quote_of"]),),
+                ).fetchone()
+                if quoted is not None:
+                    skip_targets.add(str(quoted["author"]))
+            targets = [
+                mention["steam64"]
+                for mention in mentions
+                if mention["steam64"] not in skip_targets
+            ]
+            if targets:
+                self._maybe_cleanup_alerts(conn, stamp)
+                for target in targets:
+                    self._insert_alert(
+                        conn,
+                        steam64=target,
+                        kind="mention",
+                        actor=author,
+                        post_id=rid,
+                        comment_id=None,
+                        moment=stamp,
+                    )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1224,11 +1764,17 @@ class SocialStore:
         conn = audit.connect(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, quote_of FROM social_posts WHERE id = ?",
+                (rid,),
+            ).fetchone()
             cursor = conn.execute(
                 "UPDATE social_posts SET deleted_at = ? "
                 "WHERE id = ? AND deleted_at IS NULL",
                 (stamp, rid),
             )
+            if cursor.rowcount == 1 and row is not None and row["quote_of"] is not None:
+                self._refresh_quote_count(conn, int(row["quote_of"]))
             conn.commit()
             return cursor.rowcount == 1
         except BaseException:
@@ -1248,6 +1794,9 @@ class SocialStore:
         conn = audit.connect(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT quote_of FROM social_posts WHERE id = ?", (rid,)
+            ).fetchone()
             if hidden:
                 cursor = conn.execute(
                     "UPDATE social_posts SET "
@@ -1262,6 +1811,8 @@ class SocialStore:
                     "WHERE id = ? AND deleted_at IS NULL",
                     (rid,),
                 )
+            if cursor.rowcount == 1 and row is not None and row["quote_of"] is not None:
+                self._refresh_quote_count(conn, int(row["quote_of"]))
             conn.commit()
             return cursor.rowcount == 1
         except BaseException:
@@ -1281,6 +1832,100 @@ class SocialStore:
         except ValueError:
             raise SocialValidationError("cursor inválido") from None
 
+    def _event_feed(
+        self,
+        conn: Any,
+        *,
+        post_scope_sql: str,
+        post_scope_params: Sequence[Any],
+        repost_scope_sql: str,
+        repost_scope_params: Sequence[Any],
+        visibility_sql: str,
+        visibility_params: Sequence[Any],
+        position: tuple[float, int] | None,
+        size: int,
+        viewer: tuple[str, bool],
+        steam_avatars: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Página que mezcla posts (tipo 0) y reposts sin cita (tipo 1).
+
+        Ordena por `(at, id*2+tipo)` de más nuevo a más viejo y, si un post
+        llega por varios sucesos, se queda solo con el más nuevo (también
+        entre páginas). El cursor guarda `(at, id*2+tipo)`.
+        """
+        sql = f"""
+            WITH events AS (
+                SELECT p.id AS post_id, p.created_at AS at,
+                       (p.id * 2) AS sort_key,
+                       NULL AS rep_actor, NULL AS rep_at
+                FROM social_posts p
+                WHERE p.deleted_at IS NULL AND ({visibility_sql})
+                  AND ({post_scope_sql})
+                UNION ALL
+                SELECT p.id AS post_id, r.created_at AS at,
+                       (r.id * 2 + 1) AS sort_key,
+                       r.steam64 AS rep_actor, r.created_at AS rep_at
+                FROM social_reposts r
+                JOIN social_posts p ON p.id = r.post_id
+                WHERE p.deleted_at IS NULL AND ({visibility_sql})
+                  AND ({repost_scope_sql})
+            ),
+            ranked AS (
+                SELECT post_id, at, sort_key, rep_actor, rep_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY post_id
+                           ORDER BY at DESC, sort_key DESC
+                       ) AS rn
+                FROM events
+            )
+            SELECT post_id, at, sort_key, rep_actor, rep_at
+            FROM ranked
+            WHERE rn = 1
+        """
+        params: list[Any] = [
+            *visibility_params,
+            *post_scope_params,
+            *visibility_params,
+            *repost_scope_params,
+        ]
+        if position is not None:
+            sql += " AND (at < ? OR (at = ? AND sort_key < ?))"
+            params.extend([position[0], position[0], position[1]])
+        sql += " ORDER BY at DESC, sort_key DESC LIMIT ?"
+        params.append(size + 1)
+        event_rows = conn.execute(sql, tuple(params)).fetchall()
+        more = len(event_rows) > size
+        event_rows = event_rows[:size]
+        if not event_rows:
+            return {"posts": [], "next_cursor": None}
+        post_ids = [int(item["post_id"]) for item in event_rows]
+        placeholders = ", ".join("?" * len(post_ids))
+        rows_by_id = {
+            int(item["id"]): item
+            for item in conn.execute(
+                f"SELECT * FROM social_posts WHERE id IN ({placeholders})",
+                tuple(post_ids),
+            ).fetchall()
+        }
+        rows = [rows_by_id[pid] for pid in post_ids if pid in rows_by_id]
+        repost_events = {
+            int(item["post_id"]): (str(item["rep_actor"]), int(item["rep_at"]))
+            for item in event_rows
+            if item["rep_actor"] is not None
+        }
+        posts = self._posts_json(
+            conn,
+            rows,
+            viewer,
+            steam_avatars,
+            repost_events=repost_events,
+        )
+        next_cursor = None
+        if more and event_rows:
+            last = event_rows[-1]
+            next_cursor = encode_before(float(last["at"]), int(last["sort_key"]))
+        return {"posts": posts, "next_cursor": next_cursor}
+
     def feed(
         self,
         tab: str,
@@ -1290,46 +1935,70 @@ class SocialStore:
         limit: int = FEED_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Página de feed: `following` (sigues + tuyos) o `recent` (todos)."""
+        """Página de feed: `following` (sigues + tuyos, con reposts) o `recent` (todos)."""
         if tab not in ("following", "recent"):
             raise SocialValidationError("tab inválida (following o recent)")
         position = self._parse_cursor(cursor)
         account = str(viewer[0])
         can_moderate = bool(viewer[1])
-        clauses = ["p.deleted_at IS NULL"]
-        params: list[Any] = []
-        if not can_moderate:
-            clauses.append("(p.hidden_at IS NULL OR p.author = ?)")
-            params.append(account)
-        if tab == "following":
-            clauses.append(
-                "(p.author = ? OR p.author IN "
-                "(SELECT followee FROM social_follows WHERE follower = ?))"
-            )
-            params.extend([account, account])
-        if position is not None:
-            at, post_id = position
-            clauses.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
-            params.extend([at, at, post_id])
         size = max(1, int(limit))
         conn = audit.connect(self.db_path)
         try:
-            rows = conn.execute(
-                "SELECT p.* FROM social_posts p WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
-                (*params, size + 1),
-            ).fetchall()
-            more = len(rows) > size
-            rows = rows[:size]
-            posts = self._posts_json(conn, rows, viewer, steam_avatars)
+            if tab == "recent":
+                clauses = ["p.deleted_at IS NULL"]
+                params: list[Any] = []
+                if not can_moderate:
+                    clauses.append("(p.hidden_at IS NULL OR p.author = ?)")
+                    params.append(account)
+                if position is not None:
+                    at, post_id = position
+                    clauses.append(
+                        "(p.created_at < ? OR (p.created_at = ? AND p.id < ?))"
+                    )
+                    params.extend([at, at, post_id])
+                rows = conn.execute(
+                    "SELECT p.* FROM social_posts p WHERE "
+                    + " AND ".join(clauses)
+                    + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+                    (*params, size + 1),
+                ).fetchall()
+                more = len(rows) > size
+                rows = rows[:size]
+                posts = self._posts_json(conn, rows, viewer, steam_avatars)
+                next_cursor = None
+                if more and rows:
+                    last = rows[-1]
+                    next_cursor = encode_before(
+                        float(last["created_at"]), int(last["id"])
+                    )
+                return {"posts": posts, "next_cursor": next_cursor}
+            if can_moderate:
+                visibility_sql = "1 = 1"
+                visibility_params: list[Any] = []
+            else:
+                visibility_sql = "p.hidden_at IS NULL OR p.author = ?"
+                visibility_params = [account]
+            return self._event_feed(
+                conn,
+                post_scope_sql=(
+                    "p.author = ? OR p.author IN "
+                    "(SELECT followee FROM social_follows WHERE follower = ?)"
+                ),
+                post_scope_params=[account, account],
+                repost_scope_sql=(
+                    "r.steam64 = ? OR r.steam64 IN "
+                    "(SELECT followee FROM social_follows WHERE follower = ?)"
+                ),
+                repost_scope_params=[account, account],
+                visibility_sql=visibility_sql,
+                visibility_params=visibility_params,
+                position=position,
+                size=size,
+                viewer=viewer,
+                steam_avatars=steam_avatars,
+            )
         finally:
             conn.close()
-        next_cursor = None
-        if more and rows:
-            last = rows[-1]
-            next_cursor = encode_before(float(last["created_at"]), int(last["id"]))
-        return {"posts": posts, "next_cursor": next_cursor}
 
     def author_posts(
         self,
@@ -1340,37 +2009,34 @@ class SocialStore:
         limit: int = FEED_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Posts visibles de un autor, del más nuevo al más viejo, por cursor."""
+        """Posts y reposts visibles de un autor, del más nuevo al más viejo."""
         position = self._parse_cursor(cursor)
         account = str(viewer[0])
         can_moderate = bool(viewer[1])
-        clauses = ["p.author = ?", "p.deleted_at IS NULL"]
-        params: list[Any] = [str(author)]
-        if not can_moderate and account != str(author):
-            clauses.append("p.hidden_at IS NULL")
-        if position is not None:
-            at, post_id = position
-            clauses.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
-            params.extend([at, at, post_id])
         size = max(1, int(limit))
+        if can_moderate or account == str(author):
+            visibility_sql = "1 = 1"
+            visibility_params: list[Any] = []
+        else:
+            visibility_sql = "p.hidden_at IS NULL"
+            visibility_params = []
         conn = audit.connect(self.db_path)
         try:
-            rows = conn.execute(
-                "SELECT p.* FROM social_posts p WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
-                (*params, size + 1),
-            ).fetchall()
-            more = len(rows) > size
-            rows = rows[:size]
-            posts = self._posts_json(conn, rows, viewer, steam_avatars)
+            return self._event_feed(
+                conn,
+                post_scope_sql="p.author = ?",
+                post_scope_params=[str(author)],
+                repost_scope_sql="r.steam64 = ?",
+                repost_scope_params=[str(author)],
+                visibility_sql=visibility_sql,
+                visibility_params=visibility_params,
+                position=position,
+                size=size,
+                viewer=viewer,
+                steam_avatars=steam_avatars,
+            )
         finally:
             conn.close()
-        next_cursor = None
-        if more and rows:
-            last = rows[-1]
-            next_cursor = encode_before(float(last["created_at"]), int(last["id"]))
-        return {"posts": posts, "next_cursor": next_cursor}
 
     # -- likes y follows --------------------------------------------------
 
@@ -1422,7 +2088,7 @@ class SocialStore:
     def set_follow(
         self, follower: str, followee: str, following: bool, at: float | None = None
     ) -> dict[str, Any]:
-        """Sigue o deja de seguir de forma idempotente."""
+        """Sigue o deja de seguir de forma idempotente; avisa al seguido."""
         stamp = self._stamp(at)
         conn = audit.connect(self.db_path)
         try:
@@ -1432,6 +2098,16 @@ class SocialStore:
                     "INSERT OR IGNORE INTO social_follows (follower, followee, created_at) "
                     "VALUES (?, ?, ?)",
                     (str(follower), str(followee), stamp),
+                )
+                self._maybe_cleanup_alerts(conn, stamp)
+                self._insert_alert(
+                    conn,
+                    steam64=str(followee),
+                    kind="follow",
+                    actor=str(follower),
+                    post_id=None,
+                    comment_id=None,
+                    moment=stamp,
                 )
             else:
                 conn.execute(
@@ -1449,6 +2125,714 @@ class SocialStore:
         finally:
             conn.close()
         return {"following": bool(following), "followers": int(row["total"] or 0)}
+
+    def set_repost(
+        self, post_id: int, account: str, reposted: bool, at: float | None = None
+    ) -> dict[str, Any] | None:
+        """Comparte o deja de compartir sin cita; idempotente y con aviso."""
+        rid = _record_id(post_id)
+        if rid is None:
+            return None
+        stamp = self._stamp(at)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            post = conn.execute(
+                "SELECT id, author, deleted_at FROM social_posts WHERE id = ?",
+                (rid,),
+            ).fetchone()
+            if post is None or post["deleted_at"] is not None:
+                conn.rollback()
+                return None
+            changed = False
+            if reposted:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO social_reposts "
+                    "(post_id, steam64, created_at) VALUES (?, ?, ?)",
+                    (rid, str(account), stamp),
+                )
+                changed = cursor.rowcount == 1
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM social_reposts WHERE post_id = ? AND steam64 = ?",
+                    (rid, str(account)),
+                )
+                changed = cursor.rowcount == 1
+            if changed:
+                conn.execute(
+                    "UPDATE social_posts SET repost_count = ("
+                    "SELECT COUNT(*) FROM social_reposts WHERE post_id = ?"
+                    ") WHERE id = ?",
+                    (rid, rid),
+                )
+            if reposted:
+                self._maybe_cleanup_alerts(conn, stamp)
+                self._insert_alert(
+                    conn,
+                    steam64=str(post["author"]),
+                    kind="repost",
+                    actor=str(account),
+                    post_id=rid,
+                    comment_id=None,
+                    moment=stamp,
+                )
+            row = conn.execute(
+                "SELECT repost_count FROM social_posts WHERE id = ?", (rid,)
+            ).fetchone()
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {"reposted": bool(reposted), "repost_count": int(row["repost_count"])}
+
+    # -- comentarios ------------------------------------------------------
+
+    @staticmethod
+    def _visible_post_row(
+        conn: Any, post_id: int, viewer: tuple[str, bool] | None
+    ) -> Any:
+        """Fila del post si `viewer` puede verlo (ni borrado ni oculto a sus ojos)."""
+        row = conn.execute(
+            "SELECT * FROM social_posts WHERE id = ?", (int(post_id),)
+        ).fetchone()
+        if row is None or row["deleted_at"] is not None:
+            return None
+        if row["hidden_at"] is not None:
+            viewer_account = str(viewer[0]) if viewer is not None else None
+            can_moderate = bool(viewer[1]) if viewer is not None else False
+            if not can_moderate and viewer_account != str(row["author"]):
+                return None
+        return row
+
+    @staticmethod
+    def _comment_is_visible(row: Any, viewer: tuple[str, bool] | None) -> bool:
+        if row["deleted_at"] is not None:
+            return False
+        if row["hidden_at"] is not None:
+            viewer_account = str(viewer[0]) if viewer is not None else None
+            can_moderate = bool(viewer[1]) if viewer is not None else False
+            if not can_moderate and viewer_account != str(row["author"]):
+                return False
+        return True
+
+    def _comments_json(
+        self,
+        conn: Any,
+        rows: Sequence[Any],
+        viewer: tuple[str, bool] | None,
+        steam_avatars: dict[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        mentions_by_comment = {
+            int(row["id"]): _stored_mentions(row["mentions"]) for row in rows
+        }
+        profile_ids = {str(row["author"]) for row in rows}
+        profile_ids.update(
+            mention["steam64"]
+            for items in mentions_by_comment.values()
+            for mention in items
+        )
+        profiles: dict[str, dict[str, Any]] = {}
+        if profile_ids:
+            sorted_ids = sorted(profile_ids)
+            placeholders = ", ".join("?" * len(sorted_ids))
+            for item in conn.execute(
+                f"SELECT * FROM social_profiles WHERE steam64 IN ({placeholders})",
+                tuple(sorted_ids),
+            ).fetchall():
+                profiles[str(item["steam64"])] = _profile_row(item)
+        viewer_account = str(viewer[0]) if viewer is not None else None
+        can_moderate = bool(viewer[1]) if viewer is not None else False
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            comment_id = int(row["id"])
+            author = str(row["author"])
+            out.append(
+                {
+                    "id": comment_id,
+                    "post_id": int(row["post_id"]),
+                    "author": _author_json(
+                        profiles.get(author), author, steam_avatars
+                    ),
+                    "body": str(row["body"] or ""),
+                    "mentions": _mentions_json(
+                        mentions_by_comment.get(comment_id, []), profiles
+                    ),
+                    "created_at": int(row["created_at"]),
+                    "can_delete": bool(
+                        can_moderate
+                        or (viewer_account is not None and viewer_account == author)
+                    ),
+                    "can_moderate": can_moderate,
+                    "hidden": row["hidden_at"] is not None,
+                }
+            )
+        return out
+
+    def list_comments(
+        self,
+        post_id: int,
+        viewer: tuple[str, bool] | None,
+        *,
+        cursor: str | None = None,
+        limit: int = COMMENT_PAGE_SIZE,
+        steam_avatars: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Comentarios visibles de un post, del más viejo al más nuevo.
+
+        `None` si el post no existe o no lo ve quien mira.
+        """
+        rid = _record_id(post_id)
+        if rid is None:
+            return None
+        conn = audit.connect(self.db_path)
+        try:
+            if self._visible_post_row(conn, rid, viewer) is None:
+                return None
+            position = self._parse_cursor(cursor)
+            viewer_account = str(viewer[0]) if viewer is not None else None
+            can_moderate = bool(viewer[1]) if viewer is not None else False
+            clauses = ["c.post_id = ?", "c.deleted_at IS NULL"]
+            params: list[Any] = [rid]
+            if not can_moderate:
+                if viewer_account is not None:
+                    clauses.append("(c.hidden_at IS NULL OR c.author = ?)")
+                    params.append(viewer_account)
+                else:
+                    clauses.append("c.hidden_at IS NULL")
+            if position is not None:
+                at, comment_id = position
+                clauses.append(
+                    "(c.created_at > ? OR (c.created_at = ? AND c.id > ?))"
+                )
+                params.extend([at, at, comment_id])
+            size = max(1, int(limit))
+            rows = conn.execute(
+                "SELECT c.* FROM social_comments c WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY c.created_at ASC, c.id ASC LIMIT ?",
+                (*params, size + 1),
+            ).fetchall()
+            more = len(rows) > size
+            rows = rows[:size]
+            comments = self._comments_json(conn, rows, viewer, steam_avatars)
+        finally:
+            conn.close()
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = encode_before(
+                float(last["created_at"]), int(last["id"])
+            )
+        return {"comments": comments, "next_cursor": next_cursor}
+
+    def get_comment(
+        self,
+        comment_id: int,
+        viewer: tuple[str, bool] | None,
+        *,
+        steam_avatars: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Comentario visible para `viewer` (incluye la visibilidad del post)."""
+        cid = _record_id(comment_id)
+        if cid is None:
+            return None
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM social_comments WHERE id = ?", (cid,)
+            ).fetchone()
+            if row is None:
+                return None
+            if self._visible_post_row(conn, int(row["post_id"]), viewer) is None:
+                return None
+            if not self._comment_is_visible(row, viewer):
+                return None
+            return self._comments_json(conn, [row], viewer, steam_avatars)[0]
+        finally:
+            conn.close()
+
+    def comment_row(self, comment_id: int) -> dict[str, Any] | None:
+        """Fila mínima del comentario para autorizar escrituras."""
+        cid = _record_id(comment_id)
+        if cid is None:
+            return None
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT c.id, c.post_id, c.author, c.created_at, c.hidden_at, "
+                "c.hidden_by, c.deleted_at, p.deleted_at AS post_deleted_at, "
+                "p.hidden_at AS post_hidden_at, p.author AS post_author "
+                "FROM social_comments c "
+                "LEFT JOIN social_posts p ON p.id = c.post_id WHERE c.id = ?",
+                (cid,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "post_id": int(row["post_id"]),
+            "author": str(row["author"]),
+            "created_at": int(row["created_at"]),
+            "hidden_at": (
+                None if row["hidden_at"] is None else int(row["hidden_at"])
+            ),
+            "hidden_by": (
+                None if row["hidden_by"] is None else str(row["hidden_by"])
+            ),
+            "deleted_at": (
+                None if row["deleted_at"] is None else int(row["deleted_at"])
+            ),
+            "post_deleted_at": (
+                None
+                if row["post_deleted_at"] is None
+                else int(row["post_deleted_at"])
+            ),
+            "post_hidden_at": (
+                None
+                if row["post_hidden_at"] is None
+                else int(row["post_hidden_at"])
+            ),
+            "post_author": (
+                None if row["post_author"] is None else str(row["post_author"])
+            ),
+        }
+
+    def create_comment(
+        self,
+        post_id: int,
+        author: str,
+        *,
+        body: Any,
+        at: float | None = None,
+        viewer: tuple[str, bool] | None = None,
+        steam_avatars: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Crea un comentario y avisa al autor del post y a las menciones."""
+        rid = _record_id(post_id)
+        if rid is None:
+            return None
+        clean_body = validate_comment_body(body)
+        stamp = self._stamp(at)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            post = conn.execute(
+                "SELECT id, author, deleted_at FROM social_posts WHERE id = ?",
+                (rid,),
+            ).fetchone()
+            if post is None or post["deleted_at"] is not None:
+                conn.rollback()
+                return None
+            mentions = self._resolve_mentions(conn, clean_body)
+            cursor = conn.execute(
+                "INSERT INTO social_comments "
+                "(post_id, author, body, mentions, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    rid,
+                    str(author),
+                    clean_body,
+                    json.dumps(mentions) if mentions else None,
+                    stamp,
+                ),
+            )
+            comment_id = int(cursor.lastrowid or 0)
+            self._refresh_comment_count(conn, rid)
+            actor = str(author)
+            post_author = str(post["author"])
+            targets: list[tuple[str, str]] = []
+            alerted: set[str] = {actor}
+            if post_author != actor:
+                alerted.add(post_author)
+                targets.append((post_author, "comment"))
+            for mention in mentions:
+                target = mention["steam64"]
+                if target in alerted:
+                    continue
+                alerted.add(target)
+                targets.append((target, "mention"))
+            if targets:
+                self._maybe_cleanup_alerts(conn, stamp)
+                for target, kind in targets:
+                    self._insert_alert(
+                        conn,
+                        steam64=target,
+                        kind=kind,
+                        actor=actor,
+                        post_id=rid,
+                        comment_id=comment_id,
+                        moment=stamp,
+                    )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        look = viewer if viewer is not None else (str(author), False)
+        return self.get_comment(comment_id, look, steam_avatars=steam_avatars)
+
+    def delete_comment(self, comment_id: int, at: float | None = None) -> bool:
+        """Borrado lógico de un comentario; ajusta `comment_count`."""
+        cid = _record_id(comment_id)
+        if cid is None:
+            return False
+        stamp = self._stamp(at)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT c.id, c.post_id FROM social_comments c "
+                "JOIN social_posts p ON p.id = c.post_id "
+                "WHERE c.id = ? AND c.deleted_at IS NULL "
+                "AND p.deleted_at IS NULL",
+                (cid,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            conn.execute(
+                "UPDATE social_comments SET deleted_at = ? WHERE id = ?",
+                (stamp, cid),
+            )
+            self._refresh_comment_count(conn, int(row["post_id"]))
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def set_comment_hidden(
+        self,
+        comment_id: int,
+        moderator: str,
+        hidden: bool,
+        at: float | None = None,
+    ) -> bool:
+        """Oculta o vuelve a mostrar un comentario vivo; ajusta `comment_count`."""
+        cid = _record_id(comment_id)
+        if cid is None:
+            return False
+        stamp = self._stamp(at)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT c.id, c.post_id FROM social_comments c "
+                "JOIN social_posts p ON p.id = c.post_id "
+                "WHERE c.id = ? AND c.deleted_at IS NULL "
+                "AND p.deleted_at IS NULL",
+                (cid,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            if hidden:
+                conn.execute(
+                    "UPDATE social_comments SET "
+                    "hidden_by = CASE WHEN hidden_at IS NULL THEN ? ELSE hidden_by END, "
+                    "hidden_at = COALESCE(hidden_at, ?) WHERE id = ?",
+                    (str(moderator), stamp, cid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE social_comments SET hidden_at = NULL, hidden_by = NULL "
+                    "WHERE id = ?",
+                    (cid,),
+                )
+            self._refresh_comment_count(conn, int(row["post_id"]))
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # -- hashtags ---------------------------------------------------------
+
+    def tag_posts(
+        self,
+        tag: str,
+        viewer: tuple[str, bool],
+        *,
+        cursor: str | None = None,
+        limit: int = TAG_PAGE_SIZE,
+        steam_avatars: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Posts visibles con una etiqueta, del más nuevo al más viejo."""
+        normalized = validate_tag(tag)
+        position = self._parse_cursor(cursor)
+        account = str(viewer[0])
+        can_moderate = bool(viewer[1])
+        clauses = ["h.tag = ?", "p.deleted_at IS NULL"]
+        params: list[Any] = [normalized]
+        if not can_moderate:
+            clauses.append("(p.hidden_at IS NULL OR p.author = ?)")
+            params.append(account)
+        if position is not None:
+            at, post_id = position
+            clauses.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
+            params.extend([at, at, post_id])
+        size = max(1, int(limit))
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT p.* FROM social_hashtags h "
+                "JOIN social_posts p ON p.id = h.post_id WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+                (*params, size + 1),
+            ).fetchall()
+            more = len(rows) > size
+            rows = rows[:size]
+            posts = self._posts_json(conn, rows, viewer, steam_avatars)
+        finally:
+            conn.close()
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = encode_before(float(last["created_at"]), int(last["id"]))
+        return {"tag": normalized, "posts": posts, "next_cursor": next_cursor}
+
+    # -- avisos -----------------------------------------------------------
+
+    @staticmethod
+    def _alert_visibility(account: str, can_moderate: bool) -> tuple[str, list[Any]]:
+        """Condición SQL: el aviso no apunta a post/comentario borrado u oculto."""
+        moderator = 1 if can_moderate else 0
+        clause = (
+            "("
+            "a.post_id IS NULL OR ("
+            "p.id IS NOT NULL AND p.deleted_at IS NULL "
+            "AND (p.hidden_at IS NULL OR p.author = ? OR ? = 1)"
+            ")"
+            ") AND ("
+            "a.comment_id IS NULL OR ("
+            "c.id IS NOT NULL AND c.deleted_at IS NULL "
+            "AND (c.hidden_at IS NULL OR c.author = ? OR ? = 1)"
+            ")"
+            ")"
+        )
+        return clause, [account, moderator, account, moderator]
+
+    def _unread_count(self, conn: Any, account: str, can_moderate: bool) -> int:
+        clause, params = self._alert_visibility(account, can_moderate)
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM social_alerts a "
+            "LEFT JOIN social_posts p ON p.id = a.post_id "
+            "LEFT JOIN social_comments c ON c.id = a.comment_id "
+            f"WHERE a.steam64 = ? AND a.read_at IS NULL AND {clause}",
+            (account, *params),
+        ).fetchone()
+        return int(row["total"] or 0)
+
+    def unread_alerts(self, viewer: tuple[str, bool]) -> int:
+        """Número de avisos sin leer y visibles de quien mira."""
+        account = str(viewer[0])
+        can_moderate = bool(viewer[1])
+        conn = audit.connect(self.db_path)
+        try:
+            return self._unread_count(conn, account, can_moderate)
+        finally:
+            conn.close()
+
+    def alerts(
+        self,
+        viewer: tuple[str, bool],
+        *,
+        cursor: str | None = None,
+        limit: int = ALERTS_PAGE_SIZE,
+        steam_avatars: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Avisos visibles de quien mira, del más nuevo al más viejo."""
+        account = str(viewer[0])
+        can_moderate = bool(viewer[1])
+        position = self._parse_cursor(cursor)
+        clause, clause_params = self._alert_visibility(account, can_moderate)
+        clauses = ["a.steam64 = ?", clause]
+        params: list[Any] = [account, *clause_params]
+        if position is not None:
+            at, alert_id = position
+            clauses.append(
+                "(a.created_at < ? OR (a.created_at = ? AND a.id < ?))"
+            )
+            params.extend([at, at, alert_id])
+        size = max(1, int(limit))
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT a.*, p.body AS post_body, c.body AS comment_body "
+                "FROM social_alerts a "
+                "LEFT JOIN social_posts p ON p.id = a.post_id "
+                "LEFT JOIN social_comments c ON c.id = a.comment_id "
+                "WHERE " + " AND ".join(clauses) + " "
+                "ORDER BY a.created_at DESC, a.id DESC LIMIT ?",
+                (*params, size + 1),
+            ).fetchall()
+            more = len(rows) > size
+            rows = rows[:size]
+            unread = self._unread_count(conn, account, can_moderate)
+            actor_ids = sorted({str(row["actor"]) for row in rows})
+            profiles: dict[str, dict[str, Any]] = {}
+            if actor_ids:
+                placeholders = ", ".join("?" * len(actor_ids))
+                for item in conn.execute(
+                    f"SELECT * FROM social_profiles WHERE steam64 IN ({placeholders})",
+                    tuple(actor_ids),
+                ).fetchall():
+                    profiles[str(item["steam64"])] = _profile_row(item)
+        finally:
+            conn.close()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            kind = str(row["kind"])
+            if kind == "follow":
+                excerpt = ""
+            elif row["comment_id"] is not None:
+                excerpt = _truncate_excerpt(str(row["comment_body"] or ""))
+            else:
+                excerpt = _truncate_excerpt(str(row["post_body"] or ""))
+            actor = str(row["actor"])
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "kind": kind,
+                    "actor": _author_json(
+                        profiles.get(actor), actor, steam_avatars
+                    ),
+                    "post_id": (
+                        None if row["post_id"] is None else int(row["post_id"])
+                    ),
+                    "comment_id": (
+                        None
+                        if row["comment_id"] is None
+                        else int(row["comment_id"])
+                    ),
+                    "excerpt": excerpt,
+                    "created_at": int(row["created_at"]),
+                    "read": row["read_at"] is not None,
+                }
+            )
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = encode_before(
+                float(last["created_at"]), int(last["id"])
+            )
+        return {"items": items, "unread": unread, "next_cursor": next_cursor}
+
+    def mark_alerts_read(
+        self,
+        viewer: tuple[str, bool],
+        *,
+        ids: Any = None,
+        all_alerts: bool = False,
+        at: float | None = None,
+    ) -> int:
+        """Marca avisos propios como leídos; devuelve los que quedan sin leer."""
+        account = str(viewer[0])
+        can_moderate = bool(viewer[1])
+        stamp = self._stamp(at)
+        clean_ids: list[int] = []
+        if not all_alerts:
+            if not isinstance(ids, list):
+                raise SocialValidationError("ids debe ser una lista")
+            for item in ids:
+                if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                    raise SocialValidationError("ids inválidos")
+                clean_ids.append(item)
+        conn = audit.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if all_alerts:
+                conn.execute(
+                    "UPDATE social_alerts SET read_at = ? "
+                    "WHERE steam64 = ? AND read_at IS NULL",
+                    (stamp, account),
+                )
+            elif clean_ids:
+                placeholders = ", ".join("?" * len(clean_ids))
+                conn.execute(
+                    f"UPDATE social_alerts SET read_at = ? "
+                    f"WHERE steam64 = ? AND read_at IS NULL "
+                    f"AND id IN ({placeholders})",
+                    (stamp, account, *clean_ids),
+                )
+            unread = self._unread_count(conn, account, can_moderate)
+            conn.commit()
+            return unread
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # -- autocompletado de menciones --------------------------------------
+
+    def search_handles(
+        self,
+        q: Any,
+        *,
+        steam_avatars: dict[str, str] | None = None,
+        limit: int = HANDLES_AUTOCOMPLETE_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """Hasta 8 perfiles: handles que empiezan por `q` y luego nombres."""
+        if q is None:
+            raw = ""
+        elif not isinstance(q, str):
+            raise SocialValidationError("q debe ser texto")
+        else:
+            raw = q.strip()
+        if raw.startswith("@"):
+            raw = raw[1:]
+        if not raw:
+            return []
+        if len(raw) > MAX_HANDLE_QUERY_CHARS:
+            raise SocialValidationError(
+                f"q supera {MAX_HANDLE_QUERY_CHARS} caracteres"
+            )
+        escaped = _escape_like(raw.lower())
+        prefix = escaped + "%"
+        contains = "%" + escaped + "%"
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT *, CASE WHEN handle LIKE ? ESCAPE '!' THEN 0 ELSE 1 END "
+                "AS match_rank FROM social_profiles "
+                "WHERE handle LIKE ? ESCAPE '!' "
+                "OR display_name LIKE ? ESCAPE '!' "
+                "ORDER BY match_rank ASC, "
+                "CASE WHEN handle LIKE ? ESCAPE '!' THEN handle ELSE display_name END "
+                "COLLATE NOCASE ASC, handle COLLATE NOCASE ASC, steam64 ASC "
+                "LIMIT ?",
+                (prefix, prefix, contains, prefix, max(1, int(limit))),
+            ).fetchall()
+        finally:
+            conn.close()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            profile = _profile_row(row)
+            author = _author_json(profile, profile["steam64"], steam_avatars)
+            out.append(
+                {
+                    "handle": author["handle"],
+                    "display_name": author["display_name"],
+                    "avatar_url": author["avatar_url"],
+                    "steam_avatar_url": author["steam_avatar_url"],
+                }
+            )
+        return out
 
     # -- fotos ------------------------------------------------------------
 
@@ -1495,32 +2879,54 @@ class SocialStore:
     # -- denuncias y moderación -------------------------------------------
 
     def create_report(
-        self, post_id: int, reporter: str, reason: Any, at: float | None = None
+        self,
+        post_id: int,
+        reporter: str,
+        reason: Any,
+        at: float | None = None,
+        *,
+        comment_id: int | None = None,
     ) -> dict[str, Any]:
-        """Abre una denuncia; una sola abierta por persona y post."""
+        """Abre una denuncia; una sola abierta por persona y objetivo.
+
+        En las de comentario, `post_id` es el post del comentario y
+        `comment_id` el comentario denunciado.
+        """
         rid = _record_id(post_id)
         if rid is None:
             raise SocialValidationError("post no encontrado")
+        cid: int | None = None
+        if comment_id is not None:
+            cid = _record_id(comment_id)
+            if cid is None:
+                raise SocialValidationError("comentario no encontrado")
         clean_reason = validate_report_reason(reason)
         stamp = self._stamp(at)
+        duplicate_message = (
+            "ya has denunciado este comentario"
+            if cid is not None
+            else "ya has denunciado este post"
+        )
         conn = audit.connect(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT 1 FROM social_reports "
-                "WHERE post_id = ? AND reporter = ? AND resolved_at IS NULL",
-                (rid, str(reporter)),
+                "WHERE post_id = ? AND COALESCE(comment_id, 0) = ? "
+                "AND reporter = ? AND resolved_at IS NULL",
+                (rid, cid or 0, str(reporter)),
             ).fetchone()
             if existing is not None:
-                raise ReportExists("ya has denunciado este post")
+                raise ReportExists(duplicate_message)
             try:
                 cursor = conn.execute(
                     "INSERT INTO social_reports "
-                    "(post_id, reporter, reason, created_at) VALUES (?, ?, ?, ?)",
-                    (rid, str(reporter), clean_reason, stamp),
+                    "(post_id, comment_id, reporter, reason, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (rid, cid, str(reporter), clean_reason, stamp),
                 )
             except sqlite3.IntegrityError:
-                raise ReportExists("ya has denunciado este post") from None
+                raise ReportExists(duplicate_message) from None
             report_id = int(cursor.lastrowid or 0)
             conn.commit()
         except BaseException:

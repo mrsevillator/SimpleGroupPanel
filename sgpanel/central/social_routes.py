@@ -33,6 +33,8 @@ from ..deps import (
 )
 from ..routes.orders import actor_text
 from .social import (
+    MAX_ALERTS_READ_IDS,
+    MAX_RECORD_ID,
     SocialError,
     SocialStore,
     SocialValidationError,
@@ -40,6 +42,7 @@ from .social import (
     profile_json as _profile_json_contract,
     validate_avatar,
     validate_body,
+    validate_comment_body,
 )
 
 router = APIRouter()
@@ -397,7 +400,7 @@ async def api_social_post_create(
     request: Request,
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Publica un post de texto con hasta 6 fotos."""
+    """Publica un post de texto con hasta 6 fotos y cita opcional (`quote_of`)."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
@@ -409,22 +412,39 @@ async def api_social_post_create(
         clean_body = validate_body(body.get("body"), has_media=bool(clean_media))
     except SocialError as exc:
         raise _social_error(exc) from None
+    quote_of = body.get("quote_of")
+    quote_rid: int | None = None
+    if quote_of is not None:
+        if isinstance(quote_of, bool) or not isinstance(quote_of, int) or quote_of < 1:
+            raise HTTPException(422, "quote_of inválido")
+        target = store.get_post(
+            quote_of,
+            _viewer(principal),
+            steam_avatars=_steam_avatars(_central(request)),
+        )
+        if target is None:
+            raise HTTPException(404, "post citado no encontrado")
+        quote_rid = quote_of
     if not store.allow_post(account, moment):
         raise HTTPException(429, "demasiados posts (máximo 10 por hora)")
     post = store.create_post(
         account,
         body=clean_body,
         media=clean_media,
+        quote_of=quote_rid,
         at=moment,
         viewer=_viewer(principal),
         steam_avatars=_steam_avatars(_central(request)),
     )
+    detail = f"post_id={post['id']} media={len(post['media'])}"
+    if quote_rid is not None:
+        detail += f" quote_of={quote_rid}"
     _audit(
         request,
         principal,
         "social_post_create",
         target=str(post["id"]),
-        detail=f"post_id={post['id']} media={len(post['media'])}",
+        detail=detail,
         moment=moment,
     )
     return JSONResponse(post, status_code=201)
@@ -603,23 +623,60 @@ async def api_social_report(
     request: Request,
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Denuncia un post; una sola denuncia abierta por persona y post."""
+    """Denuncia un post o un comentario; una abierta por persona y objetivo."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
     _require_participant(request, principal, moment, "denunciar")
     post_id = body.get("post_id")
-    if isinstance(post_id, bool) or not isinstance(post_id, int):
-        raise HTTPException(422, "post_id inválido")
+    comment_id = body.get("comment_id")
+    has_post = post_id is not None
+    has_comment = comment_id is not None
+    if has_post == has_comment:
+        raise HTTPException(422, "indica post_id o comment_id (solo uno)")
     store = _store(request)
-    post = store.get_post(
-        post_id, _viewer(principal), steam_avatars=_steam_avatars(_central(request))
+    account = _account(principal)
+    if has_post:
+        if isinstance(post_id, bool) or not isinstance(post_id, int):
+            raise HTTPException(422, "post_id inválido")
+        post = store.get_post(
+            post_id,
+            _viewer(principal),
+            steam_avatars=_steam_avatars(_central(request)),
+        )
+        if post is None:
+            raise HTTPException(404, "post no encontrado")
+        try:
+            report = store.create_report(
+                post_id, account, body.get("reason"), at=moment
+            )
+        except SocialError as exc:
+            raise _social_error(exc) from None
+        _audit(
+            request,
+            principal,
+            "social_report",
+            target=str(post_id),
+            detail=f"report_id={report['id']} post_id={post_id}",
+            moment=moment,
+        )
+        return JSONResponse(report, status_code=201)
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int):
+        raise HTTPException(422, "comment_id inválido")
+    comment = store.get_comment(
+        comment_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
     )
-    if post is None:
-        raise HTTPException(404, "post no encontrado")
+    if comment is None:
+        raise HTTPException(404, "comentario no encontrado")
     try:
         report = store.create_report(
-            post_id, _account(principal), body.get("reason"), at=moment
+            comment["post_id"],
+            account,
+            body.get("reason"),
+            at=moment,
+            comment_id=comment_id,
         )
     except SocialError as exc:
         raise _social_error(exc) from None
@@ -627,8 +684,11 @@ async def api_social_report(
         request,
         principal,
         "social_report",
-        target=str(post_id),
-        detail=f"report_id={report['id']} post_id={post_id}",
+        target=str(comment_id),
+        detail=(
+            f"report_id={report['id']} post_id={report['post_id']} "
+            f"comment_id={comment_id}"
+        ),
         moment=moment,
     )
     return JSONResponse(report, status_code=201)
@@ -783,3 +843,360 @@ async def api_social_unmute(
         moment=moment,
     )
     return JSONResponse(_profile_payload(request, row, _account(principal)))
+
+
+# -- comentarios (fase 2) -----------------------------------------------------
+
+
+@router.get("/api/social/posts/{post_id}/comments")
+async def api_social_comments_list(
+    post_id: int,
+    request: Request,
+    cursor: str | None = Query(None),
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Comentarios visibles de un post, del más viejo al más nuevo (50 por página)."""
+    try:
+        page = _store(request).list_comments(
+            post_id,
+            _viewer(principal),
+            cursor=cursor,
+            steam_avatars=_steam_avatars(_central(request)),
+        )
+    except SocialValidationError as exc:
+        raise _social_error(exc, status_code=400) from None
+    if page is None:
+        raise HTTPException(404, "post no encontrado")
+    return JSONResponse(page)
+
+
+@router.post("/api/social/posts/{post_id}/comments")
+async def api_social_comment_create(
+    post_id: int,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Comenta un post visible (puerta de participación y 60/hora)."""
+    require_csrf(request)
+    body = await form_or_json(request)
+    moment = now(request)
+    _require_participant(request, principal, moment, "comentar")
+    store = _store(request)
+    account = _account(principal)
+    row = store.post_row(post_id)
+    viewer = _viewer(principal)
+    if row is None or row["deleted_at"] is not None:
+        raise HTTPException(404, "post no encontrado")
+    if row["hidden_at"] is not None:
+        if viewer[1] or viewer[0] == row["author"]:
+            raise HTTPException(409, "la publicación está oculta")
+        raise HTTPException(404, "post no encontrado")
+    try:
+        clean_body = validate_comment_body(body.get("body"))
+    except SocialError as exc:
+        raise _social_error(exc) from None
+    if not store.allow_comment(account, moment):
+        raise HTTPException(429, "demasiados comentarios (máximo 60 por hora)")
+    comment = store.create_comment(
+        post_id,
+        account,
+        body=clean_body,
+        at=moment,
+        viewer=viewer,
+        steam_avatars=_steam_avatars(_central(request)),
+    )
+    if comment is None:
+        raise HTTPException(404, "post no encontrado")
+    return JSONResponse(comment, status_code=201)
+
+
+@router.delete("/api/social/comments/{comment_id}")
+async def api_social_comment_delete(
+    comment_id: int,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Borra lógicamente un comentario (su autor o `social.moderate`)."""
+    require_csrf(request)
+    moment = now(request)
+    store = _store(request)
+    account = _account(principal)
+    row = store.comment_row(comment_id)
+    if (
+        row is None
+        or row["deleted_at"] is not None
+        or row["post_deleted_at"] is not None
+    ):
+        raise HTTPException(404, "comentario no encontrado")
+    is_moderator = principal.has(MODERATE_PERM)
+    # Un comentario oculto (o de un post oculto) que quien pregunta no puede
+    # ver responde 404, no 403: no se revela que existe.
+    if row["post_hidden_at"] is not None and not (
+        is_moderator or account == row["post_author"]
+    ):
+        raise HTTPException(404, "comentario no encontrado")
+    if row["hidden_at"] is not None and not (
+        is_moderator or account == row["author"]
+    ):
+        raise HTTPException(404, "comentario no encontrado")
+    is_author = row["author"] == account
+    if not (is_author or is_moderator):
+        raise HTTPException(
+            403, "solo el autor o un moderador puede borrar el comentario"
+        )
+    if not store.delete_comment(comment_id, at=moment):
+        raise HTTPException(404, "comentario no encontrado")
+    _audit(
+        request,
+        principal,
+        "social_comment_delete",
+        target=str(comment_id),
+        detail=(
+            f"comment_id={comment_id} post_id={row['post_id']} "
+            f"author={row['author']} "
+            f"by_moderator={1 if (is_moderator and not is_author) else 0}"
+        ),
+        moment=moment,
+    )
+    return JSONResponse({"ok": True})
+
+
+@router.post("/api/social/comments/{comment_id}/hide")
+async def api_social_comment_hide(
+    comment_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm(MODERATE_PERM)),
+) -> JSONResponse:
+    """Oculta un comentario a los demás (`social.moderate`)."""
+    require_csrf(request)
+    moment = now(request)
+    store = _store(request)
+    if not store.set_comment_hidden(
+        comment_id, _account(principal), True, at=moment
+    ):
+        raise HTTPException(404, "comentario no encontrado")
+    comment = store.get_comment(
+        comment_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+    )
+    if comment is None:
+        raise HTTPException(404, "comentario no encontrado")
+    _audit(
+        request,
+        principal,
+        "social_comment_hide",
+        target=str(comment_id),
+        detail=(
+            f"comment_id={comment_id} post_id={comment['post_id']} "
+            f"author={comment['author']['steam64']}"
+        ),
+        moment=moment,
+    )
+    return JSONResponse(comment)
+
+
+@router.post("/api/social/comments/{comment_id}/unhide")
+async def api_social_comment_unhide(
+    comment_id: int,
+    request: Request,
+    principal: Principal = Depends(require_perm(MODERATE_PERM)),
+) -> JSONResponse:
+    """Vuelve a mostrar un comentario oculto (`social.moderate`)."""
+    require_csrf(request)
+    moment = now(request)
+    store = _store(request)
+    if not store.set_comment_hidden(
+        comment_id, _account(principal), False, at=moment
+    ):
+        raise HTTPException(404, "comentario no encontrado")
+    comment = store.get_comment(
+        comment_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+    )
+    if comment is None:
+        raise HTTPException(404, "comentario no encontrado")
+    _audit(
+        request,
+        principal,
+        "social_comment_unhide",
+        target=str(comment_id),
+        detail=(
+            f"comment_id={comment_id} post_id={comment['post_id']} "
+            f"author={comment['author']['steam64']}"
+        ),
+        moment=moment,
+    )
+    return JSONResponse(comment)
+
+
+# -- repost sin cita (fase 2) -------------------------------------------------
+
+
+@router.post("/api/social/posts/{post_id}/repost")
+async def api_social_repost(
+    post_id: int,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Comparte un post sin cita (idempotente; cubo de 60/hora de likes)."""
+    require_csrf(request)
+    moment = now(request)
+    _require_participant(request, principal, moment, "compartir")
+    store = _store(request)
+    account = _account(principal)
+    post = store.get_post(
+        post_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+    )
+    if post is None:
+        raise HTTPException(404, "post no encontrado")
+    if not store.allow_like(account, moment):
+        raise HTTPException(
+            429, "demasiadas acciones (máximo 60 likes y seguidos por hora)"
+        )
+    result = store.set_repost(post_id, account, True, at=moment)
+    if result is None:
+        raise HTTPException(404, "post no encontrado")
+    return JSONResponse(result)
+
+
+@router.delete("/api/social/posts/{post_id}/repost")
+async def api_social_unrepost(
+    post_id: int,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Deja de compartir un post sin cita (idempotente)."""
+    require_csrf(request)
+    moment = now(request)
+    store = _store(request)
+    account = _account(principal)
+    post = store.get_post(
+        post_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+    )
+    if post is None:
+        raise HTTPException(404, "post no encontrado")
+    result = store.set_repost(post_id, account, False, at=moment)
+    if result is None:
+        raise HTTPException(404, "post no encontrado")
+    return JSONResponse(result)
+
+
+# -- hashtags (fase 2) --------------------------------------------------------
+
+
+@router.get("/api/social/tags/{tag}")
+async def api_social_tag(
+    tag: str,
+    request: Request,
+    cursor: str | None = Query(None),
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Posts visibles con una etiqueta, del más nuevo al más viejo (20 por página)."""
+    try:
+        page = _store(request).tag_posts(
+            tag,
+            _viewer(principal),
+            cursor=cursor,
+            steam_avatars=_steam_avatars(_central(request)),
+        )
+    except SocialValidationError as exc:
+        raise _social_error(exc, status_code=400) from None
+    return JSONResponse(page)
+
+
+# -- avisos (fase 2) ----------------------------------------------------------
+
+
+@router.get("/api/social/alerts")
+async def api_social_alerts(
+    request: Request,
+    cursor: str | None = Query(None),
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Avisos propios visibles, del más nuevo al más viejo (30 por página)."""
+    try:
+        page = _store(request).alerts(
+            _viewer(principal),
+            cursor=cursor,
+            steam_avatars=_steam_avatars(_central(request)),
+        )
+    except SocialValidationError as exc:
+        raise _social_error(exc, status_code=400) from None
+    return JSONResponse(page)
+
+
+@router.get("/api/social/alerts/count")
+async def api_social_alerts_count(
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Número de avisos sin leer y visibles (barata)."""
+    unread = _store(request).unread_alerts(_viewer(principal))
+    return JSONResponse({"unread": unread})
+
+
+@router.post("/api/social/alerts/read")
+async def api_social_alerts_read(
+    request: Request,
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Marca avisos propios como leídos (`{ids}` o `{all: true}`)."""
+    require_csrf(request)
+    body = await form_or_json(request)
+    moment = now(request)
+    all_value = body.get("all")
+    if all_value is not None and not isinstance(all_value, bool):
+        raise HTTPException(422, "all debe ser booleano")
+    use_all = bool(all_value)
+    ids_payload: Any = None
+    if not use_all:
+        ids_payload = body.get("ids")
+        if not isinstance(ids_payload, list):
+            raise HTTPException(422, "indica ids o all")
+        if len(ids_payload) > MAX_ALERTS_READ_IDS:
+            raise HTTPException(
+                422, f"como mucho {MAX_ALERTS_READ_IDS} avisos de una vez"
+            )
+        for item in ids_payload:
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, int)
+                or item < 0
+                or item > MAX_RECORD_ID
+            ):
+                raise HTTPException(422, "ids inválidos")
+    try:
+        unread = _store(request).mark_alerts_read(
+            _viewer(principal),
+            ids=ids_payload,
+            all_alerts=use_all,
+            at=moment,
+        )
+    except SocialError as exc:
+        raise _social_error(exc) from None
+    return JSONResponse({"unread": unread})
+
+
+# -- autocompletado de menciones (fase 2) -------------------------------------
+
+
+@router.get("/api/social/handles")
+async def api_social_handles(
+    request: Request,
+    q: str = Query(""),
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Hasta 8 perfiles para autocompletar menciones (`?q=`)."""
+    try:
+        items = _store(request).search_handles(
+            q, steam_avatars=_steam_avatars(_central(request))
+        )
+    except SocialValidationError as exc:
+        raise _social_error(exc, status_code=400) from None
+    return JSONResponse({"items": items})

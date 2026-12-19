@@ -125,12 +125,23 @@ def test_social_moderation_is_named_and_restricted():
     assert 'name="resolution" maxlength="300" required' in SOCIAL
 
 
+#: Acciones de auditoría de la red social de la fase 2 pendientes de
+#: incorporar a `auditActions` en `app.js` (la interfaz va en otra tanda).
+PENDING_SOCIAL_AUDIT_UI: frozenset[str] = frozenset(
+    {
+        "social_comment_delete",
+        "social_comment_hide",
+        "social_comment_unhide",
+    }
+)
+
+
 def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported():
     routes = (STATIC.parent / "central" / "social_routes.py").read_text(encoding="utf-8")
     recorded = set(re.findall(r'_audit\(\s*request,\s*principal,\s*"(social_\w+)"', routes))
     actions = APP.split("Object.assign(auditActions, {", 1)[1].split("});", 1)[0]
     named = set(re.findall(r'\b(social_\w+): "[^"]+"', actions))
-    assert len(recorded) == 9 and named == recorded
+    assert len(recorded) == 12 and named == recorded - PENDING_SOCIAL_AUDIT_UI
     options = APP.split('put($("#audit-action-list")', 1)[1].split(".map(", 1)[0]
     assert re.search(r'server \? [^:]+:\s*[^:]+!key\.startsWith\("social_"\)', options)
     card = SOCIAL.split("function postCard(", 1)[1].split("function profileCard(", 1)[0]

@@ -350,6 +350,8 @@ def test_posts_media_limits_and_contract(tmp_path: Path) -> None:
             "display_name": "Alice",
             "avatar_url": None,
             "steam_avatar_url": AVATAR,
+            "official": False,
+            "admin": False,
         }
         assert post["body"] == "hola mundo"
         assert post["media"] == []
@@ -557,7 +559,7 @@ def test_feeds_following_recent_and_cursor(tmp_path: Path) -> None:
         assert following_ids == sorted(following_ids, reverse=True)
 
         # Tab y cursor inválidos son 400.
-        assert client.get("/api/social/feed", params={"tab": "foryou"}).status_code == 400
+        assert client.get("/api/social/feed", params={"tab": "otra"}).status_code == 400
         assert (
             client.get("/api/social/feed", params={"tab": "recent", "cursor": "basura"}).status_code
             == 400

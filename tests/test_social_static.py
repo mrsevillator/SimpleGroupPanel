@@ -46,17 +46,43 @@ def test_social_follows_self_in_cuenta_on_central_only():
     assert '<link rel="stylesheet" href="/static/social.css">' in HTML
 
 
-def test_social_uses_panel_requests_and_both_feeds():
+def test_social_uses_panel_requests_and_three_feeds():
     for path in ("feed", "posts", "profiles/", "follow/", "reports", "me", "mute/"):
         assert f'"/api/social/{path}' in SOCIAL
     for action in ("/like", "/hide", "/unhide", "/resolve"):
         assert f'"{action}"' in SOCIAL
-    assert 'data-feed="following"' in HTML and 'data-feed="recent"' in HTML
-    assert "next_cursor" in SOCIAL and "encodeURIComponent(after)" in SOCIAL
+    tabs = re.findall(r'data-feed="(\w+)" aria-pressed="(\w+)">([^<]+)', HTML)
+    assert tabs == [("foryou", "true", "Para ti"), ("following", "false", "Siguiendo"), ("recent", "false", "Recientes")]
+    links = SOCIAL.split("function readLink()", 1)[1].split("function marks(", 1)[0]
+    assert 'feed = ["following", "recent"].includes(tab) ? tab : "foryou"' in links
+    assert '"/api/social/feed?tab=" + feed' in SOCIAL and "batch.next_cursor" in SOCIAL
+    assert "MAX_PAGES_WITHOUT_NEW = 5" in SOCIAL and "seen.has(row.id)" in SOCIAL
+    assert "encodeURIComponent(after" in SOCIAL and "publishedHere.add(post.id)" in SOCIAL
+    assert "post.pinned" in SOCIAL and "Fijado" in SOCIAL
     assert "request(" in SOCIAL and "fetch(" not in SOCIAL
     assert "window.Social?.validReceipt(path, method, payload, body)" in APP
     assert "can_participate" in SOCIAL and "participate_reason" in SOCIAL
     assert "Vas demasiado rápido" in SOCIAL
+
+
+def test_social_official_account_and_author_marks():
+    assert 'sessionStorage.setItem("nexo-account"' in SOCIAL and "localStorage" not in SOCIAL
+    assert 'id="social-accounts" role="group"' in HTML and 'id="social-official-banner" role="status"' in HTML
+    assert 'account.can_act_as_official ? account.official : null' in SOCIAL
+    assert "official: account.acting_as_official === true" in SOCIAL
+    assert "as=nexo" in SOCIAL and "error.status === 403" in SOCIAL and "losePermission()" in SOCIAL
+    assert 'error.receipt?.detail === "no puedes usar la cuenta oficial"' in SOCIAL
+    assert "officialDenied(error)" in SOCIAL and "if (code === 403) losePermission()" not in SOCIAL
+    assert "actorPath(path, official)" in SOCIAL and "actorPath(url, official)" in SOCIAL
+    assert 'person.official === true ? "/static/favicon.svg"' in SOCIAL
+    assert "author.official === true" in SOCIAL and ">Oficial</span>" in SOCIAL
+    assert "author.admin === true" in SOCIAL and ">Admin</span>" in SOCIAL
+    for author in ("author", "sharer", "person", "actor", "parent.author"):
+        assert f"marks({author})" in SOCIAL
+    for verb in ("Publicar", "Comentar", "Citar"):
+        assert f'"{verb} como Nexo"' in SOCIAL
+    assert 'name="handle" readonly' in SOCIAL
+    assert 'aria-describedby="social-handle-note"' in SOCIAL and "(@nexo) no se puede cambiar" in SOCIAL
 
 
 def test_social_photos_are_reduced_before_upload():
@@ -91,7 +117,8 @@ def test_social_reports_fetch_the_post_for_the_viewer_unless_deleted():
     action = SOCIAL.split("function postAction(", 1)[1].split('action === "edit"', 1)[0]
     assert 'const path = "/api/social/posts/" + post.id' in action
     view = action.split('action === "view"', 1)[1]
-    assert "await request(path)" in view and "viewPhotos(fullPost.media, 0, button)" in view
+    assert 'await actorRequest(path, undefined, "GET", false)' in view
+    assert "viewPhotos(fullPost.media, 0, button, false)" in view
     assert "fullPost.media.length" in view and "no tiene fotos" in view
 
 
@@ -117,12 +144,25 @@ def test_social_participation_reason_is_visible_outside_the_feed():
 
 def test_social_moderation_is_named_and_restricted():
     assert '"social.moderate": "Moderar la red social"' in APP
-    assert 'perm !== "social.moderate"' in APP.split("function panelPermissions()", 1)[1].split("}", 1)[0]
+    assert '!perm.startsWith("social.")' in APP.split("function panelPermissions()", 1)[1].split("}", 1)[0]
     assert 'has("social.moderate")' in SOCIAL
-    assert "post.can_moderate" in SOCIAL and "post.can_delete" in SOCIAL
+    menu = SOCIAL.split("function optionsMenu(", 1)[1].split("function postCard(", 1)[0]
+    assert "item.can_moderate && moderate()" in menu and "item.can_delete" in menu
+    assert 'if (!options) return ""' in menu
+    assert "optionsMenu(post)" in SOCIAL and "optionsMenu(comment, true)" in SOCIAL
     assert '"/api/social/reports?state=open"' in SOCIAL
     assert 'data-queue="resolved"' in HTML
     assert 'name="resolution" maxlength="300" required' in SOCIAL
+
+
+def test_social_manual_permissions_are_named_and_excluded_from_templates():
+    names = APP.split("const permissionNames = {", 1)[1].split("};", 1)[0]
+    assert '"social.official": "Usar la cuenta oficial Nexo"' in names
+    assert '"social.badge": "Llevar la etiqueta Admin"' in names
+    templates = APP.split("const roleTemplates = {", 1)[1].split("};", 1)[0]
+    moderator, admin = templates.split("get Admin()", 1)
+    assert "social.official" not in moderator and "social.badge" not in moderator
+    assert '!["perms.grant", "social.official", "social.badge"].includes(perm)' in admin
 
 
 def test_social_phase_two_routes_and_receipts():
@@ -158,15 +198,29 @@ def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported()
     recorded = set(re.findall(r'_audit\(\s*request,\s*principal,\s*"(social_\w+)"', routes))
     actions = APP.split("Object.assign(auditActions, {", 1)[1].split("});", 1)[0]
     named = set(re.findall(r'\b(social_\w+): "[^"]+"', actions))
-    assert len(recorded) == 12 and named == recorded
+    assert len(recorded) == 21 and named == recorded
     for key, label in (("comment_delete", "Borrar comentario"), ("comment_hide", "Ocultar comentario"),
-                       ("comment_unhide", "Mostrar comentario"), ("report", "Denunciar")):
+                       ("comment_unhide", "Mostrar comentario"), ("report", "Denunciar"),
+                       ("like", "Dar me gusta"), ("unlike", "Quitar me gusta"),
+                       ("repost", "Compartir"), ("unrepost", "Dejar de compartir"),
+                       ("follow", "Seguir"), ("unfollow", "Dejar de seguir"),
+                       ("comment_create", "Comentar"), ("profile_update", "Editar perfil"),
+                       ("alerts_read", "Marcar avisos leídos")):
         assert f'social_{key}: "{label}"' in actions
+    audit = APP.split("function renderAudit(", 1)[1].split("function ", 1)[0]
+    assert "officialAuditActions.has(e.action)" in audit and "as=nexo" in audit and '" como Nexo"' in audit
+    official = APP.split("const officialAuditActions = new Set([", 1)[1].split("]);", 1)[0]
+    assert set(re.findall(r'"(social_\w+)"', official)) == recorded - {
+        "social_post_hide", "social_post_unhide", "social_comment_hide", "social_comment_unhide",
+        "social_report", "social_report_resolve", "social_mute", "social_unmute",
+    }
     options = APP.split('put($("#audit-action-list")', 1)[1].split(".map(", 1)[0]
     assert re.search(r'server \? [^:]+:\s*[^:]+!key\.startsWith\("social_"\)', options)
-    card = SOCIAL.split("function postCard(", 1)[1].split("function profileCard(", 1)[0]
-    assert card.count('data-action="report"') == 1
-    assert '!mine(author) ? `<button data-action="report"' in card
+    menu = SOCIAL.split("function optionsMenu(", 1)[1].split("function postCard(", 1)[0]
+    assert menu.count("reportOption(author)") == 1
+    option = SOCIAL.split("function reportOption(", 1)[1].split("function authorLink(", 1)[0]
+    assert 'if (mine(author) || author.steam64 === personal.steam64) return ""' in option
+    assert 'data-action="report" ${participantAttrs(personal)}' in option
 
 
 def test_social_escapes_text_in_cards_and_forms():

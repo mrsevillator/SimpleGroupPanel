@@ -4,28 +4,45 @@
 (function () {
   const root = $("#tab-social"), list = $("#social-list"), status = $("#social-status");
   const more = $("#social-more"), dialog = $("#social-dialog"), viewer = $("#social-viewer");
-  const compose = $("#social-compose"), quoteDialog = $("#social-quote");
+  let compose = $("#social-compose");
+  const quoteDialog = $("#social-quote"), accounts = $("#social-accounts");
   const thread = $("#social-thread"), commentList = $("#social-comments");
   const commentForm = $("#social-comment-form"), commentBody = $("#social-comment");
   const mentionsDialog = $("#task-mentions"), unreadList = $("#social-mentions-list");
   const MAX_PHOTOS = 6;
+  const MAX_PAGES_WITHOUT_NEW = 5;
   const moderate = () => has("social.moderate");
   const mine = (author) => author.steam64 === me.steam64;
-  let active = false, me = null, profile = null, feed = "following", handle = "", queue = "";
+  let active = false, me = null, profile = null, feed = "foryou", handle = "", queue = "";
+  let personal = null, officialAuthor = null, usingOfficial = false, actorSeq = 0;
+  const staleActor = new Error("Ha cambiado la cuenta.");
   let posts = [], reports = [], cursor = null, paged = false, loaded = false, reading = false;
   let postId = 0, tag = "", alertsView = false, comments = [], alerts = [];
   let targetComment = 0, focusComposer = false, returnAlert = 0, returnCard = 0;
   let missingProfile = false;
   let seq = 0, meSeq = 0, countSeq = 0, writing = 0, revision = 0;
   const pendingLikes = new Set(), pendingReposts = new Set();
+  const publishedHere = new Set();
   const homeView = () => !handle && !queue && !postId && !tag && !alertsView;
+  const reportThread = () => postId && history.state?.reportPost === postId;
+  const officialView = () => usingOfficial && !queue && !reportThread();
   const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
   const validId = (id) => Number.isSafeInteger(id) && id > 0;
+
+  // La barra puede ocupar dos filas, o dejar de ser fija en pantallas pequeñas.
+  const topbar = $(".topbar"), banner = $("#social-official-banner");
+  const measureBars = new ResizeObserver(() => {
+    const top = getComputedStyle(topbar).position === "sticky" ? topbar.getBoundingClientRect().height : 0;
+    root.style.setProperty("--social-top", top + "px");
+    root.style.setProperty("--social-banner-height", banner.offsetHeight + "px");
+  });
+  measureBars.observe(topbar);
+  measureBars.observe(banner);
 
   // request() también exige un recibo válido en las escrituras sin {ok: true}.
   function validReceipt(path, method, data, sent) {
     if (!data || data.ok === false) return false;
-    const route = path.slice("/api/social/".length);
+    const route = path.slice("/api/social/".length).split("?")[0];
     if (method === "DELETE" && /^(posts|comments)\/\d+$/.test(route)) return data.ok === true;
     if (route === "alerts/read") return method === "POST" && validCount(data.unread);
     if (/^posts\/\d+\/repost$/.test(route)) {
@@ -59,13 +76,37 @@
       !!data.author && typeof data.body === "string" && Array.isArray(data.media);
   }
 
-  async function write(path, data, method = "POST") {
-    const result = await request(path, data, method);
+  function actorPath(path, official = usingOfficial) {
+    return official ? path + (path.includes("?") ? "&" : "?") + "as=nexo" : path;
+  }
+  function officialDenied(error) {
+    return error.status === 403 && error.receipt?.detail === "no puedes usar la cuenta oficial";
+  }
+  async function actorRequest(path, data, method, official = usingOfficial) {
+    // Las denuncias y la moderación siempre se hacen con la cuenta personal.
+    if (/^\/api\/social\/(?:reports\b|mute\/|(?:posts|comments)\/\d+\/(?:hide|unhide)$)/.test(path)) official = false;
+    const ticket = actorSeq;
+    try {
+      const result = await request(actorPath(path, official), data, method);
+      if (ticket !== actorSeq) throw staleActor;
+      return result;
+    } catch (error) {
+      if (ticket !== actorSeq) throw staleActor;
+      if (official && officialDenied(error)) {
+        losePermission();
+        throw staleActor;
+      }
+      throw error;
+    }
+  }
+  async function write(path, data, method = "POST", official = usingOfficial) {
+    const result = await actorRequest(path, data, method, official);
     revision++;
     return result;
   }
 
   function showError(error, inDialog = false) {
+    if (error === staleActor) return "";
     const detail = error.receipt?.detail || error.message;
     let message = detail;
     if (error.status === 429) {
@@ -99,25 +140,35 @@
     return `<time datetime="${esc(new Date(epoch * 1000).toISOString())}" title="${esc(absolute(epoch))}">${esc(label)}</time>`;
   }
 
-  function mediaUrl(url) {
-    return /^\/api\/social\/media\/\d+$/.test(url) ? url : "";
+  function mediaUrl(url, official = officialView()) {
+    return /^\/api\/social\/media\/\d+$/.test(url) ? actorPath(url, official) : "";
   }
-  function avatar(person) {
+  function avatar(person, official = officialView()) {
     const steam = person.steam_avatar_url;
-    const fallback = /^https:\/\/(?:[a-z0-9-]+\.)+steamstatic\.com\/[^\s\\"'<>]+$/i.test(steam) ? steam : "";
-    const src = mediaUrl(person.avatar_url) || fallback;
+    const fallback = /^https:\/\/(?:[a-z0-9-]+\.)+steamstatic\.com\/[^\s\\"'<>]+$/i.test(steam) ? steam :
+      person.official === true ? "/static/favicon.svg" : "";
+    const src = mediaUrl(person.avatar_url, official) || fallback;
     const letter = Array.from(person.display_name || person.handle || "?")[0].toUpperCase();
     const image = src ? `<img alt="" src="${esc(src)}" data-fallback="${esc(fallback)}" referrerpolicy="no-referrer" loading="lazy">` : "";
     return `<span class="social-face" aria-hidden="true">${esc(letter)}${image}</span>`;
   }
   document.addEventListener("error", (event) => {
     const img = event.target;
+    if (usingOfficial && img.isConnected && img.matches?.('img[src^="/api/social/media/"][src$="?as=nexo"]')) {
+      // <img> no expone el JSON. Confirmar el motivo antes de retirar la cuenta.
+      const code = performance.getEntriesByName(img.src, "resource").at(-1)?.responseStatus;
+      if (code === 403 || !code) {
+        actorRequest(new URL(img.src).pathname).catch((error) => {
+          if (error.status === 403) showError(error);
+        });
+      }
+    }
     if (!img.matches?.(".social-face img")) return;
     if (img.dataset.fallback && img.getAttribute("src") !== img.dataset.fallback) img.src = img.dataset.fallback;
     else img.remove();
   }, true);
 
-  function saveLink(push = false) {
+  function saveLink(push = false, fromReport = false) {
     const link = new URL(location.href);
     const params = new URLSearchParams({ tab: "social", feed });
     if (handle) params.set("profile", handle);
@@ -126,12 +177,13 @@
     if (tag) params.set("tag", tag);
     if (alertsView) params.set("alerts", "1");
     link.hash = params;
-    if (push) history.pushState({ nexoBack: true }, "", link);
+    if (push) history.pushState({ nexoBack: true, reportPost: fromReport ? postId : null }, "", link);
     else history.replaceState(history.state, "", link);
   }
   function readLink() {
     const params = new URLSearchParams(socialLink() ? location.hash.slice(1) : "");
-    feed = params.get("feed") === "recent" ? "recent" : "following";
+    const tab = params.get("feed");
+    feed = ["following", "recent"].includes(tab) ? tab : "foryou";
     postId = validId(Number(params.get("post"))) ? Number(params.get("post")) : 0;
     tag = !postId && params.get("tag") || "";
     alertsView = !tag && !postId && params.get("alerts") === "1";
@@ -142,10 +194,33 @@
     returnCard = Number(history.state?.cardId) || 0;
     queue = !postId && !tag && !alertsView && !handle && moderate() && ["open", "resolved"].includes(params.get("reports")) ? params.get("reports") : "";
   }
+  function marks(author) {
+    return (author.official === true ? ' <span class="social-mark social-verified">Oficial</span>' : "") +
+      (author.admin === true ? ' <span class="social-mark social-admin">Admin</span>' : "");
+  }
+  function identity(person) {
+    return `${avatar(person)}<span><strong>${esc(person.display_name)}</strong>${marks(person)}</span>`;
+  }
+  function showAccounts() {
+    const opening = accounts.hidden && !!officialAuthor;
+    accounts.hidden = !officialAuthor;
+    banner.hidden = !usingOfficial;
+    if (!officialAuthor) return;
+    $("#social-personal").setAttribute("aria-pressed", String(!usingOfficial));
+    $("#social-official").setAttribute("aria-pressed", String(usingOfficial));
+    put($("#social-personal .social-identity"), identity(personal));
+    put($("#social-official .social-identity"), identity(officialAuthor));
+    if (opening) checkOfficialCount();
+  }
+  const asActor = (label) => usingOfficial ? label + " como Nexo" : label;
+  const editProfileLabel = () => usingOfficial ? "Editar perfil de Nexo" : "Editar mi perfil";
+  const alertsLabel = () => usingOfficial ? "Avisos de Nexo" : "Avisos";
   function showSections() {
     const home = homeView();
     $("#social-heading").hidden = !tag && !alertsView && !postId;
-    $("#social-heading h2").textContent = tag ? "#" + tag : alertsView ? "Avisos" : "Publicación";
+    $("#social-heading h2").textContent = tag ? "#" + tag : alertsView ? alertsLabel() : "Publicación";
+    $("#social-alerts-label").textContent = alertsLabel();
+    $("#social-mine-label").textContent = usingOfficial ? "Perfil de Nexo" : "Mi perfil";
     $("#social-read-all").hidden = !alertsView;
     $("#social-alerts").setAttribute("aria-pressed", String(alertsView));
     thread.hidden = !postId || !posts.length;
@@ -159,7 +234,11 @@
     $("#social-reports").setAttribute("aria-pressed", String(!!queue));
     for (const tab of $$("[data-feed]", root)) tab.setAttribute("aria-pressed", String(tab.dataset.feed === feed));
     for (const tab of $$("[data-queue]", root)) tab.setAttribute("aria-pressed", String(tab.dataset.queue === queue));
-    if (!me) return;
+    showAccounts();
+    if (!me) {
+      compose.hidden = $("#social-reason").hidden = true;
+      return;
+    }
     const reason = $("#social-reason");
     reason.hidden = me.can_participate || !!queue || !thread.hidden;
     reason.textContent = me.participate_reason;
@@ -168,11 +247,70 @@
     commentReason.hidden = me.can_participate;
     commentReason.textContent = me.can_participate ? "" : me.participate_reason;
     updateCommentForm();
-    put($("#social-avatar"), avatar(me));
+    put($("#social-avatar"), usingOfficial ? identity(me) : avatar(me));
+    $("#social-comment-author").hidden = !usingOfficial;
+    put($("#social-comment-author"), usingOfficial ? identity(me) : "");
+    commentSubmit.textContent = usingOfficial ? "Comentar como Nexo" : "Comentar";
   }
+
+  // En /me, official es el Author de Nexo. En perfiles y tarjetas es un booleano.
+  function setAccount(account) {
+    const hadSelector = !!officialAuthor;
+    officialAuthor = account.can_act_as_official ? account.official : null;
+    if (usingOfficial && (!officialAuthor || !account.acting_as_official)) {
+      losePermission();
+      return false;
+    }
+    me = { ...account, official: account.acting_as_official === true };
+    if (!usingOfficial) personal = me;
+    if (!officialAuthor && hadSelector) losePermission();
+    return true;
+  }
+  function rememberAccount() {
+    try {
+      if (usingOfficial) sessionStorage.setItem("nexo-account", personal.steam64);
+      else sessionStorage.removeItem("nexo-account");
+    } catch { /* La selección sigue funcionando si el navegador bloquea el almacenamiento. */ }
+  }
+  function switchAccount(official, reload = true) {
+    if (official === usingOfficial || (official && !officialAuthor)) return;
+    usingOfficial = official;
+    rememberAccount();
+    actorSeq++;
+    meSeq++;
+    countSeq++;
+    me = null;
+    pendingLikes.clear();
+    pendingReposts.clear();
+    dialog.close();
+    viewer.close();
+    quoteDialog.close();
+    const next = official ? officialComposer : personalComposer;
+    compose.replaceWith(next);
+    compose = next;
+    targetComment = returnAlert = returnCard = 0;
+    focusComposer = false;
+    resetPage();
+    renderAlertCount();
+    if (active && reload) {
+      root.querySelector("h1").focus();
+      window.scrollTo(0, 0);
+      load(true);
+    }
+  }
+  function losePermission() {
+    officialAuthor = officialUnread = null;
+    officialCountSeq++;
+    switchAccount(false);
+    showAccounts();
+    toast("Ya no puedes usar la cuenta oficial. Estás en tu cuenta.", true);
+  }
+  $("#social-personal").onclick = $("#social-return").onclick = () => switchAccount(false);
+  $("#social-official").onclick = () => switchAccount(true);
 
   function resetPage() {
     seq++;
+    publishedHere.clear();
     missingProfile = loaded = paged = reading = false;
     profile = cursor = null;
     posts = [];
@@ -205,6 +343,7 @@
       const cardId = Number(card?.dataset.post || card?.dataset.report) || 0;
       history.replaceState({ ...history.state, cardId, alertId: next.fromAlert || 0 }, "");
     }
+    const fromReport = !!queue && !!next.post;
     postId = next.post || 0;
     tag = next.tag || "";
     alertsView = !!next.alerts;
@@ -214,7 +353,7 @@
     feed = next.feed || feed;
     handle = next.profile || "";
     queue = next.reports || "";
-    saveLink(push);
+    saveLink(push, fromReport);
     resetPage();
     if (push) {
       root.querySelector("h1").focus({ preventScroll: true });
@@ -269,11 +408,18 @@
     if (missingProfile || (!force && (document.hidden || $("dialog[open]") || reading || writing))) return;
     const ticket = ++meSeq, before = seq;
     try {
-      const account = await request("/api/social/me");
+      const account = await actorRequest("/api/social/me");
       if (ticket !== meSeq || !active) return;
+      const first = !personal;
       const changed = me && (account.can_participate !== me.can_participate ||
         account.participate_reason !== me.participate_reason);
-      me = account;
+      if (!setAccount(account)) return;
+      if (first) {
+        let restore = false;
+        try { restore = sessionStorage.getItem("nexo-account") === personal.steam64; } catch {}
+        if (restore && officialAuthor) return switchAccount(true);
+        if (restore) { rememberAccount(); losePermission(); }
+      }
       showSections();
       if (changed && loaded) renderPage();
       if (before !== seq || (writing && loaded)) return;
@@ -299,6 +445,8 @@
     seq++;
     countSeq++;
     meSeq++;
+    officialCountSeq++;
+    accounts.hidden = true;
     dialog.close();
     quoteDialog.close();
     viewer.close();
@@ -306,7 +454,8 @@
   }
 
   function pageUrl(path, after) {
-    return after ? path + (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(after) : path;
+    if (!after && !path.startsWith("/api/social/feed?")) return path;
+    return path + (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(after || "");
   }
 
   async function readPage(append = false) {
@@ -323,53 +472,70 @@
     if (queue === "open") countSeq++;
     try {
       const after = append ? cursor : null;
+      const read = (url) => actorRequest(url, undefined, "GET", officialView());
       const [page, detail] = postId ? await Promise.all([
-        request(pageUrl(path + "/comments", after)), append ? null : request(path),
-      ]) : [await request(pageUrl(path, after))];
+        read(pageUrl(path + "/comments", after)), append ? null : read(path),
+      ]) : [await read(pageUrl(path, after))];
       if (ticket !== seq) return;
       // Buscar el comentario de un aviso o denuncia, o el aviso al volver al historial.
       let multiplePages = append;
       const target = postId ? targetComment : returnAlert;
-      const rows = postId ? page.comments : page.items;
-      while (target && page.next_cursor && !rows.some((item) => item.id === target)) {
-        const next = await request(pageUrl(postId ? path + "/comments" : path, page.next_cursor));
+      const previous = append ? (postId ? comments : alertsView ? alerts : posts) :
+        posts.filter((item) => publishedHere.has(item.id));
+      const seen = new Set(previous.map((item) => item.id));
+      const rows = [];
+      const visited = new Set([after]);
+      let batch = page, withoutNew = 0;
+      while (!queue) {
+        const before = rows.length;
+        for (const row of postId ? batch.comments : alertsView ? batch.items : batch.posts) {
+          if (seen.has(row.id)) continue;
+          seen.add(row.id);
+          rows.push(row);
+        }
+        withoutNew = rows.length === before ? withoutNew + 1 : 0;
+        if (!batch.next_cursor || withoutNew >= MAX_PAGES_WITHOUT_NEW || (target ? seen.has(target) : rows.length)) break;
+        if (visited.has(batch.next_cursor)) throw new Error("No se pudo avanzar a la siguiente página.");
+        visited.add(batch.next_cursor);
+        batch = await read(pageUrl(postId ? path + "/comments" : path, batch.next_cursor));
         if (ticket !== seq) return;
-        rows.push(...(postId ? next.comments : next.items));
-        page.next_cursor = next.next_cursor;
         multiplePages = true;
       }
       // Un sondeo anterior a una escritura no puede deshacerla.
       if (loaded && !append && (writing || snapshot !== revision)) return;
       if (snapshot !== revision) return readPage(append);
       const firstNew = append ? items.childElementCount : 0;
-      const firstComment = append && postId && rows.find((row) => !comments.some((item) => item.id === row.id));
+      const firstComment = append && postId && rows[0];
       if (queue) {
         reports = page.reports;
         if (queue === "open") showCount(reports.length);
       } else if (postId) {
         if (detail) posts = [detail];
         // Un comentario recién enviado puede haber llegado antes que su página.
-        comments = append ? mergeRows(comments, rows).sort((a, b) => a.created_at - b.created_at || a.id - b.id) : rows;
+        comments = append ? comments.concat(rows).sort((a, b) => a.created_at - b.created_at || a.id - b.id) : rows;
       } else if (alertsView) {
-        alerts = append ? mergeRows(alerts, rows) : rows;
-        if (version === alertVersion) setUnread(page.unread);
+        alerts = append ? alerts.concat(rows) : rows;
+        if (version === alertVersion) setUnread(page.unread, usingOfficial);
       } else {
         if (handle && !append) profile = page;
         if (tag && page.tag !== tag) { tag = page.tag; saveLink(); }
-        posts = append ? mergeRows(posts, page.posts) : page.posts;
+        posts = previous.concat(rows);
       }
-      cursor = page.next_cursor;
+      cursor = batch.next_cursor;
       paged = multiplePages;
       loaded = true;
       renderPage();
       if (firstComment) commentList.querySelector(`[data-comment="${firstComment.id}"]`)?.focus();
-      else if (append) (items.children[firstNew] || items.lastElementChild)?.focus();
+      else if (append && !rows.length && cursor) {
+        more.disabled = false;
+        more.focus();
+      } else if (append) (items.children[firstNew] || items.lastElementChild)?.focus();
       else if (focusComposer) focusComments();
       else if (target) {
         const node = items.querySelector(postId ? `[data-comment="${target}"]` : `[data-alert="${target}"]`);
         (node || $("#social-heading h2")).focus();
         node?.scrollIntoView({ block: "center" });
-        if (!node && postId) toast("Ese comentario ya no está disponible.");
+        if (!node && postId && !cursor) toast("Ese comentario ya no está disponible.");
       } else if (returnCard) {
         const key = queue ? "report" : "post";
         list.querySelector(`[data-${key}="${returnCard}"]`)?.focus();
@@ -392,39 +558,40 @@
       }
     }
   }
-  function mergeRows(current, batch) {
-    const known = new Set(current.map((item) => item.id));
-    return current.concat(batch.filter((item) => !known.has(item.id)));
-  }
   more.onclick = () => readPage(true);
 
   function renderPage() {
     showSections();
     if (profile) put($("#social-profile"), profileCard(profile));
-    put(list, queue ? reports.map(reportCard).join("") : alertsView ? alerts.map(alertCard).join("") : posts.map(postCard).join(""));
+    put(list, queue ? reports.map(reportCard).join("") : alertsView ? alerts.map((item) => alertCard(item)).join("") : posts.map(postCard).join(""));
     if (postId) put(commentList, comments.map(commentCard).join(""));
     more.hidden = !cursor;
     let empty = "";
     if (postId && posts.length && !comments.length) empty = "Aún no hay comentarios.";
     if (!list.childElementCount) {
       if (queue) empty = queue === "open" ? "No hay denuncias abiertas." : "Aún no hay denuncias resueltas.";
-      else if (alertsView) empty = "Aún no tienes avisos.";
+      else if (alertsView) empty = usingOfficial ? "Nexo aún no tiene avisos." : "Aún no tienes avisos.";
       else if (postId) empty = "Esta publicación ya no está disponible.";
       else if (tag) empty = "Todavía no hay publicaciones con esta etiqueta.";
       else if (profile) empty = "Todavía no hay publicaciones.";
+      else if (feed === "foryou") empty = '<p>Aún no hay publicaciones para ti.</p><button class="button" data-feed="recent">Ver Recientes</button>';
       else if (feed === "following") empty = `<p>${me.following ? "Todavía no hay publicaciones de las personas que sigues." :
         "Sigue a otros jugadores para ver aquí sus publicaciones."}</p><button class="button" data-feed="recent">Ver Recientes</button>`;
       else empty = "Aún no hay publicaciones en Nexo.";
     }
-    put(status, empty);
+    put(status, cursor ? "" : empty);
   }
 
-  function participantAttrs() {
-    return me.can_participate ? "" : `disabled title="${esc(me.participate_reason)}"`;
+  function participantAttrs(account = me) {
+    return account.can_participate ? "" : `disabled title="${esc(account.participate_reason)}"`;
+  }
+  function reportOption(author) {
+    if (mine(author) || author.steam64 === personal.steam64) return "";
+    return `<button data-action="report" ${participantAttrs(personal)}>Denunciar</button>`;
   }
   function authorLink(author) {
     return `<button type="button" class="social-author" data-profile="${esc(author.handle)}">
-      ${avatar(author)}<span><strong>${esc(author.display_name)}</strong><span class="social-handle">@${esc(author.handle)}</span></span>
+      ${avatar(author)}<span><strong>${esc(author.display_name)}</strong>${marks(author)} <span class="social-handle">@${esc(author.handle)}</span></span>
     </button>`;
   }
   function photoSize({ width, height }) {
@@ -462,7 +629,7 @@
     if (quote.unavailable) return '<p class="social-quote muted">Esta publicación ya no está disponible.</p>';
     const { author } = quote;
     return `<div class="social-quote">
-      <div class="social-row">${avatar(author)}<span><strong>${esc(author.display_name)}</strong>
+      <div class="social-row">${avatar(author)}<span><strong>${esc(author.display_name)}</strong>${marks(author)}
         <span class="social-handle">@${esc(author.handle)}</span></span>
         <span class="social-time">${dateTag(quote.created_at)}</span></div>
       ${quote.body ? `<p class="social-text" dir="auto">${esc(quote.body)}</p>` : ""}
@@ -470,39 +637,47 @@
       ${photosHtml(quote.media)}
     </div>`;
   }
+  function optionsMenu(item, comment = false) {
+    const { author } = item;
+    const options = [
+      !comment && mine(author) ? '<button data-action="edit">Editar</button>' : "",
+      item.can_moderate && moderate() ? `<button data-action="hide">${item.hidden ? "Mostrar" : "Ocultar"}</button>` : "",
+      reportOption(author),
+      item.can_delete ? '<button data-action="delete">Borrar</button>' : "",
+    ].join("");
+    if (!options) return "";
+    return `<details class="social-menu" name="social-menu">
+      <summary aria-label="${comment ? "Opciones del comentario" : "Más opciones"}">${icon("move")}</summary>
+      <div>${options}</div>
+    </details>`;
+  }
   function postCard(post) {
     const { author, media, reposted_by: sharer, comment_count: replies = 0, repost_count: shares = 0 } = post;
     return `<article class="card social-post${post.hidden ? " social-hidden" : ""}" data-post="${esc(post.id)}" tabindex="-1">
-      ${sharer ? `<div class="social-shared">${icon("repost")}<span>${textLink("profile", sharer.handle, sharer.display_name)} ha compartido</span>${dateTag(post.reposted_at)}</div>` : ""}
+      ${post.pinned ? `<div class="social-shared social-pinned">${icon("flag")}<span>Fijado${marks(author)}</span></div>` :
+        sharer ? `<div class="social-shared">${icon("repost")}<span>${textLink("profile", sharer.handle, sharer.display_name)}${marks(sharer)} ha compartido</span>${dateTag(post.reposted_at)}</div>` : ""}
       <div class="social-row">
         ${authorLink(author)}
         <button class="social-time" data-detail="${esc(post.id)}" title="Ver publicación"
           aria-label="Ver publicación del ${esc(absolute(post.created_at))}${post.edited_at ? ", editada" : ""}">${dateTag(post.created_at)}${post.edited_at ? " · editado" : ""}</button>
-        <details class="social-menu" name="social-menu">
-          <summary aria-label="Más opciones">${icon("move")}</summary>
-          <div>
-            ${mine(author) ? '<button data-action="edit">Editar</button>' : ""}
-            ${post.can_moderate && moderate() ? `<button data-action="hide">${post.hidden ? "Mostrar" : "Ocultar"}</button>` : ""}
-            ${!mine(author) ? `<button data-action="report" ${participantAttrs()}>Denunciar</button>` : ""}
-            ${post.can_delete ? '<button data-action="delete">Borrar</button>' : ""}
-          </div>
-        </details>
+        ${optionsMenu(post)}
       </div>
       ${post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
       ${post.body ? `<p class="social-text" dir="auto">${linkedText(post, true)}</p>` : ""}
       ${photosHtml(media)}${quoteCard(post.quote)}
       <div class="social-actions">
-        <button data-action="comment" aria-label="Comentar, ${esc(replies)}">${icon("chat")}${esc(replies)}</button>
+        <button data-action="comment" aria-label="${asActor("Comentar")}, ${esc(replies)}">${icon("chat")}${esc(replies)}</button>
+        ${usingOfficial && reportThread() ? '<button class="button" data-action="open-official">Abrir como Nexo</button>' : `
         <div class="social-share">
           <button data-action="share" aria-haspopup="true" aria-expanded="false" aria-pressed="${!!post.reposted_by_me}"
-              aria-label="Compartir, ${esc(shares)}" ${pendingReposts.has(post.id) ? "disabled" : participantAttrs()}>${icon("repost")}<span>${esc(shares)}</span></button>
-          <div class="social-share-options" role="menu" aria-label="Compartir" hidden>
-            <button role="menuitem" data-action="repost" ${participantAttrs()}>${post.reposted_by_me ? "Dejar de compartir" : "Compartir"}</button>
-            <button role="menuitem" data-action="quote" ${participantAttrs()}>Citar</button>
+              aria-label="${asActor("Compartir")}, ${esc(shares)}" ${pendingReposts.has(post.id) ? "disabled" : participantAttrs()}>${icon("repost")}<span>${esc(shares)}</span></button>
+          <div class="social-share-options" role="menu" aria-label="${asActor("Compartir")}" hidden>
+            <button role="menuitem" data-action="repost" ${participantAttrs()}>${asActor(post.reposted_by_me ? "Dejar de compartir" : "Compartir")}</button>
+            <button role="menuitem" data-action="quote" ${participantAttrs()}>${asActor("Citar")}</button>
           </div>
         </div>
-        <button class="social-like" data-action="like" aria-label="Me gusta, ${esc(post.like_count)}"
-              aria-pressed="${!!post.liked_by_me}" ${pendingLikes.has(post.id) ? "disabled" : participantAttrs()}>${icon("heart")}<span>${esc(post.like_count)}</span></button>
+        <button class="social-like" data-action="like" aria-label="${asActor("Me gusta")}, ${esc(post.like_count)}"
+              aria-pressed="${!!post.liked_by_me}" ${pendingLikes.has(post.id) ? "disabled" : participantAttrs()}>${icon("heart")}<span>${esc(post.like_count)}</span></button>`}
         ${post.quote_count ? `<span class="meta">${esc(post.quote_count)} ${post.quote_count === 1 ? "cita" : "citas"}</span>` : ""}
       </div>
     </article>`;
@@ -510,13 +685,13 @@
 
   function profileCard(person) {
     const muted = person.muted_until * 1000 > Date.now();
-    const actions = mine(person) ? '<button class="button" data-action="profile">Editar mi perfil</button>' :
+    const actions = mine(person) ? `<button class="button" data-action="profile">${editProfileLabel()}</button>` :
       `<button class="button${person.followed_by_me ? "" : " accent"}" data-action="follow"
-          aria-pressed="${!!person.followed_by_me}" ${participantAttrs()}>${person.followed_by_me ? "Siguiendo" : "Seguir"}</button>
-       ${moderate() ? `<button class="button" data-action="${muted ? "unmute" : "mute"}">${muted ? "Quitar silencio" : "Silenciar"}</button>` : ""}`;
+          aria-pressed="${!!person.followed_by_me}" ${participantAttrs()}>${asActor(person.followed_by_me ? "Siguiendo" : "Seguir")}</button>
+       ${moderate() && !person.official && person.steam64 !== personal.steam64 ? `<button class="button" data-action="${muted ? "unmute" : "mute"}">${muted ? "Quitar silencio" : "Silenciar"}</button>` : ""}`;
     return `<article class="card social-person">
       <div class="social-row">${avatar(person)}
-        <div><h2>${esc(person.display_name)}</h2><span class="social-handle">@${esc(person.handle)}</span></div>
+        <div><h2>${esc(person.display_name)}${marks(person)}</h2><span class="social-handle">@${esc(person.handle)}</span></div>
         <div class="social-tools">${actions}</div>
       </div>
       ${person.bio ? `<p class="social-text" dir="auto">${esc(person.bio)}</p>` : ""}
@@ -538,7 +713,7 @@
       ${post.deleted ? `<p class="social-label">${comment ? "Comentario borrado" : "Publicación borrada"}</p>` : post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
       <p class="social-text" dir="auto">${esc(post.body) || "Publicación sin texto"}</p>
       ${comment ? (report.post.deleted ? '<p class="meta">Publicación borrada</p>' :
-        `<p class="meta social-report-context">En la publicación de @${esc(parent.author.handle)} · ${esc(context)}</p>
+        `<p class="meta social-report-context">En la publicación de @${esc(parent.author.handle)}${marks(parent.author)} · ${esc(context)}</p>
         <button class="button" data-detail="${esc(report.post_id)}"${post.deleted ? "" : ` data-comment="${esc(report.comment_id)}"`}>Ver publicación</button>`) :
         post.deleted ? "" : '<button class="button" data-action="view">Ver publicación</button>'}
       <div class="social-reason">
@@ -550,7 +725,7 @@
       ${queue === "open" ? `<div class="social-tools">
         ${post.deleted || report.post.deleted ? "" : `<button class="button" data-action="hide">${post.hidden ? "Mostrar" : "Ocultar"} ${label}</button>
           <button class="button danger" data-action="delete">Borrar ${label}</button>`}
-        ${mine(post.author) ? "" : '<button class="button" data-action="mute">Silenciar autor</button>'}
+        ${post.author.official || post.author.steam64 === personal.steam64 ? "" : '<button class="button" data-action="mute">Silenciar autor</button>'}
         <button class="button accent" data-action="resolve">Resolver</button>
       </div>` : ""}
     </article>`;
@@ -562,7 +737,7 @@
   viewer.addEventListener("click", (event) => {
     if (event.target === viewer) viewer.close();
   });
-  function viewPhotos(media, index, opener) {
+  function viewPhotos(media, index, opener, official = officialView()) {
     const image = viewer.querySelector("img");
     const caption = $("#social-caption"), controls = viewer.querySelector(".social-tools");
     const [prev, next] = $$("button", controls);
@@ -571,7 +746,7 @@
     const change = (step) => {
       index = (index + step + media.length) % media.length;
       image.alt = media[index].alt || "";
-      image.src = mediaUrl(media[index].url);
+      image.src = mediaUrl(media[index].url, official);
       caption.textContent = image.alt;
       caption.hidden = !image.alt;
       counter.textContent = controls.hidden ? "" : (index + 1) + " de " + media.length;
@@ -646,14 +821,17 @@
     input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-expanded", "false");
     setupMentionOptions(input, options, async (query) => {
-      const result = await request("/api/social/handles?q=" + encodeURIComponent(query));
+      const result = await actorRequest("/api/social/handles?q=" + encodeURIComponent(query)).catch((error) => {
+        if (error.status === 403) showError(error);
+        throw error;
+      });
       return result.items.slice(0, 8).map((person) => ({ ...person, name: person.handle }));
     }, {
       remote: true, onChoose,
       renderOption(person) {
         const node = document.createElement("span");
         node.className = "social-row";
-        put(node, `${avatar(person)}<span>${esc(person.display_name)} <span class="social-handle">@${esc(person.handle)}</span></span>`);
+        put(node, `${avatar(person)}<span>${esc(person.display_name)}${marks(person)} <span class="social-handle">@${esc(person.handle)}</span></span>`);
         return node;
       },
     });
@@ -675,7 +853,7 @@
     };
     quoteDialog.querySelector("[role=alert]").hidden = true;
     source.after(form);
-    put($("#quote-avatar"), avatar(me));
+    put($("#quote-avatar"), usingOfficial ? identity(me) : avatar(me));
     setupComposer(form, post);
     quoteDialog.addEventListener("close", () => { form.remove(); source.onclick = null; }, { once: true });
     showDialog(quoteDialog, opener);
@@ -688,7 +866,7 @@
       if (!event.repeat && !button.disabled) form.requestSubmit();
     };
   }
-  function setupComposer(compose, quote = null) {
+  function setupComposer(compose, quote = null, official = usingOfficial) {
     const field = (name) => compose.querySelector("#" + (quote ? "quote-" : "social-") + name);
     const body = field("body"), files = field("files"), publish = field("publish");
     const add = field("add"), previews = field("previews"), photos = [];
@@ -708,7 +886,8 @@
       field("total").textContent = photos.length + "/" + MAX_PHOTOS;
       add.disabled = preparing || uploading || photos.length >= MAX_PHOTOS;
       publish.disabled = preparing || uploading || (!body.value.trim() && !photos.length);
-      publish.textContent = uploading ? "Publicando…" : preparing ? "Preparando…" : "Publicar";
+      publish.textContent = uploading ? "Publicando…" : preparing ? "Preparando…" :
+        official ? (quote ? "Citar como Nexo" : "Publicar como Nexo") : "Publicar";
       compose.querySelector("fieldset").disabled = uploading;
       compose.setAttribute("aria-busy", String(preparing || uploading));
       publish.setAttribute("aria-busy", String(uploading));
@@ -784,7 +963,8 @@
     };
     compose.onsubmit = async (event) => {
       event.preventDefault();
-      if (publish.disabled || !me?.can_participate) return;
+      if (publish.disabled || !me?.can_participate || !compose.isConnected || official !== usingOfficial) return;
+      const origin = feed;
       uploading = true;
       writing++;
       updateComposer();
@@ -799,7 +979,8 @@
         const here = quote && compose.isConnected && quoteDialog.open;
         const original = quote && posts.find((p) => p.id === quote.id);
         if (original) original.quote_count = (original.quote_count || 0) + 1;
-        if (active && homeView()) {
+        if (active && homeView() && feed === origin) {
+          if (feed === "foryou") publishedHere.add(post.id);
           posts = [post, ...posts.filter((item) => item.id !== post.id)];
           renderPage();
           if (here) quoteDialog.opener = list.firstElementChild;
@@ -820,7 +1001,10 @@
     };
     updateComposer();
   }
+  // Mantener separados los borradores y las fotos de las dos cuentas.
+  const personalComposer = compose, officialComposer = composerTemplate.cloneNode(true);
   setupComposer(compose);
+  setupComposer(officialComposer, null, true);
 
   // Cada envío conserva los campos y el error del servidor si hay que corregirlo.
   function openForm(title, html, label, opener, save, danger = false) {
@@ -858,40 +1042,43 @@
   function editProfile(opener) {
     const next = me.handle_changed_at && me.handle_changed_at + 30 * 86400;
     let photo = null, clear = false, avatarError = "";
-    const submit = openForm("Editar mi perfil", `
+    const submit = openForm(editProfileLabel(), `
       <div class="social-tools">
         <span id="social-preview-avatar">${avatar(me)}</span>
         <input type="file" id="social-avatar-file" accept="image/*" hidden>
         <button type="button" class="button" id="social-new-avatar">Cambiar foto</button>
-        <button type="button" class="button" id="social-steam">Usar la de Steam</button>
+        <button type="button" class="button" id="social-steam">${usingOfficial ? "Usar el logo de Nexo" : "Usar la de Steam"}</button>
       </div>
       <label class="field">Nombre visible
         <input name="display_name" required minlength="1" maxlength="40" value="${esc(me.display_name)}">
       </label>
       <label class="field">Usuario (@)
+        ${usingOfficial ? `<input name="handle" readonly value="${esc(me.handle)}" aria-describedby="social-handle-note">
+        <small id="social-handle-note">El usuario oficial (@nexo) no se puede cambiar.</small>` : `
         <input name="handle" required minlength="3" maxlength="20" pattern="[a-z0-9_]{3,20}" autocapitalize="none"
           title="De 3 a 20 caracteres. Solo minúsculas, números y guion bajo."
           spellcheck="false" value="${esc(me.handle)}" aria-describedby="social-handle-note">
         <small id="social-handle-note">De 3 a 20 caracteres. Solo minúsculas, números y guion bajo.
-          Puedes cambiarlo una vez cada 30 días.${next * 1000 > Date.now() ? " Próximo cambio a partir del " + esc(absolute(next)) + "." : ""}</small>
+          Puedes cambiarlo una vez cada 30 días.${next * 1000 > Date.now() ? " Próximo cambio a partir del " + esc(absolute(next)) + "." : ""}</small>`}
       </label>
       <label class="field">Biografía<textarea name="bio" maxlength="300" rows="3">${esc(me.bio)}</textarea></label>`,
     "Guardar", opener, async (data) => {
       data.display_name = data.display_name.trim();
       if (!data.display_name) throw new Error("Escribe un nombre visible.");
-      if (data.handle === me.handle) delete data.handle;
+      if (usingOfficial || data.handle === me.handle) delete data.handle;
       if (clear) data.avatar_clear = true;
       else if (photo) data.avatar = photo.data;
       const updated = await write("/api/social/me", data, "PATCH");
       meSeq++;
-      me = updated;
+      if (!setAccount(updated)) return;
       if (profile && mine(profile)) {
         handle = updated.handle;
         saveLink();
-        profile = updated;
+        profile = me;
         for (const post of posts) {
-          if (mine(post.author)) post.author = updated;
-          if (post.reposted_by && mine(post.reposted_by)) post.reposted_by = updated;
+          if (mine(post.author)) post.author = me;
+          if (post.reposted_by && mine(post.reposted_by)) post.reposted_by = me;
+          if (post.quote?.author && mine(post.quote.author)) post.quote.author = me;
         }
         renderPage();
         dialog.opener = $("#social-profile [data-action=profile]");
@@ -943,7 +1130,7 @@
       const updated = await write("/api/social/mute/" + encodeURIComponent(author.handle),
         { hours: Number(data.hours), reason: data.reason.trim() });
       if (profile?.steam64 === author.steam64) {
-        profile = updated;
+        profile.muted_until = updated.muted_until;
         renderPage();
         dialog.opener = $("#social-profile [data-action=unmute]");
       }
@@ -982,14 +1169,7 @@
     return `<article class="card social-comment${comment.hidden ? " social-hidden" : ""}" data-comment="${esc(comment.id)}" tabindex="-1">
       <div class="social-row">
         ${authorLink(author)}<span class="social-time">${dateTag(comment.created_at)}</span>
-        <details class="social-menu" name="social-menu">
-          <summary aria-label="Opciones del comentario">${icon("move")}</summary>
-          <div>
-            ${comment.can_moderate && moderate() ? `<button data-action="hide">${comment.hidden ? "Mostrar" : "Ocultar"}</button>` : ""}
-            ${!mine(author) ? `<button data-action="report" ${participantAttrs()}>Denunciar</button>` : ""}
-            ${comment.can_delete ? '<button data-action="delete">Borrar</button>' : ""}
-          </div>
-        </details>
+        ${optionsMenu(comment, true)}
       </div>
       ${comment.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
       <p class="social-text" dir="auto">${linkedText(comment)}</p>
@@ -1033,7 +1213,7 @@
       if (cursor) paged = true;
       commentList.lastElementChild?.focus();
     } catch (error) {
-      if (!active || id !== postId) return;
+      if (error === staleActor || !active || id !== postId) return;
       alert.textContent = showError(error);
       alert.hidden = false;
     } finally {
@@ -1078,7 +1258,7 @@
     }
     if (action === "delete") {
       openForm("Borrar comentario", "<p>Se borrará el comentario. ¿Quieres continuar?</p>", "Borrar", opener, async () => {
-        await write(path, undefined, "DELETE");
+        await write(path, undefined, "DELETE", usingOfficial && mine(comment.author));
         dialog.opener = apply({ deleted: true });
         toast("Comentario borrado.");
       }, true);
@@ -1095,7 +1275,7 @@
   }
 
   async function repost(post) {
-    const before = seq;
+    const before = seq, actor = actorSeq;
     let removedAt = -1;
     let shared = post.reposted_by_me, count = post.repost_count;
     const paint = (pressed, total) => {
@@ -1107,9 +1287,9 @@
       list.renderedHTML = null;
       button.disabled = pendingReposts.has(post.id) || !me.can_participate;
       button.setAttribute("aria-pressed", String(pressed));
-      button.setAttribute("aria-label", "Compartir, " + total);
+      button.setAttribute("aria-label", asActor("Compartir") + ", " + total);
       button.querySelector("span").textContent = total;
-      button.nextElementSibling.querySelector("[data-action=repost]").textContent = pressed ? "Dejar de compartir" : "Compartir";
+      button.nextElementSibling.querySelector("[data-action=repost]").textContent = asActor(pressed ? "Dejar de compartir" : "Compartir");
       return button;
     };
     writing++;
@@ -1130,17 +1310,20 @@
     } catch (error) { showError(error); }
     finally {
       writing--;
-      pendingReposts.delete(post.id);
-      const button = paint(shared, count);
-      // No robar el foco si el usuario ha seguido navegando durante la escritura.
-      if (before === seq && document.activeElement === document.body) {
-        if (removedAt >= 0) focusAfter(removedAt).focus();
-        else button?.focus({ preventScroll: true });
+      if (actor === actorSeq) {
+        pendingReposts.delete(post.id);
+        const button = paint(shared, count);
+        // No robar el foco si el usuario ha seguido navegando durante la escritura.
+        if (before === seq && document.activeElement === document.body) {
+          if (removedAt >= 0) focusAfter(removedAt).focus();
+          else button?.focus({ preventScroll: true });
+        }
       }
     }
   }
 
   async function like(post) {
+    const actor = actorSeq;
     let liked = post.liked_by_me, count = post.like_count;
     // Al cargar más se reconstruyen las tarjetas. Resolver sobre el botón actual.
     const paint = (pressed, total) => {
@@ -1152,7 +1335,7 @@
       list.renderedHTML = null; // El estado del botón ya no coincide con la caché de put().
       button.disabled = pendingLikes.has(post.id) || !me.can_participate;
       button.setAttribute("aria-pressed", String(pressed));
-      button.setAttribute("aria-label", "Me gusta, " + total);
+      button.setAttribute("aria-label", asActor("Me gusta") + ", " + total);
       button.querySelector("span").textContent = total;
     };
     writing++;
@@ -1166,8 +1349,10 @@
       showError(error);
     } finally {
       writing--;
-      pendingLikes.delete(post.id);
-      paint(liked, count);
+      if (actor === actorSeq) {
+        pendingLikes.delete(post.id);
+        paint(liked, count);
+      }
     }
   }
 
@@ -1207,6 +1392,8 @@
     const post = report?.post || posts.find((p) => p.id === Number(card.dataset.post));
     if (!post) return;
     if (report?.kind === "comment" && action !== "resolve") return commentAction(button, action, card, report.comment);
+    // Los estados de «Me gusta» y «Compartir» del hilo de moderación son personales.
+    if (action === "open-official") return navigate({ post: post.id }, true);
     if (action === "comment") {
       if (postId) return focusComments();
       return navigate({ post: post.id, compose: true }, true);
@@ -1226,9 +1413,9 @@
     if (action === "view") {
       button.disabled = true;
       try {
-        const fullPost = await request(path);
+        const fullPost = await actorRequest(path, undefined, "GET", false);
         if (!active || !button.isConnected || dialog.open || viewer.open) return;
-        if (fullPost.media.length) viewPhotos(fullPost.media, 0, button);
+        if (fullPost.media.length) viewPhotos(fullPost.media, 0, button, false);
         else toast("Esta publicación no tiene fotos.");
       } catch (error) {
         if (active && button.isConnected) showError(error);
@@ -1246,7 +1433,7 @@
     } else if (action === "delete") {
       openForm("Borrar publicación", "<p>Se borrará la publicación y dejará de verse en Nexo. ¿Quieres continuar?</p>",
         "Borrar", opener, async () => {
-          await write(path, undefined, "DELETE");
+          await write(path, undefined, "DELETE", usingOfficial && mine(post.author));
           updatePost(post, { deleted: true });
           dialog.opener = focusAfter(index);
           toast("Publicación borrada.");
@@ -1294,9 +1481,10 @@
     }
   }
 
-  // Los avisos pertenecen a la sesión, incluso fuera de la pestaña Nexo.
+  // La cabecera del panel siempre muestra la cuenta personal, incluso fuera de Nexo.
   const MAX_UNREAD_PAGES = 3;
   let unread = null, baseline = null, alertVersion = 0, pollSeq = 0, groupSeq = 0;
+  let officialUnread = null, officialCountSeq = 0;
   let polling = false, marking = false, groupItems = [], pendingToast = null;
   function renderAlertCount() {
     updateHeaderCount("social", unread);
@@ -1305,20 +1493,29 @@
       nav.title = unread ? `Nexo, ${unread} ${unread === 1 ? "aviso" : "avisos"} sin leer` : "Nexo";
       nav.setAttribute("aria-label", nav.title);
     }
-    $("#social-alerts .sr-only").hidden = !unread;
-    for (const id of ["#nav-social-count", "#social-unread"]) {
+    const current = usingOfficial ? officialUnread : unread;
+    const pending = !current ? "" : usingOfficial ?
+      `, ${current} ${current === 1 ? "aviso" : "avisos"} sin leer` : ` ${current} sin leer`;
+    $("#social-alerts").setAttribute("aria-label", alertsLabel() + pending);
+    const description = $("#social-official .sr-only");
+    description.hidden = !officialUnread;
+    description.textContent = officialUnread === 1 ? " aviso sin leer" : " avisos sin leer";
+    for (const [id, value] of [["#nav-social-count", unread], ["#social-unread", current], ["#social-official-count", officialUnread]]) {
       if (!$(id)) continue;
-      setCount(id, unread);
-      $(id).hidden = !unread;
+      setCount(id, value);
+      $(id).hidden = !value;
     }
-    $("#social-read-all").disabled = marking || !unread;
+    $("#social-read-all").disabled = marking || !current;
     $("#social-read-group").hidden = !unread;
     $("#social-read-group").disabled = marking;
   }
-  function setUnread(value) {
+  function setUnread(value, official = false) {
     if (!validCount(value)) return;
-    unread = value;
-    if (!unread) pendingToast = null;
+    if (official) officialUnread = value;
+    else {
+      unread = value;
+      if (!unread) pendingToast = null;
+    }
     renderAlertCount();
   }
   function alertPhrase(item) {
@@ -1328,20 +1525,20 @@
       quote: "ha citado tu publicación", follow: "ha empezado a seguirte",
     }[item.kind];
   }
-  function alertCard(item) {
+  function alertCard(item, official = usingOfficial) {
     const { actor } = item;
     const where = item.kind !== "mention" ? "" : item.comment_id ? " en un comentario" : " en una publicación";
     return `<button type="button" class="social-alert card${item.read ? "" : " social-new"}" data-alert="${esc(item.id)}">
-      ${avatar(actor)}<span class="social-alert-body">
+      ${avatar(actor, official)}<span class="social-alert-body">
         ${item.read ? "" : '<span class="sr-only">Sin leer. </span>'}
-        <span><strong>${esc(actor.display_name)}</strong> ${esc(alertPhrase(item))}${where}</span>
+        <span><strong>${esc(actor.display_name)}</strong>${marks(actor)} ${esc(alertPhrase(item))}${where}</span>
         ${item.excerpt ? `<span dir="auto" class="muted">${esc(item.excerpt)}</span>` : ""}
         ${dateTag(item.created_at)}
       </span></button>`;
   }
   function renderGroup(error = "") {
     const focused = unreadList.contains(document.activeElement) && document.activeElement.dataset.alert;
-    put(unreadList, groupItems.map((item) => `<li>${alertCard(item)}</li>`).join(""));
+    put(unreadList, groupItems.map((item) => `<li>${alertCard(item, false)}</li>`).join(""));
     const incomplete = groupItems.length < unread;
     $("#social-see-all").hidden = !incomplete && !error;
     $("#social-mentions-status").textContent = error || (incomplete ? "Hay más avisos sin leer en el historial." :
@@ -1375,28 +1572,33 @@
       if (ticket === groupSeq) unreadList.removeAttribute("aria-busy");
     }
   }
-  async function markRead(item) {
+  async function markRead(item, official = usingOfficial) {
     if (marking || !allowedView("social")) return false;
     marking = true;
     writing++;
-    pollSeq++;
+    if (official) officialCountSeq++;
+    else pollSeq++;
     alertVersion++;
     renderAlertCount();
     try {
-      const result = await write("/api/social/alerts/read", item ? { ids: [item.id] } : { all: true });
-      baseline = result.unread;
-      if (!item || pendingToast?.latest.id === item.id) pendingToast = null;
-      else if (pendingToast) {
-        pendingToast.count = Math.min(pendingToast.count - 1, result.unread);
-        if (pendingToast.count <= 0) pendingToast = null;
+      const result = await write("/api/social/alerts/read", item ? { ids: [item.id] } : { all: true }, "POST", official);
+      if (!official) {
+        baseline = result.unread;
+        if (!item || pendingToast?.latest.id === item.id) pendingToast = null;
+        else if (pendingToast) {
+          pendingToast.count = Math.min(pendingToast.count - 1, result.unread);
+          if (pendingToast.count <= 0) pendingToast = null;
+        }
+        groupItems = item ? groupItems.filter((row) => row.id !== item.id) : [];
       }
-      for (const row of alerts) {
-        if (!item || row.id === item.id) row.read = true;
+      setUnread(result.unread, official);
+      if (!official && mentionsDialog.open) renderGroup();
+      if (official === usingOfficial && active && alertsView && loaded) {
+        for (const row of alerts) {
+          if (!item || row.id === item.id) row.read = true;
+        }
+        renderPage();
       }
-      groupItems = item ? groupItems.filter((row) => row.id !== item.id) : [];
-      setUnread(result.unread);
-      if (mentionsDialog.open) renderGroup();
-      if (active && alertsView && loaded) renderPage();
       return true;
     } catch (error) {
       const message = showError(error);
@@ -1409,16 +1611,23 @@
       renderAlertCount();
     }
   }
-  async function openAlert(item, fromDialog = false) {
+  function personalAlerts() {
+    if (usingOfficial) switchAccount(false, false);
+    if (!personal) rememberAccount();
+    navigate({ alerts: true }, active && !alertsView);
+  }
+  async function openAlert(item, fromDialog = false, official = usingOfficial) {
     if (!item || !allowedView("social")) return;
     const before = seq, tab = state.tab;
-    if (!item.read && !(await markRead(item))) return;
+    if (!item.read && !(await markRead(item, official))) return;
     if (before !== seq || tab !== state.tab) return;
     if (fromDialog) {
       if (!mentionsDialog.open) return;
       mentionsDialog.opener = null;
       mentionsDialog.close();
     }
+    if (!official && usingOfficial) switchAccount(false, false);
+    if (!personal) rememberAccount();
     const destination = item.kind === "follow" ? { profile: item.actor.handle } :
       { post: item.post_id, comment: item.comment_id };
     navigate({ ...destination, fromAlert: item.id }, true);
@@ -1429,14 +1638,14 @@
   $("#social-see-all").onclick = () => {
     mentionsDialog.opener = null;
     mentionsDialog.close();
-    navigate({ alerts: true }, active && !alertsView);
+    personalAlerts();
   };
   $("#social-read-group").onclick = async () => {
-    if (await markRead()) mentionsDialog.querySelector("[data-close]").focus();
+    if (await markRead(null, false)) mentionsDialog.querySelector("[data-close]").focus();
   };
   unreadList.onclick = (event) => {
     const button = event.target.closest("[data-alert]");
-    if (button) openAlert(groupItems.find((item) => item.id === Number(button.dataset.alert)), true);
+    if (button) openAlert(groupItems.find((item) => item.id === Number(button.dataset.alert)), true, false);
   };
   function announceAlerts() {
     if (!pendingToast || document.hidden || $("dialog[open]") || !allowedView("social")) return;
@@ -1447,13 +1656,28 @@
       label: single ? "Ver" : "Ver avisos",
       run() {
         put($("#toast"), "");
-        if (single) openAlert(latest);
-        else navigate({ alerts: true }, active && !alertsView);
+        if (single) openAlert(latest, false, false);
+        else personalAlerts();
       },
     });
   }
+  async function checkOfficialCount() {
+    if (!active || accounts.hidden || document.hidden || marking) return;
+    const ticket = ++officialCountSeq;
+    try {
+      // Este contador pertenece al selector, independientemente de la cuenta activa.
+      const result = await request(actorPath("/api/social/alerts/count", true));
+      if (ticket === officialCountSeq && !document.hidden) setUnread(result.unread, true);
+    } catch (error) {
+      if (ticket !== officialCountSeq) return;
+      if (officialDenied(error)) losePermission();
+      else if (error.status === 403) showError(error);
+      // El siguiente sondeo reintenta los fallos transitorios.
+    }
+  }
   async function checkAlerts() {
     if (!allowedView("social") || document.hidden || marking) return;
+    checkOfficialCount();
     const ticket = ++pollSeq;
     try {
       const result = await request("/api/social/alerts/count");
@@ -1472,7 +1696,8 @@
       baseline = unread;
       if (changed && mentionsDialog.open) showUnread();
       announceAlerts();
-    } catch {
+    } catch (error) {
+      if (ticket === pollSeq && error.status === 403) showError(error);
       // Conservar el último total si falla el sondeo. Se reintenta en el próximo ciclo.
     }
   }
@@ -1487,8 +1712,14 @@
 
   function toggleShare(button, open) {
     button.setAttribute("aria-expanded", String(open));
-    button.nextElementSibling.hidden = !open;
-    if (open) button.nextElementSibling.querySelector("button").focus({ preventScroll: true });
+    const options = button.nextElementSibling;
+    options.hidden = !open;
+    if (open) {
+      if (usingOfficial && options.getBoundingClientRect().top < banner.getBoundingClientRect().bottom) {
+        options.scrollIntoView({ block: "center" });
+      }
+      options.querySelector("button").focus({ preventScroll: true });
+    }
   }
   root.addEventListener("toggle", (event) => {
     const menu = event.target;

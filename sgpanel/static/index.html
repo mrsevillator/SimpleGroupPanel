@@ -170,13 +170,24 @@
     </section>
 
     <section id="tab-social" class="view" role="tabpanel" aria-labelledby="nav-social" hidden>
+      <div id="social-official-banner" role="status" hidden>
+        <strong><span data-icon="alert"></span>Estás usando la cuenta oficial Nexo</strong>
+        <button id="social-return" class="button">Volver a mi cuenta</button>
+      </div>
       <div class="view-title">
         <h1 tabindex="-1">Nexo</h1>
         <div class="social-tools">
-          <button id="social-alerts" class="button" aria-pressed="false"><span data-icon="inbox"></span>Avisos <span id="social-unread" class="count" hidden></span><span class="sr-only" hidden> sin leer</span></button>
+          <button id="social-alerts" class="button" aria-pressed="false"><span data-icon="inbox"></span><span id="social-alerts-label">Avisos</span> <span id="social-unread" class="count" hidden></span></button>
           <button id="social-reports" class="button" hidden>Denuncias <span id="social-count" class="count">—</span><span class="sr-only"> abiertas</span></button>
-          <button id="social-mine" class="button" disabled><span data-icon="user"></span>Mi perfil</button>
+          <button id="social-mine" class="button" disabled><span data-icon="user"></span><span id="social-mine-label">Mi perfil</span></button>
         </div>
+      </div>
+      <div id="social-accounts" role="group" aria-label="Cuenta de Nexo" hidden>
+        <button id="social-personal" aria-pressed="true"><span class="social-identity"></span></button>
+        <button id="social-official" aria-pressed="false">
+          <span class="social-identity"></span>
+          <span id="social-official-count" class="count" hidden></span><span class="sr-only" hidden> avisos sin leer</span>
+        </button>
       </div>
       <button id="social-back" hidden><span data-icon="arrow"></span>Volver</button>
       <div id="social-heading" class="social-tools" hidden>
@@ -186,7 +197,8 @@
       <p id="social-reason" class="notice warn" role="status" hidden></p>
       <div id="social-feed" hidden>
         <div class="social-tabs" role="group" aria-label="Publicaciones">
-          <button data-feed="following" aria-pressed="true">Siguiendo</button>
+          <button data-feed="foryou" aria-pressed="true">Para ti</button>
+          <button data-feed="following" aria-pressed="false">Siguiendo</button>
           <button data-feed="recent" aria-pressed="false">Recientes</button>
         </div>
         <form id="social-compose" class="card social-composer" hidden>
@@ -217,6 +229,7 @@
       <section id="social-thread" aria-labelledby="social-comments-title" hidden>
         <h2 id="social-comments-title" tabindex="-1">Comentarios</h2>
         <form id="social-comment-form" class="card social-composer">
+          <div id="social-comment-author" class="social-identity" hidden></div>
           <p id="social-comment-reason" class="notice warn" hidden></p>
           <textarea id="social-comment" rows="2" maxlength="1000" aria-label="Escribe un comentario"
                     aria-describedby="social-comment-length social-comment-reason" placeholder="Escribe un comentario…" required disabled></textarea>

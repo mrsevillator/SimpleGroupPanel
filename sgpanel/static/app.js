@@ -1153,7 +1153,18 @@ Object.assign(auditActions, {
   social_comment_delete: "Borrar comentario", social_comment_hide: "Ocultar comentario", social_comment_unhide: "Mostrar comentario",
   social_report: "Denunciar", social_report_resolve: "Resolver denuncia",
   social_mute: "Silenciar cuenta en Nexo", social_unmute: "Quitar silencio en Nexo",
+  social_like: "Dar me gusta", social_unlike: "Quitar me gusta",
+  social_repost: "Compartir", social_unrepost: "Dejar de compartir",
+  social_follow: "Seguir", social_unfollow: "Dejar de seguir",
+  social_comment_create: "Comentar", social_profile_update: "Editar perfil",
+  social_alerts_read: "Marcar avisos leídos",
 });
+const officialAuditActions = new Set([
+  "social_post_create", "social_post_edit", "social_post_delete",
+  "social_comment_create", "social_comment_delete", "social_like", "social_unlike",
+  "social_repost", "social_unrepost", "social_follow", "social_unfollow",
+  "social_profile_update", "social_alerts_read",
+]);
 const endReasons = { logout: "Salió del panel", idle_timeout: "Inactividad", absolute_timeout: "Tope de duración", revoked: "Revocada", disabled: "Cuenta deshabilitada" };
 const steamLoginFailures = {
   timeout: "Steam no respondió a tiempo.",
@@ -1170,7 +1181,8 @@ function renderAudit(entries) {
     let detail = e.detail;
     if (e.action === "session_end") detail = endReasons[detail] || detail;
     if (e.action === "login_failed" && Object.hasOwn(steamLoginFailures, detail)) detail = detail + " · " + steamLoginFailures[detail];
-    return `<tr><td class="mono">${timeTag(e.at_iso, true)}</td><td>${esc(auditActions[e.action] || e.action)}${scope}</td>
+    const asNexo = officialAuditActions.has(e.action) && /(?:^|\s)as=nexo(?:\s|$)/.test(detail) ? " como Nexo" : "";
+    return `<tr><td class="mono">${timeTag(e.at_iso, true)}</td><td>${esc(auditActions[e.action] || e.action)}${asNexo}${scope}</td>
       <td class="mono">${actor}<span class="secondary">${esc(provenance)}</span></td><td class="mono">${linkedPlayers(e.target || "—", "target:" + e.id)}</td><td>${badge(...result)}</td><td>${linkedPlayers(detail || "—", "audit-detail:" + e.id)}</td></tr>`;
   }).join("") || empty(6, "Sin entradas de auditoría."));
 }
@@ -5512,11 +5524,12 @@ const permissionNames = {
   "incidents.manage": "Resolver incidencias", "audit.view": "Ver sesiones y auditoría", "users.view": "Ver cuentas", "chat.use": "Usar el chat de administración",
   "chatty.view": "Ver Chatty", "chatty.manage": "Gestionar Chatty",
   "social.moderate": "Moderar la red social",
+  "social.official": "Usar la cuenta oficial Nexo", "social.badge": "Llevar la etiqueta Admin",
   "tasks.view": "Ver tareas", "tasks.edit": "Editar tareas", "players.notes": "Editar notas, Twitch y usuario del jugador", "perms.grant": "Gestionar permisos",
 };
 function panelPermissions() {
   // Notas, tareas, Chatty, Nexo y las listas de CFTools solo existen en el central.
-  return Object.keys(permissionNames).filter((perm) => server || (perm !== "players.notes" && perm !== "social.moderate" &&
+  return Object.keys(permissionNames).filter((perm) => server || (perm !== "players.notes" && !perm.startsWith("social.") &&
     !perm.startsWith("tasks.") && !perm.startsWith("chatty.") && !entryLists.some((list) => list.perm === perm)));
 }
 const roleTemplates = {
@@ -5526,7 +5539,9 @@ const roleTemplates = {
     if (server) perms.push("tasks.view", "tasks.edit");
     return perms;
   },
-  get Admin() { return panelPermissions().filter((perm) => perm !== "perms.grant"); },
+  get Admin() {
+    return panelPermissions().filter((perm) => !["perms.grant", "social.official", "social.badge"].includes(perm));
+  },
 };
 let accessRows = [];
 let altView = null;

@@ -15,9 +15,6 @@ from sgpanel.perms import PERMISSIONS
 
 APP_JS = Path(__file__).resolve().parents[1] / "sgpanel" / "static" / "app.js"
 
-#: Permisos del central pendientes de incorporar a la interfaz.
-PENDING_UI: frozenset[str] = frozenset({"social.official", "social.badge"})
-
 
 def _ui_permission_names() -> set[str]:
     text = APP_JS.read_text(encoding="utf-8")
@@ -30,4 +27,4 @@ def test_ui_lists_every_backend_permission() -> None:
     ui = _ui_permission_names()
     assert ui <= set(PERMISSIONS), f"permisos desconocidos en la interfaz: {ui - set(PERMISSIONS)}"
     missing = set(PERMISSIONS) - ui
-    assert missing <= PENDING_UI, f"faltan permisos en la interfaz: {missing - PENDING_UI}"
+    assert not missing, f"faltan permisos en la interfaz: {missing}"

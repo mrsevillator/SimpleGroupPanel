@@ -15,6 +15,75 @@
 .social-tools { flex-wrap: wrap; }
 #tab-social .button, #social-dialog .button, #social-quote .button { min-height: 36px; }
 #tab-social .view-title [aria-pressed=true] { background: var(--accent-bg); border-color: var(--accent-ink); }
+#social-accounts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+}
+#social-accounts button, .social-identity, .social-writing > span:has(strong) {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--s2);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+#social-accounts button {
+  min-height: 48px;
+  padding: 6px var(--s2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+#social-accounts button:hover { border-color: var(--edge); }
+#social-accounts button[aria-pressed=true] {
+  border-color: var(--accent-ink);
+  background: var(--accent-bg);
+  box-shadow: inset 0 -2px var(--accent-ink);
+}
+#social-accounts .social-face, #social-comment-author .social-face { width: 30px; height: 30px; font-size: 14px; }
+#social-official-count { margin-left: auto; color: var(--amber); background: var(--amber-bg); }
+#social-official-banner {
+  position: sticky;
+  top: var(--social-top, var(--bar));
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  margin-bottom: var(--s3);
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 2px solid var(--amber);
+  box-shadow: var(--shadow);
+}
+/* Por encima de los menús de las tarjetas (6), sin cubrir el buscador del panel al cerrarlos. */
+#tab-social:has(.social-menu[open], [data-action=share][aria-expanded=true]) #social-official-banner { z-index: 7; }
+#social-official-banner strong { display: flex; align-items: center; gap: var(--s2); text-wrap: balance; }
+#social-official-banner .icon { width: 20px; height: 20px; }
+#social-return { flex: none; background: var(--amber); color: var(--bg); border-color: var(--amber); }
+#social-return:hover { background: var(--bg); color: var(--amber); }
+/* El scroll-padding del panel ya reserva --bar y el margen del foco. */
+#social-official-banner:not([hidden]) ~ :focus,
+#social-official-banner:not([hidden]) ~ * :focus {
+  scroll-margin-top: calc(var(--social-top, var(--bar)) - var(--bar) + var(--social-banner-height, 88px));
+}
+.social-writing > span:has(strong) { grid-column: 1 / -1; }
+.social-writing > span:has(strong) + textarea { grid-column: 1 / -1; }
+.social-mark {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: var(--small-radius);
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 550;
+  vertical-align: 1px;
+}
+.social-verified { color: var(--blue); background: var(--blue-bg); }
+.social-admin { color: var(--muted); background: var(--raised); border: 1px solid var(--line); }
+.social-pinned .icon { width: 14px; height: 14px; }
 #social-heading { justify-content: space-between; margin-block: var(--s3); }
 #social-heading h2 { min-width: 0; }
 #nav-social-count, #social-unread { color: var(--amber); background: var(--amber-bg); }
@@ -34,6 +103,7 @@
   border-bottom: 1px solid var(--line);
   margin-bottom: var(--s3);
 }
+#social-feed .social-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .social-tabs button {
   position: relative;
   min-height: 44px;
@@ -113,7 +183,8 @@
 .social-post { overflow: visible; padding-bottom: 6px; }
 .social-author { gap: var(--s3); text-align: left; min-height: 44px; }
 .social-author > span:last-child, .social-person .social-row > div { min-width: 0; }
-.social-author strong { display: block; font-size: 14px; }
+.social-author strong { font-size: 14px; }
+.social-author .social-handle { display: block; }
 .social-face {
   position: relative;
   display: grid;
@@ -161,7 +232,7 @@
 .social-actions { flex-wrap: wrap; margin: 6px 0 0 -8px; gap: var(--s3); }
 .social-actions > button, [data-action=share] { display: flex; align-items: center; gap: 6px; }
 .social-share { position: relative; }
-.social-share-options { width: 174px; left: 0; right: auto; bottom: calc(100% + 6px); }
+.social-share-options { width: min(230px, 60vw); left: 0; right: auto; bottom: calc(100% + 6px); }
 [data-action=share][aria-pressed=true] { color: var(--blue); background: var(--blue-bg); }
 .social-shared { color: var(--muted); font-size: 12px; margin-bottom: var(--s2); }
 .social-shared time { flex: none; }
@@ -290,6 +361,7 @@ button.social-time { min-height: 38px; }
 .social-report [data-detail] { margin-top: var(--s3); }
 #social-fields { display: grid; gap: var(--s4); }
 #social-dialog [role=alert] { margin-block: var(--s3) 0; }
+#social-dialog input[readonly] { background: var(--inset); color: var(--muted); border-style: dashed; }
 #social-viewer[open] {
   color-scheme: dark;
   margin: 0;
@@ -326,6 +398,12 @@ button.social-time { min-height: 38px; }
   #social-read-group, #social-see-all { min-height: 44px; }
   #tab-social :is(.icon-button, summary), #social-dialog .icon-button, #social-quote .icon-button { width: 44px; }
   #tab-social .view-title .button, .social-composer button { padding-inline: 8px; }
+  #social-accounts button, #social-accounts .social-identity { gap: 5px; }
+  #social-accounts button { padding-inline: 6px; }
+  #social-accounts .social-mark { display: table; margin: 2px 0 0; }
+  #social-official-banner { padding: 6px var(--s2) 6px var(--s3); font-size: 13px; }
+  #social-return { padding-inline: 8px; }
+  .social-composer [id$="-publish"] { margin-left: auto; }
   .social-composer [type=submit] { min-width: 78px; }
   .social-composer .social-tools, .social-actions { gap: 6px; }
   .social-composer [id$="-add"] { gap: 5px; }
@@ -342,5 +420,5 @@ button.social-time { min-height: 38px; }
   .social-photos:not(.social-grid-1) { aspect-ratio: 1.25; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .social-tabs button, .social-like, .social-composer [id$="-add"] { transition: background-color var(--motion), color var(--motion); }
+  #social-accounts button, .social-tabs button, .social-like, .social-composer [id$="-add"] { transition: background-color var(--motion), color var(--motion); }
 }

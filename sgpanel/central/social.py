@@ -114,7 +114,12 @@ FORYOU_RECOMMENDED_WINDOW_SECONDS = 7 * 86400
 FORYOU_AFFINITY_WINDOW_SECONDS = 30 * 86400
 FORYOU_CANDIDATE_LIMIT = 1000
 FORYOU_MAX_PER_AUTHOR = 2
-FORYOU_MAX_PAGE = 1000
+#: Desvío máximo de reloj admitido en el `t0` de un cursor de «Para ti».
+FORYOU_CLOCK_SKEW_SECONDS = 300
+#: Versión del cursor propio de «Para ti» (`fy1:p:<t0>:<página>` mientras
+#: duran fijados y recomendados, `fy1:a:<t0>:<created_at>:<id>` en los
+#: anteriores), en base64url sin relleno.
+FORYOU_CURSOR_VERSION = "fy1"
 SEEN_RETENTION_SECONDS = 30 * 86400
 SEEN_CLEANUP_INTERVAL_SECONDS = 3600.0
 
@@ -391,6 +396,67 @@ def init_db(db_path: str | Path) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# -- cursor de «Para ti» --------------------------------------------------------
+
+#: Solo el alfabeto de base64url sin relleno.
+_FORYOU_CURSOR_TEXT_RE = re.compile(r"[A-Za-z0-9_-]+")
+#: Campos numéricos sin signo, sin espacios y sin signos de más.
+_FORYOU_CURSOR_NUMBER_RE = re.compile(r"[0-9]+")
+
+
+def _encode_foryou_cursor(raw: str) -> str:
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def encode_foryou_page_cursor(t0: int, page: int) -> str:
+    """Cursor opaco de «Para ti» con `t0` y número de página (fijados y recomendados)."""
+    return _encode_foryou_cursor(
+        f"{FORYOU_CURSOR_VERSION}:p:{int(t0)}:{int(page)}"
+    )
+
+
+def encode_foryou_after_cursor(t0: int, created_at: int, post_id: int) -> str:
+    """Cursor opaco de «Para ti» con `t0` y posición `(created_at, id)` de los anteriores."""
+    return _encode_foryou_cursor(
+        f"{FORYOU_CURSOR_VERSION}:a:{int(t0)}:{int(created_at)}:{int(post_id)}"
+    )
+
+
+def decode_foryou_cursor(cursor: str) -> tuple[str, int, int, int]:
+    """`encode_foryou_*` al revés; `ValueError` ante cualquier cursor raro.
+
+    Devuelve `("page", t0, página, 0)` o `("after", t0, created_at, id)`.
+    """
+    text = str(cursor or "").strip()
+    if not text or _FORYOU_CURSOR_TEXT_RE.fullmatch(text) is None:
+        raise ValueError("cursor que no es base64url")
+    try:
+        raw = base64.b64decode(
+            text + "=" * (-len(text) % 4), altchars=b"-_", validate=True
+        ).decode("utf-8")
+    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
+        raise ValueError("cursor que no es base64url") from exc
+    fields = raw.split(":")
+    if not fields or fields[0] != FORYOU_CURSOR_VERSION:
+        raise ValueError("cursor de otra versión")
+    if len(fields) == 4 and fields[1] == "p":
+        kind = "page"
+    elif len(fields) == 5 and fields[1] == "a":
+        kind = "after"
+    else:
+        raise ValueError("cursor incompleto o con campos de más")
+    numbers = fields[2:]
+    if any(_FORYOU_CURSOR_NUMBER_RE.fullmatch(part) is None for part in numbers):
+        raise ValueError("cursor ilegible")
+    values = [int(part) for part in numbers]
+    if kind == "page":
+        return "page", values[0], values[1], 0
+    t0, created_at, post_id = values
+    if post_id > MAX_RECORD_ID:
+        raise ValueError("cursor fuera de rango")
+    return "after", t0, created_at, post_id
 
 
 # -- validación ---------------------------------------------------------------
@@ -2002,6 +2068,16 @@ class SocialStore:
         except ValueError:
             raise SocialValidationError("cursor inválido") from None
 
+    @staticmethod
+    def _parse_foryou_cursor(cursor: str | None) -> tuple[str, int, int, int] | None:
+        """Cursor de «Para ti» (formato propio `fy1`); 400 si no es válido."""
+        if cursor is None or str(cursor).strip() == "":
+            return None
+        try:
+            return decode_foryou_cursor(str(cursor))
+        except ValueError:
+            raise SocialValidationError("cursor inválido") from None
+
     def _event_feed(
         self,
         conn: Any,
@@ -2111,7 +2187,10 @@ class SocialStore:
         """Página de feed: `following`, `recent` o `foryou` («Para ti»)."""
         if tab not in ("following", "recent", "foryou"):
             raise SocialValidationError("tab inválida (following, recent o foryou)")
-        position = self._parse_cursor(cursor)
+        foryou_position = (
+            self._parse_foryou_cursor(cursor) if tab == "foryou" else None
+        )
+        position = None if tab == "foryou" else self._parse_cursor(cursor)
         account = str(viewer[0])
         can_moderate = bool(viewer[1])
         size = max(1, int(limit))
@@ -2121,7 +2200,7 @@ class SocialStore:
                 return self._foryou_feed(
                     conn,
                     viewer,
-                    position,
+                    foryou_position,
                     size,
                     steam_avatars,
                     admin_accounts,
@@ -2193,21 +2272,28 @@ class SocialStore:
         self,
         conn: Any,
         viewer: tuple[str, bool],
-        position: tuple[float, int] | None,
+        position: tuple[str, int, int, int] | None,
         size: int,
         steam_avatars: dict[str, str] | None,
         admin_accounts: Iterable[str] | None,
     ) -> dict[str, Any]:
         """Página de «Para ti»: fijados, recomendados y anteriores (estable por `t0`)."""
         account = str(viewer[0])
+        now = self._stamp()
+        kind = "page"
+        page_no = 0
+        after: tuple[int, int] | None = None
         if position is None:
-            t0 = self._stamp()
-            page_no = 0
+            t0 = now
         else:
-            t0 = int(position[0])
-            page_no = int(position[1])
-            if t0 < 0 or page_no < 0 or page_no > FORYOU_MAX_PAGE:
+            kind, raw_t0, first, second = position
+            t0 = int(raw_t0)
+            if t0 < 0 or t0 > now + FORYOU_CLOCK_SKEW_SECONDS:
                 raise SocialValidationError("cursor inválido")
+            if kind == "page":
+                page_no = int(first)
+            else:
+                after = (int(first), int(second))
         pinned_cutoff = t0 - FORYOU_PINNED_WINDOW_SECONDS
         rec_cutoff = t0 - FORYOU_RECOMMENDED_WINDOW_SECONDS
 
@@ -2226,34 +2312,184 @@ class SocialStore:
                 (account, OFFICIAL_ACCOUNT, pinned_cutoff, t0, t0, t0, t0),
             ).fetchall():
                 pinned_ids.append(int(row["id"]))
-        pinned_set = set(pinned_ids)
+        pinned_exclusion_sql = ""
+        pinned_exclusion_params: list[int] = []
+        if pinned_ids:
+            pinned_exclusion_sql = (
+                " AND p.id NOT IN (" + ", ".join("?" * len(pinned_ids)) + ")"
+            )
+            pinned_exclusion_params = list(pinned_ids)
 
-        # 2. Recomendados: preselección de los 1.000 más recientes de 7 días.
+        def older_query(below: tuple[int, int], count: int) -> list[dict[str, Any]]:
+            """Anteriores (keyset) estrictamente por debajo de `below`.
+
+            Excluye propios, fijados (que no entran en anteriores) y lo borrado
+            u oculto por su estado actual, en el propio SQL, sin desplazar nada.
+            """
+            at, post_id = below
+            rows = conn.execute(
+                "SELECT p.id, p.author, p.created_at FROM social_posts p "
+                "WHERE (p.created_at < ? OR (p.created_at = ? AND p.id < ?)) "
+                "AND p.author <> ? AND p.deleted_at IS NULL AND p.hidden_at IS NULL"
+                + pinned_exclusion_sql
+                + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+                (at, at, post_id, account, *pinned_exclusion_params, int(count)),
+            ).fetchall()
+            return [
+                {
+                    "id": int(row["id"]),
+                    "author": str(row["author"]),
+                    "created_at": int(row["created_at"]),
+                }
+                for row in rows
+            ]
+
+        older_exhausted = False
+        older_buffer: list[dict[str, Any]] = []
+        older_pos: tuple[int, int] = (0, 0)
+
+        def older_take(count: int) -> list[dict[str, Any]]:
+            """Hasta `count` anteriores en orden, avanzando la posición keyset."""
+            nonlocal older_exhausted, older_pos
+            taken: list[dict[str, Any]] = []
+            while len(taken) < count and not older_exhausted:
+                if not older_buffer:
+                    need = count - len(taken)
+                    batch = older_query(older_pos, need + 1)
+                    if not batch:
+                        older_exhausted = True
+                        break
+                    older_buffer.extend(batch)
+                    older_pos = (batch[-1]["created_at"], batch[-1]["id"])
+                    if len(batch) <= need:
+                        older_exhausted = True
+                take = min(count - len(taken), len(older_buffer))
+                taken.extend(older_buffer[:take])
+                del older_buffer[:take]
+            return taken
+
+        def older_has_more() -> bool:
+            """¿Queda algún anterior por debajo de la posición actual?"""
+            nonlocal older_exhausted, older_pos
+            if older_buffer:
+                return True
+            if older_exhausted:
+                return False
+            batch = older_query(older_pos, 1)
+            if not batch:
+                older_exhausted = True
+                return False
+            older_buffer.extend(batch)
+            older_pos = (batch[-1]["created_at"], batch[-1]["id"])
+            return True
+
+        def finish(
+            page_entries: list[tuple[int, bool]], next_cursor: str | None
+        ) -> dict[str, Any]:
+            pinned_output_ids: set[int] = set()
+            posts: list[dict[str, Any]] = []
+            if page_entries:
+                ids = [pid for pid, _ in page_entries]
+                placeholders = ", ".join("?" * len(ids))
+                rows_by_id = {
+                    int(row["id"]): row
+                    for row in conn.execute(
+                        f"SELECT * FROM social_posts WHERE id IN ({placeholders})",
+                        tuple(ids),
+                    ).fetchall()
+                }
+                visible_rows = []
+                for pid, is_pinned in page_entries:
+                    row = rows_by_id.get(pid)
+                    if (
+                        row is None
+                        or row["deleted_at"] is not None
+                        or row["hidden_at"] is not None
+                    ):
+                        continue
+                    visible_rows.append(row)
+                    if is_pinned:
+                        pinned_output_ids.add(pid)
+                posts = self._posts_json(
+                    conn,
+                    visible_rows,
+                    viewer,
+                    steam_avatars,
+                    admin_accounts=admin_accounts,
+                )
+                for post in posts:
+                    post["pinned"] = int(post["id"]) in pinned_output_ids
+                    post["reposted_by"] = None
+                    post["reposted_at"] = None
+                for pid in sorted(pinned_output_ids):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO social_seen (steam64, post_id, seen_at) "
+                        "VALUES (?, ?, ?)",
+                        (account, pid, t0),
+                    )
+            # La limpieza mide los 30 días desde la hora actual, nunca desde `t0`.
+            self._maybe_cleanup_seen(conn, now)
+            conn.commit()
+            return {"posts": posts, "next_cursor": next_cursor}
+
+        # 2. Recomendados: preselección de los 1.000 más recientes de 7 días que
+        # no sean fijados (se pide uno más para saber si llegó al tope).
         raw_rows = conn.execute(
             "SELECT p.id, p.author, p.created_at FROM social_posts p "
             "WHERE p.created_at > ? AND p.created_at <= ? "
             "AND p.author <> ? "
             "AND (p.deleted_at IS NULL OR p.deleted_at > ?) "
-            "AND (p.hidden_at IS NULL OR p.hidden_at > ?) "
-            "ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+            "AND (p.hidden_at IS NULL OR p.hidden_at > ?)"
+            + pinned_exclusion_sql
+            + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
             (
                 rec_cutoff,
                 t0,
                 account,
                 t0,
                 t0,
-                FORYOU_CANDIDATE_LIMIT + len(pinned_set),
+                *pinned_exclusion_params,
+                FORYOU_CANDIDATE_LIMIT + 1,
             ),
         ).fetchall()
+        capped = len(raw_rows) > FORYOU_CANDIDATE_LIMIT
         candidates = [
             {
                 "id": int(row["id"]),
                 "author": str(row["author"]),
                 "created_at": int(row["created_at"]),
             }
-            for row in raw_rows
-            if int(row["id"]) not in pinned_set
-        ][:FORYOU_CANDIDATE_LIMIT]
+            for row in raw_rows[:FORYOU_CANDIDATE_LIMIT]
+        ]
+        # Dónde empiezan los anteriores: si la preselección llegó al tope de
+        # 1.000, justo debajo de su última fila; si no, en t0 − 7 días. Así
+        # ningún post se queda fuera.
+        older_start: tuple[int, int]
+        if capped and candidates:
+            older_start = (
+                int(candidates[-1]["created_at"]),
+                int(candidates[-1]["id"]),
+            )
+        else:
+            older_start = (rec_cutoff, MAX_RECORD_ID)
+
+        if kind == "after":
+            # Cursor de anteriores: keyset directo, sin recalcular fijados ni
+            # recomendados. Una posición por encima del comienzo de los
+            # anteriores es un cursor manipulado.
+            if after is None or after > older_start:
+                raise SocialValidationError("cursor inválido")
+            fetched = older_query(after, size + 1)
+            page_entries = [(item["id"], False) for item in fetched[:size]]
+            next_cursor: str | None = None
+            if len(fetched) > size and page_entries:
+                last = fetched[size - 1]
+                next_cursor = encode_foryou_after_cursor(
+                    t0, last["created_at"], last["id"]
+                )
+            return finish(page_entries, next_cursor)
+
+        older_pos = older_start
         candidate_ids = [item["id"] for item in candidates]
 
         like_counts: dict[int, int] = {}
@@ -2281,9 +2517,10 @@ class SocialStore:
                 for row in conn.execute(
                     "SELECT post_id, COUNT(*) AS n FROM social_comments "
                     f"WHERE post_id IN ({placeholders}) AND created_at <= ? "
-                    "AND deleted_at IS NULL AND hidden_at IS NULL "
+                    "AND (deleted_at IS NULL OR deleted_at > ?) "
+                    "AND (hidden_at IS NULL OR hidden_at > ?) "
                     "GROUP BY post_id",
-                    (*chunk, t0),
+                    (*chunk, t0, t0, t0),
                 ).fetchall():
                     comment_counts[int(row["post_id"])] = int(row["n"])
                 for row in conn.execute(
@@ -2332,46 +2569,14 @@ class SocialStore:
         scored.sort(key=lambda entry: (-entry[0], -entry[1], -entry[2]))
         recommended = [entry[3] for entry in scored]
 
-        # 3. Anteriores: posts de antes de t0 − 7 días, sin límite por autor.
-        def fetch_older(offset: int, count: int) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                "SELECT p.id, p.author, p.created_at FROM social_posts p "
-                "WHERE p.created_at <= ? AND p.author <> ? "
-                "AND (p.deleted_at IS NULL OR p.deleted_at > ?) "
-                "AND (p.hidden_at IS NULL OR p.hidden_at > ?) "
-                "ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?",
-                (rec_cutoff, account, t0, t0, int(count), int(offset)),
-            ).fetchall()
-            return [
-                {
-                    "id": int(row["id"]),
-                    "author": str(row["author"]),
-                    "created_at": int(row["created_at"]),
-                }
-                for row in rows
-            ]
-
+        # 4. Simulación de páginas mientras duran fijados y recomendados: cada
+        # página respeta el tope por autor mientras haya otros autores para
+        # llenarla, se completa con los aplazados en su orden y solo entonces
+        # pasa a los anteriores, ya por keyset.
         pinned_pos = 0
         rec_remaining = list(recommended)
-        older_offset = 0
-        older_buffer: list[dict[str, Any]] = []
-        older_exhausted = False
-
-        def take_older(count: int) -> list[dict[str, Any]]:
-            nonlocal older_offset, older_exhausted
-            while len(older_buffer) < count and not older_exhausted:
-                need = count - len(older_buffer)
-                batch = fetch_older(older_offset, need + 1)
-                older_buffer.extend(batch)
-                older_offset += len(batch)
-                if len(batch) <= need:
-                    older_exhausted = True
-            taken = older_buffer[:count]
-            del older_buffer[:count]
-            return taken
-
         page_entries: list[tuple[int, bool]] = []
-        more = False
+        next_cursor: str | None = None
         for current_page in range(page_no + 1):
             entries: list[tuple[int, bool]] = []
             while len(entries) < size and pinned_pos < len(pinned_ids):
@@ -2379,73 +2584,56 @@ class SocialStore:
                 pinned_pos += 1
             if len(entries) < size and rec_remaining:
                 author_counts: dict[str, int] = {}
-                remaining: list[dict[str, Any]] = []
-                for item in rec_remaining:
+                deferred: list[dict[str, Any]] = []
+                index = 0
+                while index < len(rec_remaining) and len(entries) < size:
+                    item = rec_remaining[index]
+                    index += 1
                     author = item["author"]
-                    if (
-                        len(entries) < size
-                        and author_counts.get(author, 0) < FORYOU_MAX_PER_AUTHOR
-                    ):
+                    if author_counts.get(author, 0) < FORYOU_MAX_PER_AUTHOR:
                         entries.append((item["id"], False))
                         author_counts[author] = author_counts.get(author, 0) + 1
                     else:
-                        remaining.append(item)
-                rec_remaining = remaining
+                        deferred.append(item)
+                if len(entries) < size:
+                    # No hay posts de otros autores para llenarla: se completa
+                    # con los aplazados, en su orden, antes de los anteriores.
+                    room = size - len(entries)
+                    for item in deferred[:room]:
+                        entries.append((item["id"], False))
+                    rec_remaining = deferred[room:]
+                else:
+                    rec_remaining = deferred + rec_remaining[index:]
+            used_older = 0
+            last_older: dict[str, Any] | None = None
             if len(entries) < size and not rec_remaining:
-                for item in take_older(size - len(entries)):
+                for item in older_take(size - len(entries)):
                     entries.append((item["id"], False))
-            if current_page == page_no:
-                page_entries = entries
-                if pinned_pos < len(pinned_ids) or rec_remaining or older_buffer:
-                    more = True
-                elif not older_exhausted and take_older(1):
-                    more = True
-
-        pinned_output_ids: set[int] = set()
-        posts: list[dict[str, Any]] = []
-        if page_entries:
-            ids = [pid for pid, _ in page_entries]
-            placeholders = ", ".join("?" * len(ids))
-            rows_by_id = {
-                int(row["id"]): row
-                for row in conn.execute(
-                    f"SELECT * FROM social_posts WHERE id IN ({placeholders})",
-                    tuple(ids),
-                ).fetchall()
-            }
-            visible_rows = []
-            for pid, is_pinned in page_entries:
-                row = rows_by_id.get(pid)
+                    last_older = item
+                    used_older += 1
+            if current_page < page_no:
+                # Un número de página mayor que las páginas de fijados y
+                # recomendados que existen es un cursor inválido.
                 if (
-                    row is None
-                    or row["deleted_at"] is not None
-                    or row["hidden_at"] is not None
+                    used_older > 0
+                    or len(entries) < size
+                    or not (pinned_pos < len(pinned_ids) or rec_remaining)
                 ):
-                    continue
-                visible_rows.append(row)
-                if is_pinned:
-                    pinned_output_ids.add(pid)
-            posts = self._posts_json(
-                conn,
-                visible_rows,
-                viewer,
-                steam_avatars,
-                admin_accounts=admin_accounts,
-            )
-            for post in posts:
-                post["pinned"] = int(post["id"]) in pinned_output_ids
-                post["reposted_by"] = None
-                post["reposted_at"] = None
-            for pid in sorted(pinned_output_ids):
-                conn.execute(
-                    "INSERT OR IGNORE INTO social_seen (steam64, post_id, seen_at) "
-                    "VALUES (?, ?, ?)",
-                    (account, pid, t0),
-                )
-        self._maybe_cleanup_seen(conn, t0)
-        conn.commit()
-        next_cursor = encode_before(float(t0), page_no + 1) if more else None
-        return {"posts": posts, "next_cursor": next_cursor}
+                    raise SocialValidationError("cursor inválido")
+                continue
+            page_entries = entries
+            if pinned_pos < len(pinned_ids) or rec_remaining:
+                next_cursor = encode_foryou_page_cursor(t0, page_no + 1)
+            elif used_older > 0 and last_older is not None:
+                if older_has_more():
+                    next_cursor = encode_foryou_after_cursor(
+                        t0, last_older["created_at"], last_older["id"]
+                    )
+            elif entries and older_has_more():
+                # La página acabó justo con el último recomendado: el cursor
+                # de anteriores es el comienzo de los anteriores.
+                next_cursor = encode_foryou_after_cursor(t0, *older_start)
+        return finish(page_entries, next_cursor)
 
     def author_posts(
         self,

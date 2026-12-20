@@ -13,6 +13,8 @@ from sgpanel.central.social import (
     OFFICIAL_ACCOUNT,
     OFFICIAL_HANDLE,
     SocialStore,
+    encode_foryou_after_cursor,
+    encode_foryou_page_cursor,
     handle_base,
     init_db,
 )
@@ -149,6 +151,40 @@ def _foryou_pages(client, *, as_value: str | None = None, limit: int = 20):
 
 def _mk_post(store: SocialStore, author: str, body: str, at: float) -> int:
     return store.create_post(author, body=body, at=at)["id"]
+
+
+def _insert_posts(cfg, rows: list[tuple[str, str, float]]) -> list[int]:
+    """Inserta posts directamente en SQL (rápido para muchos) y devuelve sus ids."""
+    conn = audit.connect(cfg.db_path)
+    ids: list[int] = []
+    try:
+        for author, body, at in rows:
+            cursor = conn.execute(
+                "INSERT INTO social_posts (author, body, created_at) VALUES (?, ?, ?)",
+                (author, body, int(at)),
+            )
+            ids.append(int(cursor.lastrowid or 0))
+        conn.commit()
+    finally:
+        conn.close()
+    return ids
+
+
+def _seen_rows(cfg, steam64: str) -> set[tuple[int, int]]:
+    conn = audit.connect(cfg.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT post_id, seen_at FROM social_seen WHERE steam64 = ?",
+            (steam64,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {(int(row["post_id"]), int(row["seen_at"])) for row in rows}
+
+
+def _raw_cursor(text: str) -> str:
+    """Base64url sin relleno de `text`, para fabricar cursores raros en los tests."""
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
 
 
 # -- permisos -----------------------------------------------------------------
@@ -1035,18 +1071,43 @@ def test_foryou_two_posts_per_author_per_page_and_carry_over(tmp_path: Path) -> 
     ids = [post["id"] for post in flat]
     assert len(ids) == 25
     assert len(set(ids)) == 25
-    for page in pages:
-        per_author: dict[str, int] = {}
-        for post in page:
-            per_author[post["author"]["steam64"]] = (
-                per_author.get(post["author"]["steam64"], 0) + 1
-            )
-        assert all(count <= 2 for count in per_author.values())
-    assert [len(page) for page in pages] == [20, 4, 1]
-    # Los posts de «a» que no cupieron pasan en su orden a las páginas siguientes.
+    # Con 10 autores de 2 posts y uno de 5: la primera página respeta el tope
+    # por autor; la segunda se completa con los aplazados (el autor de 5 lleva
+    # 3) antes de pasar a los anteriores.
+    assert [len(page) for page in pages] == [20, 5]
+    first_per_author: dict[str, int] = {}
+    for post in pages[0]:
+        author_id = post["author"]["steam64"]
+        first_per_author[author_id] = first_per_author.get(author_id, 0) + 1
+    assert all(count <= 2 for count in first_per_author.values())
+    # Los posts de «a» que no cupieron pasan en su orden a la página siguiente.
     a_sequence = [post["id"] for post in flat if post["id"] in a_posts]
     assert a_sequence == list(reversed(a_posts))
     assert len([post for post in pages[0] if post["id"] in a_posts]) == 2
+    assert len([post for post in pages[1] if post["id"] in a_posts]) == 3
+
+
+def test_foryou_page_fills_with_deferred_when_only_one_author_remains(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    recent = [
+        _mk_post(store, "a", f"a-{index}", T0 - 100 - index) for index in range(30)
+    ]
+    older = [
+        _mk_post(store, "b", f"viejo-{index}", T0 - 8 * 86400 - index)
+        for index in range(5)
+    ]
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        pages = _foryou_pages(client)
+
+    assert [len(page) for page in pages] == [20, 15]
+    assert [post["id"] for post in pages[0]] == recent[:20]
+    assert all(post["author"]["steam64"] == "a" for post in pages[0])
+    # La segunda página: los 10 restantes del autor y después los 5 anteriores.
+    assert [post["id"] for post in pages[1]] == recent[20:] + older
 
 
 def test_foryou_affinity_boosts_matching_hashtags(tmp_path: Path) -> None:
@@ -1247,3 +1308,314 @@ def test_foryou_cleans_social_seen_old_rows_once_per_hour(tmp_path: Path) -> Non
     clock[0] = T0 + 3700
     store.feed("foryou", (VIEWER, False))
     assert 9003 not in _seen_ids()
+
+
+def test_foryou_future_cursor_is_400_and_leaves_social_seen_intact(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    pinned = _mk_post(store, OFFICIAL_ACCOUNT, "fijado", T0 - 100)
+    _mk_post(store, "a", "normal", T0 - 50)
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        first = client.get("/api/social/feed", params={"tab": "foryou"})
+        assert first.status_code == 200, first.text
+        assert pinned in [post["id"] for post in first.json()["posts"] if post["pinned"]]
+        # Una marca caducada que se borraría si la limpieza usara el t0 del cursor.
+        conn = audit.connect(cfg.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO social_seen (steam64, post_id, seen_at) VALUES (?, ?, ?)",
+                (VIEWER, 9001, int(T0 - 31 * 86400)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = _seen_rows(cfg, VIEWER)
+        assert pinned in {post_id for post_id, _ in before}
+        assert 9001 in {post_id for post_id, _ in before}
+
+        future = int(T0 + 10 * 86400)
+        for crafted in (
+            encode_foryou_page_cursor(future, 1),
+            encode_foryou_page_cursor(future, 0),
+            encode_foryou_after_cursor(future, future - 8 * 86400, 1),
+        ):
+            bad = client.get(
+                "/api/social/feed", params={"tab": "foryou", "cursor": crafted}
+            )
+            assert bad.status_code == 400, bad.text
+            assert bad.json()["detail"] == "cursor inválido"
+        # Ni se limpia social_seen ni se anota nada con el t0 fabricado.
+        assert _seen_rows(cfg, VIEWER) == before
+
+
+def test_foryou_cleanup_measures_retention_from_now_not_from_cursor_t0(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    clock = [T0 - 3700]
+    SocialStore(cfg.db_path, clock=lambda: clock[0])  # crea el esquema
+    _insert_posts(
+        cfg,
+        [(f"u{index:02d}", f"post {index}", T0 - 7200 - index) for index in range(25)],
+    )
+
+    with central_client(
+        cfg, principal(steam64=VIEWER), clock=lambda: clock[0]
+    ) as client:
+        first = client.get("/api/social/feed", params={"tab": "foryou"}).json()
+        assert len(first["posts"]) == 20
+        cursor = first["next_cursor"]
+        assert cursor is not None
+        conn = audit.connect(cfg.db_path)
+        try:
+            # 30 días y 30 minutos antes de ahora (T0): con la hora del cursor
+            # (T0 − 3700) aún sobreviviría; con la hora actual, no.
+            conn.execute(
+                "INSERT INTO social_seen (steam64, post_id, seen_at) VALUES (?, ?, ?)",
+                (VIEWER, 9001, int(T0 - 30 * 86400 - 1800)),
+            )
+            conn.execute(
+                "INSERT INTO social_seen (steam64, post_id, seen_at) VALUES (?, ?, ?)",
+                (VIEWER, 9002, int(T0 - 30 * 86400 + 100)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        clock[0] = T0
+        second = client.get(
+            "/api/social/feed", params={"tab": "foryou", "cursor": cursor}
+        )
+        assert second.status_code == 200, second.text
+
+    remaining = {post_id for post_id, _ in _seen_rows(cfg, VIEWER)}
+    assert 9001 not in remaining
+    assert 9002 in remaining
+
+
+def test_foryou_comment_counts_are_as_of_t0(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    posts = [
+        _mk_post(store, f"a{index:02d}", f"post {index}", T0 - 100)
+        for index in range(25)
+    ]
+    # Un comentario en el primero y otro en el segundo: con ellos por delante del
+    # resto (por id desc) en el orden; sin ellos, pasarían al final.
+    deleted_comment = store.create_comment(posts[0], "x", body="uno", at=T0 - 50)
+    hidden_comment = store.create_comment(posts[1], "y", body="dos", at=T0 - 50)
+    assert deleted_comment is not None and hidden_comment is not None
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        first = client.get("/api/social/feed", params={"tab": "foryou"}).json()
+        cursor = first["next_cursor"]
+        assert cursor is not None
+        second = client.get(
+            "/api/social/feed", params={"tab": "foryou", "cursor": cursor}
+        ).json()
+        page0_ids = [post["id"] for post in first["posts"]]
+        page1_ids = [post["id"] for post in second["posts"]]
+        assert page0_ids[:2] == [posts[1], posts[0]]
+        assert page0_ids + page1_ids == (
+            [posts[1], posts[0]] + list(reversed(posts[2:]))
+        )
+        assert second["next_cursor"] is None
+
+        # Después de t0 se borra un comentario y se oculta otro.
+        store.delete_comment(int(deleted_comment["id"]), at=T0 + 1)
+        store.set_comment_hidden(int(hidden_comment["id"]), "mod", True, at=T0 + 1)
+
+        # Las páginas con el mismo t0 no cambian.
+        same0 = client.get(
+            "/api/social/feed",
+            params={"tab": "foryou", "cursor": encode_foryou_page_cursor(int(T0), 0)},
+        )
+        same1 = client.get(
+            "/api/social/feed", params={"tab": "foryou", "cursor": cursor}
+        )
+        assert same0.status_code == 200, same0.text
+        assert same1.status_code == 200, same1.text
+        assert [post["id"] for post in same0.json()["posts"]] == page0_ids
+        assert [post["id"] for post in same1.json()["posts"]] == page1_ids
+        assert same1.json()["next_cursor"] is None
+
+
+def test_foryou_older_pages_by_keyset_two_recommended_and_130_older(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    r1 = _mk_post(store, "a", "reciente uno", T0 - 200)
+    r2 = _mk_post(store, "b", "reciente dos", T0 - 100)
+    older_ids = _insert_posts(
+        cfg,
+        [("old", f"antiguo {index}", T0 - 8 * 86400 - index) for index in range(130)],
+    )
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        pages = _foryou_pages(client, limit=30)
+
+    flat = [post["id"] for page in pages for post in page]
+    assert [len(page) for page in pages] == [20, 20, 20, 20, 20, 20, 12]
+    assert flat == [r2, r1] + older_ids
+    assert len(flat) == len(set(flat)) == 132
+
+
+def test_foryou_older_deletion_between_pages_does_not_shift(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    older_ids = _insert_posts(
+        cfg,
+        [("old", f"antiguo {index}", T0 - 8 * 86400 - index) for index in range(85)],
+    )
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        first = client.get("/api/social/feed", params={"tab": "foryou"})
+        assert first.status_code == 200, first.text
+        first_page = first.json()
+        assert [post["id"] for post in first_page["posts"]] == older_ids[:20]
+        assert first_page["next_cursor"] is not None
+
+        # Se borra un post que iba a salir en la segunda página de anteriores.
+        deleted_id = older_ids[25]
+        store.delete_post(deleted_id, at=T0 + 1)
+
+        pages = [[post["id"] for post in first_page["posts"]]]
+        cursor = first_page["next_cursor"]
+        while cursor is not None:
+            response = client.get(
+                "/api/social/feed", params={"tab": "foryou", "cursor": cursor}
+            )
+            assert response.status_code == 200, response.text
+            page = response.json()
+            pages.append([post["id"] for post in page["posts"]])
+            cursor = page["next_cursor"]
+
+    expected = [post_id for post_id in older_ids if post_id != deleted_id]
+    flat = [post_id for page in pages for post_id in page]
+    assert [len(page) for page in pages] == [20, 20, 20, 20, 4]
+    assert flat == expected
+    assert deleted_id not in flat
+    assert len(flat) == len(set(flat)) == 84
+
+
+def test_foryou_preselection_cap_spills_the_rest_into_older(
+    tmp_path: Path,
+) -> None:
+    cfg = make_central_config(tmp_path)
+    SocialStore(cfg.db_path, clock=lambda: T0)  # crea el esquema
+    expected_ids = _insert_posts(
+        cfg,
+        [
+            (f"u{index:04d}", f"post {index}", T0 - 100 - index)
+            for index in range(1005)
+        ],
+    )
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        pages = _foryou_pages(client, limit=80)
+
+    flat = [post["id"] for page in pages for post in page]
+    assert [len(page) for page in pages] == [20] * 50 + [5]
+    assert flat == expected_ids
+    assert len(flat) == len(set(flat)) == 1005
+
+
+def test_foryou_cursor_with_missing_page_is_400(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    for index in range(25):
+        _mk_post(store, f"a{index:02d}", f"post {index}", T0 - 100)
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        page = client.get("/api/social/feed", params={"tab": "foryou"}).json()
+        assert len(page["posts"]) == 20
+        assert page["next_cursor"] is not None
+        second = client.get(
+            "/api/social/feed",
+            params={"tab": "foryou", "cursor": page["next_cursor"]},
+        )
+        assert second.status_code == 200, second.text
+        assert len(second.json()["posts"]) == 5
+        assert second.json()["next_cursor"] is None
+
+        # La página 1 existe; la 2 no.
+        ok = client.get(
+            "/api/social/feed",
+            params={
+                "tab": "foryou",
+                "cursor": encode_foryou_page_cursor(int(T0), 1),
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert [post["id"] for post in ok.json()["posts"]] == [
+            post["id"] for post in second.json()["posts"]
+        ]
+        for missing_page in (2, 50):
+            bad = client.get(
+                "/api/social/feed",
+                params={
+                    "tab": "foryou",
+                    "cursor": encode_foryou_page_cursor(int(T0), missing_page),
+                },
+            )
+            assert bad.status_code == 400, bad.text
+            assert bad.json()["detail"] == "cursor inválido"
+
+
+def test_foryou_manipulated_after_cursor_is_400(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    store = SocialStore(cfg.db_path, clock=lambda: T0)
+    older_ids = _insert_posts(
+        cfg,
+        [("old", f"antiguo {index}", T0 - 8 * 86400 - index) for index in range(30)],
+    )
+
+    with central_client(cfg, principal(steam64=VIEWER), clock=lambda: T0) as client:
+        first = client.get("/api/social/feed", params={"tab": "foryou"}).json()
+        cursor = first["next_cursor"]
+        assert cursor is not None
+        assert len(first["posts"]) == 20
+
+        tampered = ("A" if cursor[0] != "A" else "B") + cursor[1:]
+        bad_cursors = [
+            "basura",
+            tampered,
+            cursor + "=",
+            cursor + "!",
+            _raw_cursor(f"fy2:a:{int(T0)}:{int(T0 - 8 * 86400)}:1"),
+            _raw_cursor(f"fy1:a:{int(T0)}:{int(T0 - 8 * 86400)}"),
+            _raw_cursor(f"fy1:a:{int(T0)}:{int(T0 - 8 * 86400)}:1:1"),
+            _raw_cursor(f"fy1:a:{int(T0)}:-1:1"),
+            _raw_cursor(f"fy1:a:{int(T0)}:{int(T0 - 8 * 86400)}:-1"),
+            _raw_cursor(f"fy1:a:{int(T0)}:{int(T0 - 8 * 86400)}:{2**63}"),
+            _raw_cursor(f"fy1:a:1_800:{int(T0 - 8 * 86400)}:1"),
+            _raw_cursor(f"fy1:p:{int(T0)}:1:1"),
+            _raw_cursor(f"fy1:p:{int(T0)}"),
+            _raw_cursor(f"fy1:x:{int(T0)}:1"),
+            # Posición por encima del comienzo de los anteriores.
+            encode_foryou_after_cursor(int(T0), int(T0), 10**9),
+            encode_foryou_after_cursor(int(T0), int(T0 - 6 * 86400), 1),
+        ]
+        for bad in bad_cursors:
+            response = client.get(
+                "/api/social/feed", params={"tab": "foryou", "cursor": bad}
+            )
+            assert response.status_code == 400, f"{bad}: {response.text}"
+            assert response.json()["detail"] == "cursor inválido"
+
+        # El cursor original sigue siendo válido y continúa por la posición
+        # exacta del último anterior de la primera página.
+        ok = client.get(
+            "/api/social/feed", params={"tab": "foryou", "cursor": cursor}
+        )
+        assert ok.status_code == 200, ok.text
+        assert [post["id"] for post in ok.json()["posts"]] == older_ids[20:30]
+        assert ok.json()["next_cursor"] is None
+        assert encode_foryou_after_cursor(
+            int(T0), int(T0 - 8 * 86400 - 19), older_ids[19]
+        ) == cursor

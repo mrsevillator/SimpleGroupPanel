@@ -50,6 +50,9 @@ def test_catalog_is_the_spec_table_in_order():
         "tasks.edit",
         # Red social «Nexo» (fase 1): moderar.
         "social.moderate",
+        # Red social «Nexo» (fase 3): cuenta oficial y etiqueta Admin.
+        "social.official",
+        "social.badge",
         # BRIEF player-notes: notas, Twitch y usuario del jugador.
         "players.notes",
         "perms.grant",
@@ -81,9 +84,11 @@ def test_moderador_template_matches_spec():
     }
 
 
-def test_admin_template_is_everything_but_perms_grant():
+def test_admin_template_is_everything_but_perms_grant_and_manual_permissions():
     # Solo el dueño concede `perms.grant` (§16): un rol que lo incluya no se podría aplicar.
-    assert set(perms.ROLE_TEMPLATES["Admin"]) == set(perms.PERMISSIONS) - {GRANT}
+    # Fase 3: «Cuenta oficial Nexo» y «Etiqueta Admin» se dan a mano; ninguna plantilla los lleva.
+    manual = {GRANT, "social.official", "social.badge"}
+    assert set(perms.ROLE_TEMPLATES["Admin"]) == set(perms.PERMISSIONS) - manual
 
 
 # -- tabla de verdad de can_grant -----------------------------------------

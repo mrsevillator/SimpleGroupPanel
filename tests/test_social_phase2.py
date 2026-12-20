@@ -1196,6 +1196,8 @@ def test_quote_contract_visibility_quote_count_and_audit(tmp_path: Path) -> None
                 "display_name": "Alice",
                 "avatar_url": None,
                 "steam_avatar_url": None,
+                "official": False,
+                "admin": False,
             },
             "body": "original",
             "media": original["media"],
@@ -1612,6 +1614,8 @@ def test_handles_autocomplete_ordering_wildcards_and_limits(tmp_path: Path) -> N
             "display_name",
             "avatar_url",
             "steam_avatar_url",
+            "official",
+            "admin",
         }
 
         prefix = client.get("/api/social/handles", params={"q": "ana"}).json()["items"]

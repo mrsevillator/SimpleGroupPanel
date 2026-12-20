@@ -103,6 +103,21 @@ PARTICIPATION_TTL_SECONDS = 300.0
 
 DEFAULT_DISPLAY_NAME = "Jugador"
 
+#: Fase 3: cuenta oficial «Nexo» (fila reservada de `social_profiles`).
+OFFICIAL_ACCOUNT = "nexo"
+OFFICIAL_HANDLE = "nexo"
+OFFICIAL_DISPLAY_NAME = "Nexo"
+
+#: Fase 3: feed «Para ti».
+FORYOU_PINNED_WINDOW_SECONDS = 3 * 86400
+FORYOU_RECOMMENDED_WINDOW_SECONDS = 7 * 86400
+FORYOU_AFFINITY_WINDOW_SECONDS = 30 * 86400
+FORYOU_CANDIDATE_LIMIT = 1000
+FORYOU_MAX_PER_AUTHOR = 2
+FORYOU_MAX_PAGE = 1000
+SEEN_RETENTION_SECONDS = 30 * 86400
+SEEN_CLEANUP_INTERVAL_SECONDS = 3600.0
+
 #: Mayor entero que SQLite guarda en una columna INTEGER (64 bits con signo).
 MAX_RECORD_ID = 2**63 - 1
 
@@ -248,6 +263,15 @@ CREATE INDEX IF NOT EXISTS idx_social_reports_state
 CREATE UNIQUE INDEX IF NOT EXISTS idx_social_reports_open
     ON social_reports(post_id, COALESCE(comment_id, 0), reporter)
     WHERE resolved_at IS NULL;
+
+-- Fase 3: posts de la cuenta oficial ya servidos como fijados en «Para ti».
+CREATE TABLE IF NOT EXISTS social_seen (
+    steam64  TEXT NOT NULL,
+    post_id  INTEGER NOT NULL,
+    seen_at  INTEGER NOT NULL,
+    PRIMARY KEY (steam64, post_id)
+);
+CREATE INDEX IF NOT EXISTS idx_social_seen_at ON social_seen(seen_at);
 """
 
 
@@ -278,6 +302,12 @@ class HandleChangeTooSoon(SocialError):
     status_code = 429
 
 
+class HandleReserved(SocialError):
+    """El handle está reservado para la cuenta oficial (409)."""
+
+    status_code = 409
+
+
 class RateLimited(SocialError):
     """Límite de ritmo por cuenta superado (429)."""
 
@@ -303,7 +333,9 @@ def init_db(db_path: str | Path) -> None:
     índices nuevos puedan crearse) `social_posts.mentions`,
     `social_posts.quote_count` y `social_reports.comment_id`, y sustituye el
     índice abierto de denuncias por el que incluye el comentario. Las tablas
-    nuevas las crea `SCHEMA` con `IF NOT EXISTS`. Abrir dos veces no falla.
+    nuevas las crea `SCHEMA` con `IF NOT EXISTS`. En la fase 3 reserva el
+    handle `nexo` (renombrando a un jugador que lo tuviera) y crea la fila de
+    la cuenta oficial. Abrir dos veces no falla.
     """
     audit.init_db(db_path)
     conn = audit.connect(db_path)
@@ -333,6 +365,29 @@ def init_db(db_path: str | Path) -> None:
         if old_index is not None and "comment_id" not in str(old_index["sql"] or ""):
             conn.execute("DROP INDEX idx_social_reports_open")
         conn.executescript(SCHEMA)
+        conflicts = conn.execute(
+            "SELECT steam64, display_name FROM social_profiles "
+            "WHERE handle = ? COLLATE NOCASE AND steam64 <> ?",
+            (OFFICIAL_HANDLE, OFFICIAL_ACCOUNT),
+        ).fetchall()
+        for row in conflicts:
+            new_handle = _free_handle_in(conn, str(row["display_name"] or ""))
+            conn.execute(
+                "UPDATE social_profiles SET handle = ?, handle_changed_at = NULL "
+                "WHERE steam64 = ?",
+                (new_handle, str(row["steam64"])),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO social_profiles "
+            "(steam64, handle, display_name, bio, created_at) "
+            "VALUES (?, ?, ?, '', ?)",
+            (
+                OFFICIAL_ACCOUNT,
+                OFFICIAL_HANDLE,
+                OFFICIAL_DISPLAY_NAME,
+                int(time.time()),
+            ),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -767,7 +822,26 @@ def handle_base(name: str) -> str:
         base = "jugador"
     while len(base) < MIN_HANDLE_CHARS:
         base += "1"
+    if base == OFFICIAL_HANDLE:
+        base = "nexo_1"
     return base
+
+
+def _free_handle_in(conn: Any, name: str) -> str:
+    """Handle libre para `name`, sin dar nunca el reservado `nexo`."""
+    base = handle_base(name)
+    candidate = base
+    suffix_number = 2
+    while candidate.lower() == OFFICIAL_HANDLE or conn.execute(
+        "SELECT 1 FROM social_profiles WHERE handle = ? COLLATE NOCASE",
+        (candidate,),
+    ).fetchone() is not None:
+        suffix = f"_{suffix_number}"
+        candidate = base[: MAX_HANDLE_CHARS - len(suffix)] + suffix
+        suffix_number += 1
+        if suffix_number > 100_000:  # improbable: evita un bucle infinito
+            raise SocialValidationError("no se pudo generar un usuario libre")
+    return candidate
 
 
 def _profile_row(row: Any) -> dict[str, Any]:
@@ -794,9 +868,11 @@ def _profile_json(
     *,
     steam_avatars: dict[str, str] | None = None,
     stats: dict[str, Any] | None = None,
+    admin_accounts: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     steam64 = row["steam64"]
     avatar_id = row.get("avatar_media_id")
+    admins = admin_accounts or ()
     out: dict[str, Any] = {
         "steam64": steam64,
         "handle": row["handle"],
@@ -807,6 +883,8 @@ def _profile_json(
         "created_at": row["created_at"],
         "handle_changed_at": row["handle_changed_at"],
         "muted_until": row["muted_until"],
+        "official": str(steam64) == OFFICIAL_ACCOUNT,
+        "admin": str(steam64) != OFFICIAL_ACCOUNT and str(steam64) in admins,
     }
     if stats is not None:
         out.update(stats)
@@ -821,14 +899,18 @@ def _author_json(
     profile: dict[str, Any] | None,
     steam64: str,
     steam_avatars: dict[str, str] | None,
+    admin_accounts: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     avatar_id = profile.get("avatar_media_id") if profile else None
+    admins = admin_accounts or ()
     return {
         "steam64": steam64,
         "handle": str(profile["handle"]) if profile else "",
         "display_name": str(profile["display_name"]) if profile else steam64,
         "avatar_url": f"/api/social/media/{avatar_id}" if avatar_id else None,
         "steam_avatar_url": (steam_avatars or {}).get(steam64) or None,
+        "official": str(steam64) == OFFICIAL_ACCOUNT,
+        "admin": str(steam64) != OFFICIAL_ACCOUNT and str(steam64) in admins,
     }
 
 
@@ -851,7 +933,10 @@ LEFT JOIN social_profiles ca ON ca.steam64 = c.author
 """
 
 
-def _report_json(row: Any) -> dict[str, Any]:
+def _report_json(
+    row: Any, admin_accounts: Iterable[str] | None = None
+) -> dict[str, Any]:
+    admins = admin_accounts or ()
     author = str(row["post_author"])
     comment_id = None if row["comment_id"] is None else int(row["comment_id"])
     comment_json = None
@@ -863,6 +948,9 @@ def _report_json(row: Any) -> dict[str, Any]:
                 "steam64": comment_author,
                 "handle": str(row["comment_handle"] or ""),
                 "display_name": str(row["comment_display_name"] or comment_author),
+                "official": comment_author == OFFICIAL_ACCOUNT,
+                "admin": comment_author != OFFICIAL_ACCOUNT
+                and comment_author in admins,
             },
             "body": str(row["comment_body"] or ""),
             "created_at": int(row["comment_created_at"]),
@@ -886,6 +974,8 @@ def _report_json(row: Any) -> dict[str, Any]:
                 "steam64": author,
                 "handle": str(row["post_handle"] or ""),
                 "display_name": str(row["post_display_name"] or author),
+                "official": author == OFFICIAL_ACCOUNT,
+                "admin": author != OFFICIAL_ACCOUNT and author in admins,
             },
             "body": str(row["post_body"] or ""),
             "created_at": int(row["post_created_at"]),
@@ -908,6 +998,7 @@ class SocialStore:
         self._writes: dict[tuple[str, str], deque[float]] = {}
         self._played_cache: dict[str, tuple[bool, float]] = {}
         self._alerts_cleanup_at: float | None = None
+        self._seen_cleanup_at: float | None = None
         init_db(self.db_path)
 
     def _stamp(self, at: float | None = None) -> int:
@@ -951,6 +1042,18 @@ class SocialStore:
         conn.execute(
             "DELETE FROM social_alerts WHERE created_at < ?",
             (int(moment - ALERT_RETENTION_SECONDS),),
+        )
+
+    def _maybe_cleanup_seen(self, conn: Any, moment: float) -> None:
+        """Borra marcas de `social_seen` de más de 30 días, una vez por hora."""
+        with self._lock:
+            last = self._seen_cleanup_at
+            if last is not None and moment - last < SEEN_CLEANUP_INTERVAL_SECONDS:
+                return
+            self._seen_cleanup_at = moment
+        conn.execute(
+            "DELETE FROM social_seen WHERE seen_at < ?",
+            (int(moment - SEEN_RETENTION_SECONDS),),
         )
 
     def _insert_alert(
@@ -1094,19 +1197,7 @@ class SocialStore:
     # -- perfiles ---------------------------------------------------------
 
     def _free_handle(self, conn: Any, name: str) -> str:
-        base = handle_base(name)
-        candidate = base
-        suffix_number = 2
-        while conn.execute(
-            "SELECT 1 FROM social_profiles WHERE handle = ? COLLATE NOCASE",
-            (candidate,),
-        ).fetchone() is not None:
-            suffix = f"_{suffix_number}"
-            candidate = base[: MAX_HANDLE_CHARS - len(suffix)] + suffix
-            suffix_number += 1
-            if suffix_number > 100_000:  # improbable: evita un bucle infinito
-                raise SocialValidationError("no se pudo generar un usuario libre")
-        return candidate
+        return _free_handle_in(conn, name)
 
     def get_profile(self, steam64: str) -> dict[str, Any] | None:
         conn = audit.connect(self.db_path)
@@ -1117,6 +1208,51 @@ class SocialStore:
         finally:
             conn.close()
         return _profile_row(row) if row is not None else None
+
+    def official_profile(self) -> dict[str, Any]:
+        """Perfil de la cuenta oficial «Nexo» (lo crea `init_db`; se asegura aquí)."""
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM social_profiles WHERE steam64 = ?",
+                (OFFICIAL_ACCOUNT,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO social_profiles "
+                    "(steam64, handle, display_name, bio, created_at) "
+                    "VALUES (?, ?, ?, '', ?)",
+                    (
+                        OFFICIAL_ACCOUNT,
+                        OFFICIAL_HANDLE,
+                        OFFICIAL_DISPLAY_NAME,
+                        self._stamp(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM social_profiles WHERE steam64 = ?",
+                    (OFFICIAL_ACCOUNT,),
+                ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return _profile_row(row)
+
+    def badge_accounts(self) -> frozenset[str]:
+        """Steam64 con `social.badge` y usuario no deshabilitado (una consulta)."""
+        conn = audit.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT g.steam64 FROM grants g "
+                "LEFT JOIN users u ON u.steam64 = g.steam64 "
+                "WHERE g.perm = 'social.badge' AND COALESCE(u.disabled, 0) = 0"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            conn.close()
+        return frozenset(str(row["steam64"]) for row in rows)
 
     def get_profile_by_handle(self, handle: str) -> dict[str, Any] | None:
         conn = audit.connect(self.db_path)
@@ -1208,6 +1344,12 @@ class SocialStore:
                 return None
             changes: dict[str, Any] = {}
             if clean_handle is not _UNSET and clean_handle != str(row["handle"]):
+                if key == OFFICIAL_ACCOUNT:
+                    raise HandleReserved(
+                        "el nombre de usuario de la cuenta oficial no se puede cambiar"
+                    )
+                if clean_handle.lower() == OFFICIAL_HANDLE:
+                    raise HandleReserved("ese nombre de usuario está reservado")
                 changed_at = row["handle_changed_at"]
                 if (
                     changed_at is not None
@@ -1327,6 +1469,7 @@ class SocialStore:
         steam_avatars: dict[str, str] | None,
         *,
         repost_events: dict[int, tuple[str, int]] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not rows:
             return []
@@ -1441,7 +1584,10 @@ class SocialStore:
                     quote = {
                         "id": quoted_id,
                         "author": _author_json(
-                            profiles.get(quoted_author), quoted_author, steam_avatars
+                            profiles.get(quoted_author),
+                            quoted_author,
+                            steam_avatars,
+                            admin_accounts,
                         ),
                         "body": str(quoted["body"] or ""),
                         "media": media_by_post.get(quoted_id, []),
@@ -1464,7 +1610,10 @@ class SocialStore:
             if repost_event is not None:
                 repost_actor = str(repost_event[0])
                 reposted_by = _author_json(
-                    profiles.get(repost_actor), repost_actor, steam_avatars
+                    profiles.get(repost_actor),
+                    repost_actor,
+                    steam_avatars,
+                    admin_accounts,
                 )
                 reposted_at = int(repost_event[1])
             else:
@@ -1473,7 +1622,9 @@ class SocialStore:
             out.append(
                 {
                     "id": post_id,
-                    "author": _author_json(profiles.get(author), author, steam_avatars),
+                    "author": _author_json(
+                        profiles.get(author), author, steam_avatars, admin_accounts
+                    ),
                     "body": str(row["body"] or ""),
                     "media": media_by_post.get(post_id, []),
                     "created_at": int(row["created_at"]),
@@ -1539,6 +1690,7 @@ class SocialStore:
         viewer: tuple[str, bool] | None = None,
         *,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Post visible para `viewer` (oculto solo su autor y moderadores)."""
         rid = _record_id(post_id)
@@ -1556,7 +1708,13 @@ class SocialStore:
                 can_moderate = bool(viewer[1]) if viewer is not None else False
                 if not can_moderate and viewer_account != str(row["author"]):
                     return None
-            return self._posts_json(conn, [row], viewer, steam_avatars)[0]
+            return self._posts_json(
+                conn,
+                [row],
+                viewer,
+                steam_avatars,
+                admin_accounts=admin_accounts,
+            )[0]
         finally:
             conn.close()
 
@@ -1570,6 +1728,7 @@ class SocialStore:
         at: float | None = None,
         viewer: tuple[str, bool] | None = None,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Crea un post con su texto, fotos, menciones, hashtags y cita opcional."""
         clean_media = _checked_media(media)
@@ -1672,7 +1831,12 @@ class SocialStore:
         finally:
             conn.close()
         look = viewer if viewer is not None else (str(author), False)
-        created = self.get_post(post_id, look, steam_avatars=steam_avatars)
+        created = self.get_post(
+            post_id,
+            look,
+            steam_avatars=steam_avatars,
+            admin_accounts=admin_accounts,
+        )
         assert created is not None
         return created
 
@@ -1684,6 +1848,7 @@ class SocialStore:
         at: float | None = None,
         viewer: tuple[str, bool] | None = None,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Cambia solo el texto de un post vivo; `None` si no existe o borrado.
 
@@ -1753,7 +1918,12 @@ class SocialStore:
         finally:
             conn.close()
         look = viewer if viewer is not None else None
-        return self.get_post(rid, look, steam_avatars=steam_avatars)
+        return self.get_post(
+            rid,
+            look,
+            steam_avatars=steam_avatars,
+            admin_accounts=admin_accounts,
+        )
 
     def delete_post(self, post_id: int, at: float | None = None) -> bool:
         """Borrado lógico; False si no existe o ya estaba borrado."""
@@ -1846,6 +2016,7 @@ class SocialStore:
         size: int,
         viewer: tuple[str, bool],
         steam_avatars: dict[str, str] | None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Página que mezcla posts (tipo 0) y reposts sin cita (tipo 1).
 
@@ -1919,6 +2090,7 @@ class SocialStore:
             viewer,
             steam_avatars,
             repost_events=repost_events,
+            admin_accounts=admin_accounts,
         )
         next_cursor = None
         if more and event_rows:
@@ -1934,16 +2106,26 @@ class SocialStore:
         cursor: str | None = None,
         limit: int = FEED_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
-        """Página de feed: `following` (sigues + tuyos, con reposts) o `recent` (todos)."""
-        if tab not in ("following", "recent"):
-            raise SocialValidationError("tab inválida (following o recent)")
+        """Página de feed: `following`, `recent` o `foryou` («Para ti»)."""
+        if tab not in ("following", "recent", "foryou"):
+            raise SocialValidationError("tab inválida (following, recent o foryou)")
         position = self._parse_cursor(cursor)
         account = str(viewer[0])
         can_moderate = bool(viewer[1])
         size = max(1, int(limit))
         conn = audit.connect(self.db_path)
         try:
+            if tab == "foryou":
+                return self._foryou_feed(
+                    conn,
+                    viewer,
+                    position,
+                    size,
+                    steam_avatars,
+                    admin_accounts,
+                )
             if tab == "recent":
                 clauses = ["p.deleted_at IS NULL"]
                 params: list[Any] = []
@@ -1964,7 +2146,13 @@ class SocialStore:
                 ).fetchall()
                 more = len(rows) > size
                 rows = rows[:size]
-                posts = self._posts_json(conn, rows, viewer, steam_avatars)
+                posts = self._posts_json(
+                    conn,
+                    rows,
+                    viewer,
+                    steam_avatars,
+                    admin_accounts=admin_accounts,
+                )
                 next_cursor = None
                 if more and rows:
                     last = rows[-1]
@@ -1996,9 +2184,268 @@ class SocialStore:
                 size=size,
                 viewer=viewer,
                 steam_avatars=steam_avatars,
+                admin_accounts=admin_accounts,
             )
         finally:
             conn.close()
+
+    def _foryou_feed(
+        self,
+        conn: Any,
+        viewer: tuple[str, bool],
+        position: tuple[float, int] | None,
+        size: int,
+        steam_avatars: dict[str, str] | None,
+        admin_accounts: Iterable[str] | None,
+    ) -> dict[str, Any]:
+        """Página de «Para ti»: fijados, recomendados y anteriores (estable por `t0`)."""
+        account = str(viewer[0])
+        if position is None:
+            t0 = self._stamp()
+            page_no = 0
+        else:
+            t0 = int(position[0])
+            page_no = int(position[1])
+            if t0 < 0 or page_no < 0 or page_no > FORYOU_MAX_PAGE:
+                raise SocialValidationError("cursor inválido")
+        pinned_cutoff = t0 - FORYOU_PINNED_WINDOW_SECONDS
+        rec_cutoff = t0 - FORYOU_RECOMMENDED_WINDOW_SECONDS
+
+        # 1. Fijados: posts de Nexo de los últimos 3 días que esta cuenta no
+        # había visto. Si quien mira es Nexo, no hay fijados.
+        pinned_ids: list[int] = []
+        if account != OFFICIAL_ACCOUNT:
+            for row in conn.execute(
+                "SELECT p.id FROM social_posts p "
+                "LEFT JOIN social_seen s ON s.steam64 = ? AND s.post_id = p.id "
+                "WHERE p.author = ? AND p.created_at > ? AND p.created_at <= ? "
+                "AND (p.deleted_at IS NULL OR p.deleted_at > ?) "
+                "AND (p.hidden_at IS NULL OR p.hidden_at > ?) "
+                "AND (s.seen_at IS NULL OR s.seen_at >= ?) "
+                "ORDER BY p.created_at DESC, p.id DESC",
+                (account, OFFICIAL_ACCOUNT, pinned_cutoff, t0, t0, t0, t0),
+            ).fetchall():
+                pinned_ids.append(int(row["id"]))
+        pinned_set = set(pinned_ids)
+
+        # 2. Recomendados: preselección de los 1.000 más recientes de 7 días.
+        raw_rows = conn.execute(
+            "SELECT p.id, p.author, p.created_at FROM social_posts p "
+            "WHERE p.created_at > ? AND p.created_at <= ? "
+            "AND p.author <> ? "
+            "AND (p.deleted_at IS NULL OR p.deleted_at > ?) "
+            "AND (p.hidden_at IS NULL OR p.hidden_at > ?) "
+            "ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+            (
+                rec_cutoff,
+                t0,
+                account,
+                t0,
+                t0,
+                FORYOU_CANDIDATE_LIMIT + len(pinned_set),
+            ),
+        ).fetchall()
+        candidates = [
+            {
+                "id": int(row["id"]),
+                "author": str(row["author"]),
+                "created_at": int(row["created_at"]),
+            }
+            for row in raw_rows
+            if int(row["id"]) not in pinned_set
+        ][:FORYOU_CANDIDATE_LIMIT]
+        candidate_ids = [item["id"] for item in candidates]
+
+        like_counts: dict[int, int] = {}
+        repost_counts: dict[int, int] = {}
+        comment_counts: dict[int, int] = {}
+        tags_by_post: dict[int, set[str]] = {}
+        if candidate_ids:
+            for start in range(0, len(candidate_ids), 500):
+                chunk = candidate_ids[start : start + 500]
+                placeholders = ", ".join("?" * len(chunk))
+                for row in conn.execute(
+                    "SELECT post_id, COUNT(*) AS n FROM social_likes "
+                    f"WHERE post_id IN ({placeholders}) AND created_at <= ? "
+                    "GROUP BY post_id",
+                    (*chunk, t0),
+                ).fetchall():
+                    like_counts[int(row["post_id"])] = int(row["n"])
+                for row in conn.execute(
+                    "SELECT post_id, COUNT(*) AS n FROM social_reposts "
+                    f"WHERE post_id IN ({placeholders}) AND created_at <= ? "
+                    "GROUP BY post_id",
+                    (*chunk, t0),
+                ).fetchall():
+                    repost_counts[int(row["post_id"])] = int(row["n"])
+                for row in conn.execute(
+                    "SELECT post_id, COUNT(*) AS n FROM social_comments "
+                    f"WHERE post_id IN ({placeholders}) AND created_at <= ? "
+                    "AND deleted_at IS NULL AND hidden_at IS NULL "
+                    "GROUP BY post_id",
+                    (*chunk, t0),
+                ).fetchall():
+                    comment_counts[int(row["post_id"])] = int(row["n"])
+                for row in conn.execute(
+                    f"SELECT post_id, tag FROM social_hashtags "
+                    f"WHERE post_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    tags_by_post.setdefault(int(row["post_id"]), set()).add(
+                        str(row["tag"])
+                    )
+
+        # Afinidad: etiquetas de los posts propios y de los posts que le gustan.
+        viewer_tags: set[str] = set()
+        affinity_cutoff = t0 - FORYOU_AFFINITY_WINDOW_SECONDS
+        for row in conn.execute(
+            "SELECT DISTINCT h.tag FROM social_hashtags h "
+            "JOIN social_posts p ON p.id = h.post_id "
+            "WHERE p.author = ? AND p.created_at > ? AND p.created_at <= ?",
+            (account, affinity_cutoff, t0),
+        ).fetchall():
+            viewer_tags.add(str(row["tag"]))
+        for row in conn.execute(
+            "SELECT DISTINCT h.tag FROM social_likes l "
+            "JOIN social_hashtags h ON h.post_id = l.post_id "
+            "WHERE l.steam64 = ? AND l.created_at > ? AND l.created_at <= ?",
+            (account, affinity_cutoff, t0),
+        ).fetchall():
+            viewer_tags.add(str(row["tag"]))
+
+        scored: list[tuple[float, int, int, dict[str, Any]]] = []
+        for item in candidates:
+            pid = item["id"]
+            likes = like_counts.get(pid, 0)
+            reposts = repost_counts.get(pid, 0)
+            comments = comment_counts.get(pid, 0)
+            hours = (t0 - item["created_at"]) / 3600.0
+            post_tags = tags_by_post.get(pid) or set()
+            if post_tags and viewer_tags:
+                affinity = len(post_tags & viewer_tags) / len(post_tags)
+            else:
+                affinity = 0.0
+            base = (likes + 2 * reposts + 1.5 * comments + 1) / ((hours + 2.0) ** 1.5)
+            scored.append(
+                (base * (1.0 + affinity), item["created_at"], pid, item)
+            )
+        scored.sort(key=lambda entry: (-entry[0], -entry[1], -entry[2]))
+        recommended = [entry[3] for entry in scored]
+
+        # 3. Anteriores: posts de antes de t0 − 7 días, sin límite por autor.
+        def fetch_older(offset: int, count: int) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT p.id, p.author, p.created_at FROM social_posts p "
+                "WHERE p.created_at <= ? AND p.author <> ? "
+                "AND (p.deleted_at IS NULL OR p.deleted_at > ?) "
+                "AND (p.hidden_at IS NULL OR p.hidden_at > ?) "
+                "ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?",
+                (rec_cutoff, account, t0, t0, int(count), int(offset)),
+            ).fetchall()
+            return [
+                {
+                    "id": int(row["id"]),
+                    "author": str(row["author"]),
+                    "created_at": int(row["created_at"]),
+                }
+                for row in rows
+            ]
+
+        pinned_pos = 0
+        rec_remaining = list(recommended)
+        older_offset = 0
+        older_buffer: list[dict[str, Any]] = []
+        older_exhausted = False
+
+        def take_older(count: int) -> list[dict[str, Any]]:
+            nonlocal older_offset, older_exhausted
+            while len(older_buffer) < count and not older_exhausted:
+                need = count - len(older_buffer)
+                batch = fetch_older(older_offset, need + 1)
+                older_buffer.extend(batch)
+                older_offset += len(batch)
+                if len(batch) <= need:
+                    older_exhausted = True
+            taken = older_buffer[:count]
+            del older_buffer[:count]
+            return taken
+
+        page_entries: list[tuple[int, bool]] = []
+        more = False
+        for current_page in range(page_no + 1):
+            entries: list[tuple[int, bool]] = []
+            while len(entries) < size and pinned_pos < len(pinned_ids):
+                entries.append((pinned_ids[pinned_pos], True))
+                pinned_pos += 1
+            if len(entries) < size and rec_remaining:
+                author_counts: dict[str, int] = {}
+                remaining: list[dict[str, Any]] = []
+                for item in rec_remaining:
+                    author = item["author"]
+                    if (
+                        len(entries) < size
+                        and author_counts.get(author, 0) < FORYOU_MAX_PER_AUTHOR
+                    ):
+                        entries.append((item["id"], False))
+                        author_counts[author] = author_counts.get(author, 0) + 1
+                    else:
+                        remaining.append(item)
+                rec_remaining = remaining
+            if len(entries) < size and not rec_remaining:
+                for item in take_older(size - len(entries)):
+                    entries.append((item["id"], False))
+            if current_page == page_no:
+                page_entries = entries
+                if pinned_pos < len(pinned_ids) or rec_remaining or older_buffer:
+                    more = True
+                elif not older_exhausted and take_older(1):
+                    more = True
+
+        pinned_output_ids: set[int] = set()
+        posts: list[dict[str, Any]] = []
+        if page_entries:
+            ids = [pid for pid, _ in page_entries]
+            placeholders = ", ".join("?" * len(ids))
+            rows_by_id = {
+                int(row["id"]): row
+                for row in conn.execute(
+                    f"SELECT * FROM social_posts WHERE id IN ({placeholders})",
+                    tuple(ids),
+                ).fetchall()
+            }
+            visible_rows = []
+            for pid, is_pinned in page_entries:
+                row = rows_by_id.get(pid)
+                if (
+                    row is None
+                    or row["deleted_at"] is not None
+                    or row["hidden_at"] is not None
+                ):
+                    continue
+                visible_rows.append(row)
+                if is_pinned:
+                    pinned_output_ids.add(pid)
+            posts = self._posts_json(
+                conn,
+                visible_rows,
+                viewer,
+                steam_avatars,
+                admin_accounts=admin_accounts,
+            )
+            for post in posts:
+                post["pinned"] = int(post["id"]) in pinned_output_ids
+                post["reposted_by"] = None
+                post["reposted_at"] = None
+            for pid in sorted(pinned_output_ids):
+                conn.execute(
+                    "INSERT OR IGNORE INTO social_seen (steam64, post_id, seen_at) "
+                    "VALUES (?, ?, ?)",
+                    (account, pid, t0),
+                )
+        self._maybe_cleanup_seen(conn, t0)
+        conn.commit()
+        next_cursor = encode_before(float(t0), page_no + 1) if more else None
+        return {"posts": posts, "next_cursor": next_cursor}
 
     def author_posts(
         self,
@@ -2008,6 +2455,7 @@ class SocialStore:
         cursor: str | None = None,
         limit: int = FEED_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Posts y reposts visibles de un autor, del más nuevo al más viejo."""
         position = self._parse_cursor(cursor)
@@ -2034,6 +2482,7 @@ class SocialStore:
                 size=size,
                 viewer=viewer,
                 steam_avatars=steam_avatars,
+                admin_accounts=admin_accounts,
             )
         finally:
             conn.close()
@@ -2225,6 +2674,7 @@ class SocialStore:
         rows: Sequence[Any],
         viewer: tuple[str, bool] | None,
         steam_avatars: dict[str, str] | None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not rows:
             return []
@@ -2257,7 +2707,7 @@ class SocialStore:
                     "id": comment_id,
                     "post_id": int(row["post_id"]),
                     "author": _author_json(
-                        profiles.get(author), author, steam_avatars
+                        profiles.get(author), author, steam_avatars, admin_accounts
                     ),
                     "body": str(row["body"] or ""),
                     "mentions": _mentions_json(
@@ -2282,6 +2732,7 @@ class SocialStore:
         cursor: str | None = None,
         limit: int = COMMENT_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Comentarios visibles de un post, del más viejo al más nuevo.
 
@@ -2320,7 +2771,9 @@ class SocialStore:
             ).fetchall()
             more = len(rows) > size
             rows = rows[:size]
-            comments = self._comments_json(conn, rows, viewer, steam_avatars)
+            comments = self._comments_json(
+                conn, rows, viewer, steam_avatars, admin_accounts
+            )
         finally:
             conn.close()
         next_cursor = None
@@ -2337,6 +2790,7 @@ class SocialStore:
         viewer: tuple[str, bool] | None,
         *,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Comentario visible para `viewer` (incluye la visibilidad del post)."""
         cid = _record_id(comment_id)
@@ -2353,7 +2807,9 @@ class SocialStore:
                 return None
             if not self._comment_is_visible(row, viewer):
                 return None
-            return self._comments_json(conn, [row], viewer, steam_avatars)[0]
+            return self._comments_json(
+                conn, [row], viewer, steam_avatars, admin_accounts
+            )[0]
         finally:
             conn.close()
 
@@ -2414,6 +2870,7 @@ class SocialStore:
         at: float | None = None,
         viewer: tuple[str, bool] | None = None,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Crea un comentario y avisa al autor del post y a las menciones."""
         rid = _record_id(post_id)
@@ -2478,7 +2935,12 @@ class SocialStore:
         finally:
             conn.close()
         look = viewer if viewer is not None else (str(author), False)
-        return self.get_comment(comment_id, look, steam_avatars=steam_avatars)
+        return self.get_comment(
+            comment_id,
+            look,
+            steam_avatars=steam_avatars,
+            admin_accounts=admin_accounts,
+        )
 
     def delete_comment(self, comment_id: int, at: float | None = None) -> bool:
         """Borrado lógico de un comentario; ajusta `comment_count`."""
@@ -2569,6 +3031,7 @@ class SocialStore:
         cursor: str | None = None,
         limit: int = TAG_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Posts visibles con una etiqueta, del más nuevo al más viejo."""
         normalized = validate_tag(tag)
@@ -2596,7 +3059,13 @@ class SocialStore:
             ).fetchall()
             more = len(rows) > size
             rows = rows[:size]
-            posts = self._posts_json(conn, rows, viewer, steam_avatars)
+            posts = self._posts_json(
+                conn,
+                rows,
+                viewer,
+                steam_avatars,
+                admin_accounts=admin_accounts,
+            )
         finally:
             conn.close()
         next_cursor = None
@@ -2654,6 +3123,7 @@ class SocialStore:
         cursor: str | None = None,
         limit: int = ALERTS_PAGE_SIZE,
         steam_avatars: dict[str, str] | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Avisos visibles de quien mira, del más nuevo al más viejo."""
         account = str(viewer[0])
@@ -2709,7 +3179,7 @@ class SocialStore:
                     "id": int(row["id"]),
                     "kind": kind,
                     "actor": _author_json(
-                        profiles.get(actor), actor, steam_avatars
+                        profiles.get(actor), actor, steam_avatars, admin_accounts
                     ),
                     "post_id": (
                         None if row["post_id"] is None else int(row["post_id"])
@@ -2786,6 +3256,7 @@ class SocialStore:
         *,
         steam_avatars: dict[str, str] | None = None,
         limit: int = HANDLES_AUTOCOMPLETE_LIMIT,
+        admin_accounts: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Hasta 8 perfiles: handles que empiezan por `q` y luego nombres."""
         if q is None:
@@ -2823,13 +3294,17 @@ class SocialStore:
         out: list[dict[str, Any]] = []
         for row in rows:
             profile = _profile_row(row)
-            author = _author_json(profile, profile["steam64"], steam_avatars)
+            author = _author_json(
+                profile, profile["steam64"], steam_avatars, admin_accounts
+            )
             out.append(
                 {
                     "handle": author["handle"],
                     "display_name": author["display_name"],
                     "avatar_url": author["avatar_url"],
                     "steam_avatar_url": author["steam_avatar_url"],
+                    "official": author["official"],
+                    "admin": author["admin"],
                 }
             )
         return out
@@ -2886,6 +3361,7 @@ class SocialStore:
         at: float | None = None,
         *,
         comment_id: int | None = None,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Abre una denuncia; una sola abierta por persona y objetivo.
 
@@ -2934,9 +3410,11 @@ class SocialStore:
             raise
         finally:
             conn.close()
-        return self.get_report(report_id)
+        return self.get_report(report_id, admin_accounts=admin_accounts)
 
-    def get_report(self, report_id: int) -> dict[str, Any]:
+    def get_report(
+        self, report_id: int, *, admin_accounts: Iterable[str] | None = None
+    ) -> dict[str, Any]:
         rid = _record_id(report_id)
         if rid is None:
             raise SocialValidationError("denuncia no encontrada")
@@ -2949,9 +3427,11 @@ class SocialStore:
             conn.close()
         if row is None:
             raise SocialValidationError("denuncia no encontrada")
-        return _report_json(row)
+        return _report_json(row, admin_accounts)
 
-    def report_row(self, report_id: int) -> dict[str, Any] | None:
+    def report_row(
+        self, report_id: int, *, admin_accounts: Iterable[str] | None = None
+    ) -> dict[str, Any] | None:
         rid = _record_id(report_id)
         if rid is None:
             return None
@@ -2962,9 +3442,11 @@ class SocialStore:
             ).fetchone()
         finally:
             conn.close()
-        return _report_json(row) if row is not None else None
+        return _report_json(row, admin_accounts) if row is not None else None
 
-    def list_reports(self, state: str = "open") -> list[dict[str, Any]]:
+    def list_reports(
+        self, state: str = "open", *, admin_accounts: Iterable[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Denuncias abiertas o resueltas, de la más nueva a la más vieja."""
         if state not in ("open", "resolved"):
             raise SocialValidationError("state inválida (open o resolved)")
@@ -2976,7 +3458,7 @@ class SocialStore:
             ).fetchall()
         finally:
             conn.close()
-        return [_report_json(row) for row in rows]
+        return [_report_json(row, admin_accounts) for row in rows]
 
     def resolve_report(
         self,
@@ -2984,6 +3466,8 @@ class SocialStore:
         resolver: str,
         resolution: Any,
         at: float | None = None,
+        *,
+        admin_accounts: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         """Resuelve una denuncia abierta; `None` si no existe."""
         rid = _record_id(report_id)
@@ -3013,7 +3497,7 @@ class SocialStore:
             raise
         finally:
             conn.close()
-        return self.report_row(rid)
+        return self.report_row(rid, admin_accounts=admin_accounts)
 
     def mute(
         self,

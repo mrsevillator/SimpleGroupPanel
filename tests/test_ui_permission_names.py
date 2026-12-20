@@ -16,7 +16,7 @@ from sgpanel.perms import PERMISSIONS
 APP_JS = Path(__file__).resolve().parents[1] / "sgpanel" / "static" / "app.js"
 
 #: Permisos del central pendientes de incorporar a la interfaz.
-PENDING_UI: frozenset[str] = frozenset()
+PENDING_UI: frozenset[str] = frozenset({"social.official", "social.badge"})
 
 
 def _ui_permission_names() -> set[str]:

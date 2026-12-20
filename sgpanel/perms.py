@@ -51,6 +51,11 @@ PERMISSIONS: tuple[str, ...] = (
     "tasks.edit",
     # Red social «Nexo» (fase 1, solo en el central): moderar.
     "social.moderate",
+    # Red social «Nexo» (fase 3, solo en el central): actuar como la cuenta
+    # oficial «Nexo». Los dueños lo tienen implícito; ninguna plantilla lo lleva.
+    "social.official",
+    # Red social «Nexo» (fase 3, solo en el central): etiqueta Admin.
+    "social.badge",
     # BRIEF player-notes: editar notas, Twitch y usuario del jugador.
     "players.notes",
     PERM_GRANT,

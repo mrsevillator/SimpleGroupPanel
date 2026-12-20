@@ -158,7 +158,19 @@ def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported()
     recorded = set(re.findall(r'_audit\(\s*request,\s*principal,\s*"(social_\w+)"', routes))
     actions = APP.split("Object.assign(auditActions, {", 1)[1].split("});", 1)[0]
     named = set(re.findall(r'\b(social_\w+): "[^"]+"', actions))
-    assert len(recorded) == 12 and named == recorded
+    # Fase 3: acciones nuevas pendientes de la etiqueta en la interfaz.
+    pending = {
+        "social_like",
+        "social_unlike",
+        "social_repost",
+        "social_unrepost",
+        "social_follow",
+        "social_unfollow",
+        "social_comment_create",
+        "social_profile_update",
+        "social_alerts_read",
+    }
+    assert len(recorded) == 21 and named == recorded - pending
     for key, label in (("comment_delete", "Borrar comentario"), ("comment_hide", "Ocultar comentario"),
                        ("comment_unhide", "Mostrar comentario"), ("report", "Denunciar")):
         assert f'social_{key}: "{label}"' in actions

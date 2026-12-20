@@ -97,6 +97,9 @@ def test_catalogo_de_permisos_es_el_de_la_spec() -> None:
         "tasks.edit",
         # Red social «Nexo» (fase 1): moderar.
         "social.moderate",
+        # Red social «Nexo» (fase 3): cuenta oficial y etiqueta Admin.
+        "social.official",
+        "social.badge",
         # BRIEF player-notes: notas, Twitch y usuario del jugador.
         "players.notes",
         "perms.grant",

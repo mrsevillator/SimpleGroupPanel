@@ -35,9 +35,12 @@ from ..routes.orders import actor_text
 from .social import (
     MAX_ALERTS_READ_IDS,
     MAX_RECORD_ID,
+    OFFICIAL_ACCOUNT,
+    OFFICIAL_HANDLE,
     SocialError,
     SocialStore,
     SocialValidationError,
+    _author_json as _author_payload,
     _checked_media,
     profile_json as _profile_json_contract,
     validate_avatar,
@@ -48,6 +51,7 @@ from .social import (
 router = APIRouter()
 
 MODERATE_PERM = "social.moderate"
+OFFICIAL_PERM = "social.official"
 
 
 def _central(request: Request) -> Any:
@@ -65,6 +69,48 @@ def _account(principal: Principal) -> str:
 
 def _viewer(principal: Principal) -> tuple[str, bool]:
     return (_account(principal), bool(principal.has(MODERATE_PERM)))
+
+
+def _admin_accounts(request: Request) -> frozenset[str]:
+    """Cuentas con etiqueta Admin: dueños + `social.badge` activo (una consulta)."""
+    central = _central(request)
+    owners = {
+        str(item).strip()
+        for item in central.cfg.auth.owner_steam64
+        if str(item).strip()
+    }
+    return frozenset(owners | set(_store(request).badge_accounts()))
+
+
+def _actor_view(
+    principal: Principal, acting_as: str | None
+) -> tuple[str, tuple[str, bool], bool]:
+    """Resuelve quién actúa: `(cuenta, viewer, acting_as_official)`.
+
+    Sin `as`, la cuenta real. `as=nexo` exige `social.official`; cualquier
+    otro valor es 422. Con `as=nexo`, los poderes de moderación siguen siendo
+    los de la cuenta real.
+    """
+    can_moderate = bool(principal.has(MODERATE_PERM))
+    if acting_as is not None:
+        if acting_as != OFFICIAL_HANDLE:
+            raise HTTPException(422, "as inválido (solo nexo)")
+        if not principal.has(OFFICIAL_PERM):
+            raise HTTPException(403, "no puedes usar la cuenta oficial")
+        return (
+            OFFICIAL_ACCOUNT,
+            (OFFICIAL_ACCOUNT, can_moderate),
+            True,
+        )
+    account = _account(principal)
+    return account, (account, can_moderate), False
+
+
+def _with_as(detail: str, acting_as_official: bool) -> str:
+    """Añade `as=nexo` al detalle de auditoría de una escritura como Nexo."""
+    if not acting_as_official:
+        return detail
+    return f"{detail} as=nexo" if detail else "as=nexo"
 
 
 def _steam_avatars(central: Any) -> dict[str, str]:
@@ -154,12 +200,23 @@ def _participation_state(
 
 
 def _require_participant(
-    request: Request, principal: Principal, moment: float, verb: str = "publicar"
+    request: Request,
+    principal: Principal,
+    moment: float,
+    verb: str = "publicar",
+    *,
+    acting_as_official: bool = False,
 ) -> dict[str, Any]:
-    """Exige «ha jugado» y no estar silenciado; devuelve el perfil del autor."""
+    """Exige «ha jugado» y no estar silenciado; devuelve el perfil del autor.
+
+    Actuar como la cuenta oficial no pide haber jugado ni mira si la cuenta
+    real está silenciada.
+    """
+    store = _store(request)
+    if acting_as_official:
+        return store.official_profile()
     account = _account(principal)
     profile = _ensure_profile(request, principal, moment)
-    store = _store(request)
     central = _central(request)
     if not store.has_played(account, moment, _snapshot_steam64s(central)):
         raise HTTPException(
@@ -206,18 +263,46 @@ def _audit(
 
 
 def _me_payload(
-    request: Request, principal: Principal, profile: dict[str, Any], moment: float
+    request: Request,
+    principal: Principal,
+    profile: dict[str, Any],
+    moment: float,
+    *,
+    acting_as_official: bool = False,
+    admin_accounts: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     store = _store(request)
     central = _central(request)
-    account = _account(principal)
+    admins = _admin_accounts(request) if admin_accounts is None else admin_accounts
+    steam_avatars = _steam_avatars(central)
+    account = str(profile["steam64"])
     stats = store.profile_stats(profile["steam64"], account)
     payload = _profile_json_contract(
-        profile, steam_avatars=_steam_avatars(central), stats=stats
+        profile,
+        steam_avatars=steam_avatars,
+        stats=stats,
+        admin_accounts=admins,
     )
-    can, reason = _participation_state(request, account, profile, moment)
-    payload["can_participate"] = can
-    payload["participate_reason"] = reason
+    if acting_as_official:
+        payload["can_participate"] = True
+        payload["participate_reason"] = ""
+    else:
+        can, reason = _participation_state(request, _account(principal), profile, moment)
+        payload["can_participate"] = can
+        payload["participate_reason"] = reason
+    can_act = bool(principal.has(OFFICIAL_PERM))
+    official_profile = store.get_profile(OFFICIAL_ACCOUNT) if can_act else None
+    if can_act and official_profile is None:
+        official_profile = store.official_profile()
+    payload["can_act_as_official"] = can_act
+    payload["official"] = (
+        _author_payload(
+            official_profile, OFFICIAL_ACCOUNT, steam_avatars, admins
+        )
+        if can_act and official_profile is not None
+        else None
+    )
+    payload["acting_as_official"] = acting_as_official
     return payload
 
 
@@ -225,12 +310,18 @@ def _profile_payload(
     request: Request,
     row: dict[str, Any],
     viewer_account: str | None,
+    *,
+    admin_accounts: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     store = _store(request)
     central = _central(request)
+    admins = _admin_accounts(request) if admin_accounts is None else admin_accounts
     stats = store.profile_stats(row["steam64"], viewer_account)
     return _profile_json_contract(
-        row, steam_avatars=_steam_avatars(central), stats=stats
+        row,
+        steam_avatars=_steam_avatars(central),
+        stats=stats,
+        admin_accounts=admins,
     )
 
 
@@ -242,16 +333,20 @@ async def api_social_feed(
     request: Request,
     tab: str = Query("following"),
     cursor: str | None = Query(None),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Feed paginado: `following` (los que sigues + los tuyos) o `recent`."""
+    """Feed paginado: `following`, `recent` o `foryou` («Para ti»)."""
     store = _store(request)
+    _, viewer, _ = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     try:
         page = store.feed(
             tab,
-            _viewer(principal),
+            viewer,
             cursor=cursor,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=admins,
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
@@ -261,12 +356,28 @@ async def api_social_feed(
 @router.get("/api/social/me")
 async def api_social_me(
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Perfil propio; lo crea de forma perezosa si todavía no existe."""
+    """Perfil propio (o el de Nexo con `as=nexo`); lo crea si falta."""
     moment = now(request)
-    profile = _ensure_profile(request, principal, moment)
-    return JSONResponse(_me_payload(request, principal, profile, moment))
+    _, _, acting_official = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
+    store = _store(request)
+    if acting_official:
+        profile = store.official_profile()
+    else:
+        profile = _ensure_profile(request, principal, moment)
+    return JSONResponse(
+        _me_payload(
+            request,
+            principal,
+            profile,
+            moment,
+            acting_as_official=acting_official,
+            admin_accounts=admins,
+        )
+    )
 
 
 @router.get("/api/social/profiles/{handle}")
@@ -274,21 +385,24 @@ async def api_social_profile(
     handle: str,
     request: Request,
     cursor: str | None = Query(None),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Perfil público por `@handle`, con sus contadores y sus posts por cursor."""
     store = _store(request)
+    account, viewer, _ = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     row = store.get_profile_by_handle(handle)
     if row is None:
         raise HTTPException(404, "perfil no encontrado")
-    account = _account(principal)
-    payload = _profile_payload(request, row, account)
+    payload = _profile_payload(request, row, account, admin_accounts=admins)
     try:
         page = store.author_posts(
             row["steam64"],
-            _viewer(principal),
+            viewer,
             cursor=cursor,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=admins,
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
@@ -301,13 +415,17 @@ async def api_social_profile(
 async def api_social_post_get(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Un post visible para quien pregunta (oculto/borrado: 404 salvo autor/mod)."""
+    _, viewer, _ = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     post = _store(request).get_post(
         post_id,
-        _viewer(principal),
+        viewer,
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=admins,
     )
     if post is None:
         raise HTTPException(404, "post no encontrado")
@@ -318,10 +436,12 @@ async def api_social_post_get(
 async def api_social_media(
     media_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> Response:
     """Bytes de una foto con su tipo detectado y caché privada."""
-    media = _store(request).get_media(media_id, _viewer(principal))
+    _, viewer, _ = _actor_view(principal, acting_as)
+    media = _store(request).get_media(media_id, viewer)
     if media is None:
         raise HTTPException(404, "foto no encontrada")
     return Response(
@@ -341,9 +461,10 @@ async def api_social_reports(
     state: str = Query("open"),
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
 ) -> JSONResponse:
-    """Cola de denuncias abiertas o resueltas (`social.moderate`)."""
+    """Cola de denuncias abiertas o resueltas (`social.moderate`). Ignora `as`."""
+    admins = _admin_accounts(request)
     try:
-        reports = _store(request).list_reports(state)
+        reports = _store(request).list_reports(state, admin_accounts=admins)
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
     return JSONResponse({"reports": reports})
@@ -355,15 +476,20 @@ async def api_social_reports(
 @router.patch("/api/social/me")
 async def api_social_me_update(
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Edita handle, nombre visible, bio y foto propia (`avatar` o `avatar_clear`)."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
-    _ensure_profile(request, principal, moment)
+    account, _, acting_official = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     store = _store(request)
-    account = _account(principal)
+    if acting_official:
+        store.official_profile()
+    else:
+        _ensure_profile(request, principal, moment)
     kwargs: dict[str, Any] = {}
     try:
         if "handle" in body:
@@ -388,8 +514,30 @@ async def api_social_me_update(
     except SocialError as exc:
         raise _social_error(exc) from None
     if row is None:
-        row = _ensure_profile(request, principal, moment)
-    return JSONResponse(_me_payload(request, principal, row, moment))
+        row = (
+            store.official_profile()
+            if acting_official
+            else _ensure_profile(request, principal, moment)
+        )
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_profile_update",
+            target=OFFICIAL_ACCOUNT,
+            detail=_with_as("profile=nexo", True),
+            moment=moment,
+        )
+    return JSONResponse(
+        _me_payload(
+            request,
+            principal,
+            row,
+            moment,
+            acting_as_official=acting_official,
+            admin_accounts=admins,
+        )
+    )
 
 
 # -- escritura de posts y social ----------------------------------------------
@@ -398,15 +546,24 @@ async def api_social_me_update(
 @router.post("/api/social/posts")
 async def api_social_post_create(
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Publica un post de texto con hasta 6 fotos y cita opcional (`quote_of`)."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
-    _require_participant(request, principal, moment, "publicar")
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "publicar",
+        acting_as_official=acting_official,
+    )
     store = _store(request)
-    account = _account(principal)
+    admins = _admin_accounts(request)
+    steam_avatars = _steam_avatars(_central(request))
     try:
         clean_media = _checked_media(body.get("media"))
         clean_body = validate_body(body.get("body"), has_media=bool(clean_media))
@@ -419,8 +576,9 @@ async def api_social_post_create(
             raise HTTPException(422, "quote_of inválido")
         target = store.get_post(
             quote_of,
-            _viewer(principal),
-            steam_avatars=_steam_avatars(_central(request)),
+            viewer,
+            steam_avatars=steam_avatars,
+            admin_accounts=admins,
         )
         if target is None:
             raise HTTPException(404, "post citado no encontrado")
@@ -433,8 +591,9 @@ async def api_social_post_create(
         media=clean_media,
         quote_of=quote_rid,
         at=moment,
-        viewer=_viewer(principal),
-        steam_avatars=_steam_avatars(_central(request)),
+        viewer=viewer,
+        steam_avatars=steam_avatars,
+        admin_accounts=admins,
     )
     detail = f"post_id={post['id']} media={len(post['media'])}"
     if quote_rid is not None:
@@ -444,7 +603,7 @@ async def api_social_post_create(
         principal,
         "social_post_create",
         target=str(post["id"]),
-        detail=detail,
+        detail=_with_as(detail, acting_official),
         moment=moment,
     )
     return JSONResponse(post, status_code=201)
@@ -454,6 +613,7 @@ async def api_social_post_create(
 async def api_social_post_update(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Edita solo el texto de un post propio."""
@@ -461,7 +621,8 @@ async def api_social_post_update(
     body = await form_or_json(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     row = store.post_row(post_id)
     if row is None or row["deleted_at"] is not None:
         raise HTTPException(404, "post no encontrado")
@@ -472,8 +633,9 @@ async def api_social_post_update(
             post_id,
             body=body.get("body"),
             at=moment,
-            viewer=_viewer(principal),
+            viewer=viewer,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=admins,
         )
     except SocialError as exc:
         raise _social_error(exc) from None
@@ -484,7 +646,7 @@ async def api_social_post_update(
         principal,
         "social_post_edit",
         target=str(post_id),
-        detail=f"post_id={post_id}",
+        detail=_with_as(f"post_id={post_id}", acting_official),
         moment=moment,
     )
     return JSONResponse(post)
@@ -494,13 +656,14 @@ async def api_social_post_update(
 async def api_social_post_delete(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Borra lógicamente un post (autor o `social.moderate`)."""
     require_csrf(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, _, acting_official = _actor_view(principal, acting_as)
     row = store.post_row(post_id)
     if row is None or row["deleted_at"] is not None:
         raise HTTPException(404, "post no encontrado")
@@ -517,9 +680,10 @@ async def api_social_post_delete(
         principal,
         "social_post_delete",
         target=str(post_id),
-        detail=(
+        detail=_with_as(
             f"post_id={post_id} author={row['author']} "
-            f"by_moderator={bool(is_moderator and not is_author)}"
+            f"by_moderator={bool(is_moderator and not is_author)}",
+            acting_official,
         ),
         moment=moment,
     )
@@ -530,16 +694,27 @@ async def api_social_post_delete(
 async def api_social_like(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Da like (idempotente); 429 si se supera el límite de 60/hora."""
     require_csrf(request)
     moment = now(request)
-    _require_participant(request, principal, moment, "dar like")
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "dar like",
+        acting_as_official=acting_official,
+    )
     store = _store(request)
-    account = _account(principal)
+    admins = _admin_accounts(request)
     post = store.get_post(
-        post_id, _viewer(principal), steam_avatars=_steam_avatars(_central(request))
+        post_id,
+        viewer,
+        steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=admins,
     )
     if post is None:
         raise HTTPException(404, "post no encontrado")
@@ -550,6 +725,15 @@ async def api_social_like(
     result = store.set_like(post_id, account, True, at=moment)
     if result is None:
         raise HTTPException(404, "post no encontrado")
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_like",
+            target=str(post_id),
+            detail=_with_as(f"post_id={post_id}", True),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -557,21 +741,35 @@ async def api_social_like(
 async def api_social_unlike(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Quita el like (idempotente)."""
     require_csrf(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    admins = _admin_accounts(request)
     post = store.get_post(
-        post_id, _viewer(principal), steam_avatars=_steam_avatars(_central(request))
+        post_id,
+        viewer,
+        steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=admins,
     )
     if post is None:
         raise HTTPException(404, "post no encontrado")
     result = store.set_like(post_id, account, False, at=moment)
     if result is None:
         raise HTTPException(404, "post no encontrado")
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_unlike",
+            target=str(post_id),
+            detail=_with_as(f"post_id={post_id}", True),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -579,14 +777,21 @@ async def api_social_unlike(
 async def api_social_follow(
     handle: str,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Sigue a una cuenta (no a uno mismo); cuenta para el límite de 60/hora."""
     require_csrf(request)
     moment = now(request)
-    _require_participant(request, principal, moment, "seguir")
+    account, _, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "seguir",
+        acting_as_official=acting_official,
+    )
     store = _store(request)
-    account = _account(principal)
     target = store.get_profile_by_handle(handle)
     if target is None:
         raise HTTPException(404, "perfil no encontrado")
@@ -597,6 +802,17 @@ async def api_social_follow(
             429, "demasiadas acciones (máximo 60 likes y seguidos por hora)"
         )
     result = store.set_follow(account, target["steam64"], True, at=moment)
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_follow",
+            target=target["steam64"],
+            detail=_with_as(
+                f"handle={target['handle']} steam64={target['steam64']}", True
+            ),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -604,17 +820,29 @@ async def api_social_follow(
 async def api_social_unfollow(
     handle: str,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Deja de seguir a una cuenta (idempotente)."""
     require_csrf(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, _, acting_official = _actor_view(principal, acting_as)
     target = store.get_profile_by_handle(handle)
     if target is None:
         raise HTTPException(404, "perfil no encontrado")
     result = store.set_follow(account, target["steam64"], False, at=moment)
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_unfollow",
+            target=target["steam64"],
+            detail=_with_as(
+                f"handle={target['handle']} steam64={target['steam64']}", True
+            ),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -623,7 +851,10 @@ async def api_social_report(
     request: Request,
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Denuncia un post o un comentario; una abierta por persona y objetivo."""
+    """Denuncia un post o un comentario; una abierta por persona y objetivo.
+
+    Las denuncias ignoran `as`: siempre las hace la cuenta real.
+    """
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
@@ -636,6 +867,7 @@ async def api_social_report(
         raise HTTPException(422, "indica post_id o comment_id (solo uno)")
     store = _store(request)
     account = _account(principal)
+    admins = _admin_accounts(request)
     if has_post:
         if isinstance(post_id, bool) or not isinstance(post_id, int):
             raise HTTPException(422, "post_id inválido")
@@ -643,12 +875,17 @@ async def api_social_report(
             post_id,
             _viewer(principal),
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=admins,
         )
         if post is None:
             raise HTTPException(404, "post no encontrado")
         try:
             report = store.create_report(
-                post_id, account, body.get("reason"), at=moment
+                post_id,
+                account,
+                body.get("reason"),
+                at=moment,
+                admin_accounts=admins,
             )
         except SocialError as exc:
             raise _social_error(exc) from None
@@ -667,6 +904,7 @@ async def api_social_report(
         comment_id,
         _viewer(principal),
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=admins,
     )
     if comment is None:
         raise HTTPException(404, "comentario no encontrado")
@@ -677,6 +915,7 @@ async def api_social_report(
             body.get("reason"),
             at=moment,
             comment_id=comment_id,
+            admin_accounts=admins,
         )
     except SocialError as exc:
         raise _social_error(exc) from None
@@ -708,9 +947,14 @@ async def api_social_report_resolve(
     body = await form_or_json(request)
     moment = now(request)
     store = _store(request)
+    admins = _admin_accounts(request)
     try:
         report = store.resolve_report(
-            report_id, _account(principal), body.get("resolution"), at=moment
+            report_id,
+            _account(principal),
+            body.get("resolution"),
+            at=moment,
+            admin_accounts=admins,
         )
     except SocialError as exc:
         raise _social_error(exc) from None
@@ -740,7 +984,10 @@ async def api_social_post_hide(
     if not store.set_hidden(post_id, _account(principal), True, at=moment):
         raise HTTPException(404, "post no encontrado")
     post = store.get_post(
-        post_id, _viewer(principal), steam_avatars=_steam_avatars(_central(request))
+        post_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     assert post is not None
     _audit(
@@ -767,7 +1014,10 @@ async def api_social_post_unhide(
     if not store.set_hidden(post_id, _account(principal), False, at=moment):
         raise HTTPException(404, "post no encontrado")
     post = store.get_post(
-        post_id, _viewer(principal), steam_avatars=_steam_avatars(_central(request))
+        post_id,
+        _viewer(principal),
+        steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     assert post is not None
     _audit(
@@ -795,6 +1045,8 @@ async def api_social_mute(
     target = store.get_profile_by_handle(handle)
     if target is None:
         raise HTTPException(404, "perfil no encontrado")
+    if target["steam64"] == OFFICIAL_ACCOUNT:
+        raise HTTPException(409, "la cuenta oficial no se puede silenciar")
     try:
         row = store.mute(
             target["steam64"], body.get("hours"), body.get("reason"), at=moment
@@ -815,7 +1067,14 @@ async def api_social_mute(
         ),
         moment=moment,
     )
-    return JSONResponse(_profile_payload(request, row, _account(principal)))
+    return JSONResponse(
+        _profile_payload(
+            request,
+            row,
+            _account(principal),
+            admin_accounts=_admin_accounts(request),
+        )
+    )
 
 
 @router.delete("/api/social/mute/{handle}")
@@ -842,7 +1101,14 @@ async def api_social_unmute(
         detail=f"handle={row['handle']} steam64={target['steam64']}",
         moment=moment,
     )
-    return JSONResponse(_profile_payload(request, row, _account(principal)))
+    return JSONResponse(
+        _profile_payload(
+            request,
+            row,
+            _account(principal),
+            admin_accounts=_admin_accounts(request),
+        )
+    )
 
 
 # -- comentarios (fase 2) -----------------------------------------------------
@@ -853,15 +1119,18 @@ async def api_social_comments_list(
     post_id: int,
     request: Request,
     cursor: str | None = Query(None),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Comentarios visibles de un post, del más viejo al más nuevo (50 por página)."""
+    _, viewer, _ = _actor_view(principal, acting_as)
     try:
         page = _store(request).list_comments(
             post_id,
-            _viewer(principal),
+            viewer,
             cursor=cursor,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=_admin_accounts(request),
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
@@ -874,17 +1143,24 @@ async def api_social_comments_list(
 async def api_social_comment_create(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Comenta un post visible (puerta de participación y 60/hora)."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
-    _require_participant(request, principal, moment, "comentar")
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "comentar",
+        acting_as_official=acting_official,
+    )
     store = _store(request)
-    account = _account(principal)
+    admins = _admin_accounts(request)
     row = store.post_row(post_id)
-    viewer = _viewer(principal)
     if row is None or row["deleted_at"] is not None:
         raise HTTPException(404, "post no encontrado")
     if row["hidden_at"] is not None:
@@ -904,9 +1180,21 @@ async def api_social_comment_create(
         at=moment,
         viewer=viewer,
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=admins,
     )
     if comment is None:
         raise HTTPException(404, "post no encontrado")
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_comment_create",
+            target=str(comment["id"]),
+            detail=_with_as(
+                f"comment_id={comment['id']} post_id={post_id}", True
+            ),
+            moment=moment,
+        )
     return JSONResponse(comment, status_code=201)
 
 
@@ -914,13 +1202,14 @@ async def api_social_comment_create(
 async def api_social_comment_delete(
     comment_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Borra lógicamente un comentario (su autor o `social.moderate`)."""
     require_csrf(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, _, acting_official = _actor_view(principal, acting_as)
     row = store.comment_row(comment_id)
     if (
         row is None
@@ -951,10 +1240,11 @@ async def api_social_comment_delete(
         principal,
         "social_comment_delete",
         target=str(comment_id),
-        detail=(
+        detail=_with_as(
             f"comment_id={comment_id} post_id={row['post_id']} "
             f"author={row['author']} "
-            f"by_moderator={1 if (is_moderator and not is_author) else 0}"
+            f"by_moderator={1 if (is_moderator and not is_author) else 0}",
+            acting_official,
         ),
         moment=moment,
     )
@@ -979,6 +1269,7 @@ async def api_social_comment_hide(
         comment_id,
         _viewer(principal),
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     if comment is None:
         raise HTTPException(404, "comentario no encontrado")
@@ -1014,6 +1305,7 @@ async def api_social_comment_unhide(
         comment_id,
         _viewer(principal),
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     if comment is None:
         raise HTTPException(404, "comentario no encontrado")
@@ -1038,18 +1330,26 @@ async def api_social_comment_unhide(
 async def api_social_repost(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Comparte un post sin cita (idempotente; cubo de 60/hora de likes)."""
     require_csrf(request)
     moment = now(request)
-    _require_participant(request, principal, moment, "compartir")
+    account, viewer, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "compartir",
+        acting_as_official=acting_official,
+    )
     store = _store(request)
-    account = _account(principal)
     post = store.get_post(
         post_id,
-        _viewer(principal),
+        viewer,
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     if post is None:
         raise HTTPException(404, "post no encontrado")
@@ -1060,6 +1360,15 @@ async def api_social_repost(
     result = store.set_repost(post_id, account, True, at=moment)
     if result is None:
         raise HTTPException(404, "post no encontrado")
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_repost",
+            target=str(post_id),
+            detail=_with_as(f"post_id={post_id}", True),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -1067,23 +1376,34 @@ async def api_social_repost(
 async def api_social_unrepost(
     post_id: int,
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Deja de compartir un post sin cita (idempotente)."""
     require_csrf(request)
     moment = now(request)
     store = _store(request)
-    account = _account(principal)
+    account, viewer, acting_official = _actor_view(principal, acting_as)
     post = store.get_post(
         post_id,
-        _viewer(principal),
+        viewer,
         steam_avatars=_steam_avatars(_central(request)),
+        admin_accounts=_admin_accounts(request),
     )
     if post is None:
         raise HTTPException(404, "post no encontrado")
     result = store.set_repost(post_id, account, False, at=moment)
     if result is None:
         raise HTTPException(404, "post no encontrado")
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_unrepost",
+            target=str(post_id),
+            detail=_with_as(f"post_id={post_id}", True),
+            moment=moment,
+        )
     return JSONResponse(result)
 
 
@@ -1095,15 +1415,18 @@ async def api_social_tag(
     tag: str,
     request: Request,
     cursor: str | None = Query(None),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Posts visibles con una etiqueta, del más nuevo al más viejo (20 por página)."""
+    _, viewer, _ = _actor_view(principal, acting_as)
     try:
         page = _store(request).tag_posts(
             tag,
-            _viewer(principal),
+            viewer,
             cursor=cursor,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=_admin_accounts(request),
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
@@ -1117,14 +1440,17 @@ async def api_social_tag(
 async def api_social_alerts(
     request: Request,
     cursor: str | None = Query(None),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Avisos propios visibles, del más nuevo al más viejo (30 por página)."""
+    """Avisos propios visibles (o los de Nexo con `as=nexo`), 30 por página."""
+    _, viewer, _ = _actor_view(principal, acting_as)
     try:
         page = _store(request).alerts(
-            _viewer(principal),
+            viewer,
             cursor=cursor,
             steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=_admin_accounts(request),
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
@@ -1134,22 +1460,26 @@ async def api_social_alerts(
 @router.get("/api/social/alerts/count")
 async def api_social_alerts_count(
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Número de avisos sin leer y visibles (barata)."""
-    unread = _store(request).unread_alerts(_viewer(principal))
+    _, viewer, _ = _actor_view(principal, acting_as)
+    unread = _store(request).unread_alerts(viewer)
     return JSONResponse({"unread": unread})
 
 
 @router.post("/api/social/alerts/read")
 async def api_social_alerts_read(
     request: Request,
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Marca avisos propios como leídos (`{ids}` o `{all: true}`)."""
     require_csrf(request)
     body = await form_or_json(request)
     moment = now(request)
+    _, viewer, acting_official = _actor_view(principal, acting_as)
     all_value = body.get("all")
     if all_value is not None and not isinstance(all_value, bool):
         raise HTTPException(422, "all debe ser booleano")
@@ -1173,13 +1503,22 @@ async def api_social_alerts_read(
                 raise HTTPException(422, "ids inválidos")
     try:
         unread = _store(request).mark_alerts_read(
-            _viewer(principal),
+            viewer,
             ids=ids_payload,
             all_alerts=use_all,
             at=moment,
         )
     except SocialError as exc:
         raise _social_error(exc) from None
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_alerts_read",
+            target=OFFICIAL_ACCOUNT,
+            detail=_with_as(f"unread={unread}", True),
+            moment=moment,
+        )
     return JSONResponse({"unread": unread})
 
 
@@ -1190,12 +1529,16 @@ async def api_social_alerts_read(
 async def api_social_handles(
     request: Request,
     q: str = Query(""),
+    acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Hasta 8 perfiles para autocompletar menciones (`?q=`)."""
+    _actor_view(principal, acting_as)
     try:
         items = _store(request).search_handles(
-            q, steam_avatars=_steam_avatars(_central(request))
+            q,
+            steam_avatars=_steam_avatars(_central(request)),
+            admin_accounts=_admin_accounts(request),
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None

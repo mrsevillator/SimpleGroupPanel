@@ -802,6 +802,30 @@ def _escape_like(value: str) -> str:
     return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
+def _fold_name(value: str) -> str:
+    """Forma comparable de un nombre: NFKD, sin marcas, `casefold`, solo alfanuméricos.
+
+    Conserva las letras de cualquier escritura («Ñoño» -> «nono», «Lucía» ->
+    «lucia», «Иван» -> «иван»). Es la misma forma para la consulta y para los
+    nombres, así los acentos se ignoran sin borrar letras.
+    """
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    stripped = "".join(
+        ch for ch in text if unicodedata.category(ch) != "Mn"
+    )
+    return "".join(ch for ch in stripped.casefold() if ch.isalnum())
+
+
+def _query_fold(raw: str) -> str:
+    """`_fold_name(raw)` si `q` no trae signos literales (como `_` o `%`); si no, `""`.
+
+    Así las consultas con signos conservan el `LIKE` escapado de siempre.
+    """
+    if raw and all(ch.isalnum() or ch.isspace() for ch in raw):
+        return _fold_name(raw)
+    return ""
+
+
 def image_size(data: bytes, mime: str) -> tuple[int | None, int | None]:
     """Anchura y altura leídas de las cabeceras (mejor esfuerzo; `None` si no)."""
     try:
@@ -1260,6 +1284,25 @@ class SocialStore:
             conn.close()
         return str(row["name"] or "").strip() if row is not None else ""
 
+    def cftools_name(self, steam64: str) -> str:
+        """Último nombre no vacío de `cftools_identities` por `fetched_at`, o `""`."""
+        key = str(steam64 or "").strip()
+        if not key:
+            return ""
+        conn = audit.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT name FROM cftools_identities "
+                "WHERE steam64 = ? AND name IS NOT NULL AND TRIM(name) <> '' "
+                "ORDER BY fetched_at DESC, name ASC LIMIT 1",
+                (key,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return ""
+        finally:
+            conn.close()
+        return str(row["name"] or "").strip() if row is not None else ""
+
     # -- perfiles ---------------------------------------------------------
 
     def _free_handle(self, conn: Any, name: str) -> str:
@@ -1339,6 +1382,23 @@ class SocialStore:
         at: float | None = None,
     ) -> dict[str, Any]:
         """Devuelve el perfil de la cuenta y lo crea si falta (creación perezosa)."""
+        profile, _ = self.ensure_profile_with_created(
+            steam64, default_display_name=default_display_name, at=at
+        )
+        return profile
+
+    def ensure_profile_with_created(
+        self,
+        steam64: str,
+        *,
+        default_display_name: str = "",
+        at: float | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Como `ensure_profile`, pero `(perfil, creado)` de la misma transacción.
+
+        Si dos peticiones coinciden, solo la que inserta recibe `True`; la otra
+        ve la fila ya creada y recibe `False`.
+        """
         key = str(steam64)
         stamp = self._stamp(at)
         conn = audit.connect(self.db_path)
@@ -1347,7 +1407,8 @@ class SocialStore:
             row = conn.execute(
                 "SELECT * FROM social_profiles WHERE steam64 = ?", (key,)
             ).fetchone()
-            if row is None:
+            created = row is None
+            if created:
                 display_name = clean_default_display_name(default_display_name)
                 handle = self._free_handle(conn, display_name)
                 conn.execute(
@@ -1366,7 +1427,7 @@ class SocialStore:
         finally:
             conn.close()
         assert row is not None
-        return _profile_row(row)
+        return _profile_row(row), created
 
     def update_profile(
         self,
@@ -3445,8 +3506,17 @@ class SocialStore:
         steam_avatars: dict[str, str] | None = None,
         limit: int = HANDLES_AUTOCOMPLETE_LIMIT,
         admin_accounts: Iterable[str] | None = None,
+        dayz_names: dict[str, str] | None = None,
+        steam_profiles: dict[str, dict[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Hasta 8 perfiles: handles que empiezan por `q` y luego nombres."""
+        """Hasta 8: perfiles y jugadores sin perfil (orden por rangos, §2a).
+
+        Los perfiles casan por handle o nombre visible; los jugadores sin
+        perfil (`player_name_history`, `cftools_identities` y los nombres DayZ
+        de las últimas fotos) casan por sus nombres con `_fold_name`. Todo el
+        filtrado va en SQL con `LIKE` + `LIMIT`; los nombres visibles se
+        resuelven en lote con la misma conexión.
+        """
         if q is None:
             raw = ""
         elif not isinstance(q, str):
@@ -3461,41 +3531,313 @@ class SocialStore:
             raise SocialValidationError(
                 f"q supera {MAX_HANDLE_QUERY_CHARS} caracteres"
             )
-        escaped = _escape_like(raw.lower())
-        prefix = escaped + "%"
-        contains = "%" + escaped + "%"
+        total_limit = max(1, int(limit))
+        raw_lower = raw.lower()
+        raw_folded = raw.casefold()
+        escaped = _escape_like(raw_lower)
+        raw_prefix = escaped + "%"
+        raw_contains = "%" + escaped + "%"
+        fold_q = _query_fold(raw)
+        if fold_q:
+            fold_escaped = _escape_like(fold_q)
+            fold_prefix = fold_escaped + "%"
+            fold_contains = "%" + fold_escaped + "%"
+        else:
+            fold_prefix = ""
+            fold_contains = ""
+        dayz_clean: dict[str, str] = {}
+        for steam64, name in (dayz_names or {}).items():
+            key = str(steam64 or "").strip()
+            text = str(name or "").strip()
+            if key and text:
+                dayz_clean.setdefault(key, text)
+        steam_names: dict[str, str] = {}
+        for steam64, profile in (steam_profiles or {}).items():
+            key = str(steam64 or "").strip()
+            if key:
+                steam_names[key] = str(
+                    (profile or {}).get("name") or ""
+                ).strip()
         conn = audit.connect(self.db_path)
         try:
-            rows = conn.execute(
-                "SELECT *, CASE WHEN handle LIKE ? ESCAPE '!' THEN 0 ELSE 1 END "
-                "AS match_rank FROM social_profiles "
-                "WHERE handle LIKE ? ESCAPE '!' "
-                "OR display_name LIKE ? ESCAPE '!' "
-                "ORDER BY match_rank ASC, "
-                "CASE WHEN handle LIKE ? ESCAPE '!' THEN handle ELSE display_name END "
-                "COLLATE NOCASE ASC, handle COLLATE NOCASE ASC, steam64 ASC "
-                "LIMIT ?",
-                (prefix, prefix, contains, prefix, max(1, int(limit))),
-            ).fetchall()
+            conn.create_function(
+                "sgpanel_fold_name", 1, _fold_name, deterministic=True
+            )
+            if fold_q:
+                profile_rows = conn.execute(
+                    "SELECT *, CASE "
+                    "WHEN sgpanel_fold_name(handle) LIKE ? ESCAPE '!' THEN 0 "
+                    "WHEN sgpanel_fold_name(display_name) LIKE ? ESCAPE '!' THEN 1 "
+                    "ELSE 2 END AS match_rank FROM social_profiles "
+                    "WHERE sgpanel_fold_name(handle) LIKE ? ESCAPE '!' "
+                    "OR sgpanel_fold_name(display_name) LIKE ? ESCAPE '!' "
+                    "ORDER BY match_rank ASC, "
+                    "CASE WHEN sgpanel_fold_name(handle) LIKE ? ESCAPE '!' "
+                    "THEN handle ELSE display_name END COLLATE NOCASE ASC, "
+                    "handle COLLATE NOCASE ASC, steam64 ASC "
+                    "LIMIT ?",
+                    (
+                        fold_prefix,
+                        fold_prefix,
+                        fold_contains,
+                        fold_contains,
+                        fold_prefix,
+                        total_limit,
+                    ),
+                ).fetchall()
+            else:
+                profile_rows = conn.execute(
+                    "SELECT *, CASE "
+                    "WHEN handle LIKE ? ESCAPE '!' THEN 0 "
+                    "WHEN display_name LIKE ? ESCAPE '!' THEN 1 "
+                    "ELSE 2 END AS match_rank FROM social_profiles "
+                    "WHERE handle LIKE ? ESCAPE '!' "
+                    "OR display_name LIKE ? ESCAPE '!' "
+                    "ORDER BY match_rank ASC, "
+                    "CASE WHEN handle LIKE ? ESCAPE '!' "
+                    "THEN handle ELSE display_name END COLLATE NOCASE ASC, "
+                    "handle COLLATE NOCASE ASC, steam64 ASC "
+                    "LIMIT ?",
+                    (
+                        raw_prefix,
+                        raw_prefix,
+                        raw_prefix,
+                        raw_contains,
+                        raw_prefix,
+                        total_limit,
+                    ),
+                ).fetchall()
+            matches: dict[str, list[tuple[str, bool]]] = {}
+            try:
+                if fold_q:
+                    name_rows = conn.execute(
+                        "SELECT steam64, name FROM player_name_history "
+                        "WHERE source IN ('dayz', 'cftools') "
+                        "AND sgpanel_fold_name(name) LIKE ? ESCAPE '!' "
+                        "AND steam64 <> ? "
+                        "AND steam64 NOT IN (SELECT steam64 FROM social_profiles) "
+                        "ORDER BY CASE WHEN sgpanel_fold_name(name) LIKE ? ESCAPE '!' "
+                        "THEN 0 ELSE 1 END ASC, "
+                        "last_seen DESC, name COLLATE NOCASE ASC "
+                        "LIMIT ?",
+                        (
+                            fold_contains,
+                            OFFICIAL_ACCOUNT,
+                            fold_prefix,
+                            total_limit * 8,
+                        ),
+                    ).fetchall()
+                else:
+                    name_rows = conn.execute(
+                        "SELECT steam64, name FROM player_name_history "
+                        "WHERE source IN ('dayz', 'cftools') "
+                        "AND LOWER(name) LIKE ? ESCAPE '!' "
+                        "AND steam64 <> ? "
+                        "AND steam64 NOT IN (SELECT steam64 FROM social_profiles) "
+                        "ORDER BY CASE WHEN LOWER(name) LIKE ? ESCAPE '!' "
+                        "THEN 0 ELSE 1 END ASC, "
+                        "last_seen DESC, name COLLATE NOCASE ASC "
+                        "LIMIT ?",
+                        (
+                            raw_contains,
+                            OFFICIAL_ACCOUNT,
+                            raw_prefix,
+                            total_limit * 8,
+                        ),
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                name_rows = []
+            for row in name_rows:
+                steam64 = str(row["steam64"] or "").strip()
+                name = str(row["name"] or "").strip()
+                if not steam64 or not name or steam64 == OFFICIAL_ACCOUNT:
+                    continue
+                if fold_q:
+                    is_prefix = _fold_name(name).startswith(fold_q)
+                else:
+                    is_prefix = name.lower().startswith(raw_lower)
+                matches.setdefault(steam64, []).append((name, is_prefix))
+            try:
+                if fold_q:
+                    cftools_rows = conn.execute(
+                        "SELECT steam64, name FROM cftools_identities "
+                        "WHERE steam64 IS NOT NULL AND TRIM(steam64) <> '' "
+                        "AND name IS NOT NULL AND TRIM(name) <> '' "
+                        "AND sgpanel_fold_name(name) LIKE ? ESCAPE '!' "
+                        "AND steam64 <> ? "
+                        "AND steam64 NOT IN (SELECT steam64 FROM social_profiles) "
+                        "ORDER BY fetched_at DESC, name COLLATE NOCASE ASC "
+                        "LIMIT ?",
+                        (
+                            fold_contains,
+                            OFFICIAL_ACCOUNT,
+                            total_limit * 8,
+                        ),
+                    ).fetchall()
+                else:
+                    cftools_rows = conn.execute(
+                        "SELECT steam64, name FROM cftools_identities "
+                        "WHERE steam64 IS NOT NULL AND TRIM(steam64) <> '' "
+                        "AND name IS NOT NULL AND TRIM(name) <> '' "
+                        "AND LOWER(name) LIKE ? ESCAPE '!' "
+                        "AND steam64 <> ? "
+                        "AND steam64 NOT IN (SELECT steam64 FROM social_profiles) "
+                        "ORDER BY fetched_at DESC, name COLLATE NOCASE ASC "
+                        "LIMIT ?",
+                        (
+                            raw_contains,
+                            OFFICIAL_ACCOUNT,
+                            total_limit * 8,
+                        ),
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                cftools_rows = []
+            for row in cftools_rows:
+                steam64 = str(row["steam64"] or "").strip()
+                name = str(row["name"] or "").strip()
+                if not steam64 or not name or steam64 == OFFICIAL_ACCOUNT:
+                    continue
+                if fold_q:
+                    folded = _fold_name(name)
+                    if fold_q not in folded:
+                        continue
+                    is_prefix = folded.startswith(fold_q)
+                else:
+                    low = name.lower()
+                    if raw_lower not in low:
+                        continue
+                    is_prefix = low.startswith(raw_lower)
+                matches.setdefault(steam64, []).append((name, is_prefix))
+            dayz_hits: dict[str, tuple[str, bool]] = {}
+            for steam64, name in dayz_clean.items():
+                if steam64 == OFFICIAL_ACCOUNT:
+                    continue
+                if fold_q:
+                    folded = _fold_name(name)
+                    if fold_q not in folded:
+                        continue
+                    dayz_hits[steam64] = (name, folded.startswith(fold_q))
+                else:
+                    low = name.lower()
+                    if raw_lower not in low:
+                        continue
+                    dayz_hits[steam64] = (name, low.startswith(raw_lower))
+            if dayz_hits:
+                keys = sorted(dayz_hits)
+                placeholders = ", ".join("?" * len(keys))
+                try:
+                    existing = {
+                        str(row["steam64"])
+                        for row in conn.execute(
+                            "SELECT steam64 FROM social_profiles "
+                            f"WHERE steam64 IN ({placeholders})",
+                            keys,
+                        ).fetchall()
+                    }
+                except sqlite3.OperationalError:
+                    existing = set()
+                for steam64, (name, is_prefix) in dayz_hits.items():
+                    if steam64 in existing:
+                        continue
+                    matches.setdefault(steam64, []).append((name, is_prefix))
+            candidate_keys = sorted(matches)
+            last_names: dict[str, str] = {}
+            cftools_names: dict[str, str] = {}
+            if candidate_keys:
+                placeholders = ", ".join("?" * len(candidate_keys))
+                try:
+                    last_rows = conn.execute(
+                        "SELECT steam64, name FROM player_name_history "
+                        f"WHERE steam64 IN ({placeholders}) "
+                        "AND source IN ('dayz', 'cftools') "
+                        "ORDER BY steam64 ASC, last_seen DESC, name ASC",
+                        candidate_keys,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    last_rows = []
+                for row in last_rows:
+                    key = str(row["steam64"])
+                    if key not in last_names:
+                        last_names[key] = str(row["name"] or "").strip()
+                try:
+                    cftools_name_rows = conn.execute(
+                        "SELECT steam64, name FROM cftools_identities "
+                        f"WHERE steam64 IN ({placeholders}) "
+                        "AND name IS NOT NULL AND TRIM(name) <> '' "
+                        "ORDER BY steam64 ASC, fetched_at DESC, name ASC",
+                        candidate_keys,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    cftools_name_rows = []
+                for row in cftools_name_rows:
+                    key = str(row["steam64"])
+                    if key not in cftools_names:
+                        cftools_names[key] = str(row["name"] or "").strip()
         finally:
             conn.close()
-        out: list[dict[str, Any]] = []
-        for row in rows:
+        ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        for row in profile_rows:
             profile = _profile_row(row)
+            steam64 = profile["steam64"]
             author = _author_json(
-                profile, profile["steam64"], steam_avatars, admin_accounts
+                profile, steam64, steam_avatars, admin_accounts
             )
-            out.append(
-                {
-                    "handle": author["handle"],
-                    "display_name": author["display_name"],
-                    "avatar_url": author["avatar_url"],
-                    "steam_avatar_url": author["steam_avatar_url"],
-                    "official": author["official"],
-                    "admin": author["admin"],
-                }
+            item = {
+                "handle": author["handle"],
+                "display_name": author["display_name"],
+                "avatar_url": author["avatar_url"],
+                "steam_avatar_url": author["steam_avatar_url"],
+                "official": author["official"],
+                "admin": author["admin"],
+                "has_profile": True,
+            }
+            handle_text = str(profile["handle"])
+            display_text = str(profile["display_name"])
+            if fold_q:
+                handle_prefix = _fold_name(handle_text).startswith(fold_q)
+                display_prefix = _fold_name(display_text).startswith(fold_q)
+            else:
+                handle_prefix = handle_text.lower().startswith(raw_lower)
+                display_prefix = display_text.casefold().startswith(raw_folded)
+            if handle_prefix:
+                rank = 0
+                sort_name = handle_text
+            elif display_prefix:
+                rank = 1
+                sort_name = display_text
+            else:
+                rank = 2
+                sort_name = display_text
+            ranked.append(((rank, sort_name.casefold(), steam64), item))
+        for steam64, entries in matches.items():
+            matched_name = sorted(
+                entries,
+                key=lambda entry: (
+                    0 if entry[1] else 1,
+                    entry[0].casefold(),
+                    entry[0],
+                ),
+            )[0][0]
+            any_prefix = any(entry[1] for entry in entries)
+            resolved = (
+                last_names.get(steam64)
+                or dayz_clean.get(steam64)
+                or steam_names.get(steam64)
+                or cftools_names.get(steam64)
+                or ""
             )
-        return out
+            display_name = clean_default_display_name(resolved)
+            author = _author_json(None, steam64, steam_avatars, admin_accounts)
+            author["display_name"] = display_name
+            author["has_profile"] = False
+            if matched_name != display_name:
+                author["matched_name"] = matched_name
+            rank = 1 if any_prefix else 2
+            ranked.append(
+                ((rank, str(display_name).casefold(), steam64), author)
+            )
+        ranked.sort(key=lambda entry: entry[0])
+        return [item for _, item in ranked[:total_limit]]
 
     # -- fotos ------------------------------------------------------------
 

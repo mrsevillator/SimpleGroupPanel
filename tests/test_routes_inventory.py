@@ -251,6 +251,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/social/comments/{comment_id}/hide"),
     ("POST", "/api/social/comments/{comment_id}/unhide"),
     ("POST", "/api/social/follow/{handle}"),
+    ("POST", "/api/social/mention-profiles"),
     ("POST", "/api/social/mute/{handle}"),
     ("POST", "/api/social/posts"),
     ("POST", "/api/social/posts/{post_id}/comments"),
@@ -303,7 +304,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 156
+    assert len(actual) == len(CENTRAL_ROUTES) == 157
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

@@ -1111,13 +1111,14 @@ def test_avatar_url_sale_vacia_cuando_no_hay_foto(tmp_path):
     assert rows[USER]["avatar_url"] == ""
 
 
-def test_la_csp_permite_solo_las_fotos_de_steamstatic(tmp_path):
-    """BRIEF H3 §3: la cabecera exacta, sin scripts ni otros orígenes."""
+def test_la_csp_permite_solo_steamstatic_y_los_videos_incrustados(tmp_path):
+    """La cabecera exacta: fotos de Steam, miniaturas y reproductores de YouTube y Twitch; sin scripts ni otros orígenes."""
     env = env_for(tmp_path, principal(USER, ()))
 
     response = env.client.get("/api/me")
 
     assert response.status_code == 200
     assert response.headers["content-security-policy"] == (
-        "default-src 'self'; img-src 'self' https://*.steamstatic.com"
+        "default-src 'self'; img-src 'self' https://*.steamstatic.com https://i.ytimg.com; "
+        "frame-src https://www.youtube-nocookie.com https://player.twitch.tv https://clips.twitch.tv"
     )

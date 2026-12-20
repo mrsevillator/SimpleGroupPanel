@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import audit
+from ..config import STEAM64_RE
 from ..deps import (
     Principal,
     current_principal,
@@ -42,6 +43,7 @@ from .social import (
     SocialValidationError,
     _author_json as _author_payload,
     _checked_media,
+    clean_default_display_name,
     profile_json as _profile_json_contract,
     validate_avatar,
     validate_body,
@@ -113,13 +115,19 @@ def _with_as(detail: str, acting_as_official: bool) -> str:
     return f"{detail} as=nexo" if detail else "as=nexo"
 
 
-def _steam_avatars(central: Any) -> dict[str, str]:
+def _avatars_from_steam_profiles(
+    profiles: dict[str, dict[str, str]],
+) -> dict[str, str]:
     out: dict[str, str] = {}
-    for steam64, profile in central.steam_profiles().items():
-        avatar = str(profile.get("avatar_url") or "")
+    for steam64, profile in profiles.items():
+        avatar = str((profile or {}).get("avatar_url") or "")
         if avatar:
             out[str(steam64)] = avatar
     return out
+
+
+def _steam_avatars(central: Any) -> dict[str, str]:
+    return _avatars_from_steam_profiles(central.steam_profiles())
 
 
 def _snapshot_steam64s(central: Any) -> set[str]:
@@ -149,20 +157,36 @@ def _snapshot_steam64s(central: Any) -> set[str]:
     return out
 
 
-def _default_display_name(central: Any, store: SocialStore, account: str) -> str:
-    """Último nick de juego, si no el de la foto, si no el de Steam, si no «Jugador»."""
+def _default_display_name(
+    central: Any,
+    store: SocialStore,
+    account: str,
+    *,
+    steam_profiles: dict[str, dict[str, str]] | None = None,
+    dayz_names: dict[str, str] | None = None,
+) -> str:
+    """Último nick de juego, si no el de la foto, si no el de Steam, si no
+    el de CFTools, si no «Jugador»."""
     last = store.last_played_name(account)
     if last:
-        return last
-    try:
-        dayz = str(central.dayz_names().get(account) or "").strip()
-    except Exception:  # noqa: BLE001
-        dayz = ""
+        return clean_default_display_name(last)
+    if dayz_names is None:
+        try:
+            dayz_names = central.dayz_names()
+        except Exception:  # noqa: BLE001
+            dayz_names = {}
+    dayz = str(dayz_names.get(account) or "").strip()
     if dayz:
-        return dayz
-    profiles = central.steam_profiles()
-    steam = str((profiles.get(account) or {}).get("name") or "").strip()
-    return steam
+        return clean_default_display_name(dayz)
+    if steam_profiles is None:
+        steam_profiles = central.steam_profiles()
+    steam = str((steam_profiles.get(account) or {}).get("name") or "").strip()
+    if steam:
+        return clean_default_display_name(steam)
+    cftools = store.cftools_name(account)
+    if cftools:
+        return clean_default_display_name(cftools)
+    return clean_default_display_name("")
 
 
 def _ensure_profile(request: Request, principal: Principal, moment: float) -> dict[str, Any]:
@@ -1532,14 +1556,94 @@ async def api_social_handles(
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
-    """Hasta 8 perfiles para autocompletar menciones (`?q=`)."""
+    """Hasta 8 perfiles y jugadores sin perfil para autocompletar (`?q=`)."""
     _actor_view(principal, acting_as)
+    central = _central(request)
+    store = _store(request)
     try:
-        items = _store(request).search_handles(
+        dayz_names = central.dayz_names()
+    except Exception:  # noqa: BLE001 - sin fotos legibles se busca solo en la BD
+        dayz_names = {}
+    steam_profiles = central.steam_profiles()
+    try:
+        items = store.search_handles(
             q,
-            steam_avatars=_steam_avatars(_central(request)),
+            steam_avatars=_avatars_from_steam_profiles(steam_profiles),
             admin_accounts=_admin_accounts(request),
+            dayz_names=dayz_names,
+            steam_profiles=steam_profiles,
         )
     except SocialValidationError as exc:
         raise _social_error(exc, status_code=400) from None
     return JSONResponse({"items": items})
+
+
+@router.post("/api/social/mention-profiles")
+async def api_social_mention_profile(
+    request: Request,
+    acting_as: str | None = Query(None, alias="as"),
+    principal: Principal = Depends(current_principal),
+) -> JSONResponse:
+    """Crea (si falta) el perfil de un jugador para poder mencionarle.
+
+    Solo perfiles de quien ya ha jugado, con su nombre por defecto; repetir no
+    crea nada. Actuando como Nexo deja auditoría.
+    """
+    require_csrf(request)
+    moment = now(request)
+    _, _, acting_official = _actor_view(principal, acting_as)
+    _require_participant(
+        request,
+        principal,
+        moment,
+        "mencionar",
+        acting_as_official=acting_official,
+    )
+    body = await form_or_json(request)
+    steam64 = body.get("steam64")
+    if not isinstance(steam64, str) or STEAM64_RE.fullmatch(steam64) is None:
+        raise HTTPException(400, "steam64 inválido")
+    store = _store(request)
+    central = _central(request)
+    steam_profiles = central.steam_profiles()
+    profile = store.get_profile(steam64)
+    created = False
+    if profile is None:
+        if steam64 == OFFICIAL_ACCOUNT or not store.has_played(
+            steam64, moment, _snapshot_steam64s(central)
+        ):
+            raise HTTPException(404, "jugador no encontrado")
+        try:
+            dayz_names = central.dayz_names()
+        except Exception:  # noqa: BLE001
+            dayz_names = {}
+        profile, created = store.ensure_profile_with_created(
+            steam64,
+            default_display_name=_default_display_name(
+                central,
+                store,
+                steam64,
+                steam_profiles=steam_profiles,
+                dayz_names=dayz_names,
+            ),
+            at=moment,
+        )
+    item = _author_payload(
+        profile,
+        steam64,
+        _avatars_from_steam_profiles(steam_profiles),
+        _admin_accounts(request),
+    )
+    item["has_profile"] = True
+    if acting_official:
+        _audit(
+            request,
+            principal,
+            "social_mention_profile",
+            target=steam64,
+            detail=_with_as(
+                f"created={'true' if created else 'false'}", True
+            ),
+            moment=moment,
+        )
+    return JSONResponse({"profile": item, "created": created})

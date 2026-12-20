@@ -1162,12 +1162,15 @@ def create_app(
         response = await call_next(request)
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        # BRIEF H3 §3: la foto de Steam se sirve desde `*.steamstatic.com`, así
-        # que `img-src` lo permite; el resto sigue en `default-src 'self'` (nada
-        # de scripts, estilos o conexiones de terceros).
+        # BRIEF H3 §3: `img-src` permite las fotos de Steam (`*.steamstatic.com`)
+        # y las miniaturas de YouTube (`i.ytimg.com`); `frame-src` permite los
+        # reproductores de YouTube sin cookies (`www.youtube-nocookie.com`) y de
+        # Twitch (`player.twitch.tv`, `clips.twitch.tv`) de los vídeos
+        # incrustados de Nexo y del chat. El resto sigue en `default-src 'self'`
+        # (nada de scripts, estilos o conexiones de terceros).
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' https://*.steamstatic.com",
+            "default-src 'self'; img-src 'self' https://*.steamstatic.com https://i.ytimg.com; frame-src https://www.youtube-nocookie.com https://player.twitch.tv https://clips.twitch.tv",
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

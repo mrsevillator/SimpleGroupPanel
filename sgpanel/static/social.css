@@ -168,6 +168,9 @@
 .social-previews .field, .social-previews input, #social-fields .field, #social-fields input { min-width: 0; }
 .social-previews input::placeholder { font-size: 13px; }
 .social-options { position: static; width: 100%; grid-column: 1 / -1; margin-bottom: var(--s2); }
+.social-options .social-row > span:last-child { min-width: 0; }
+.social-options :is(.social-handle, .secondary) { font-weight: 400; }
+.social-mention-status:not(:empty) { color: var(--muted); font-size: 13px; margin-bottom: var(--s2); }
 .social-options .social-face, .social-quote .social-face, .social-comment .social-face { width: 32px; height: 32px; }
 #social-list, #social-profile:not([hidden]) { margin-top: var(--s3); }
 #social-list .card + .card { margin-top: var(--s3); }
@@ -237,6 +240,7 @@
 .social-shared { color: var(--muted); font-size: 12px; margin-bottom: var(--s2); }
 .social-shared time { flex: none; }
 .social-shared a, .social-text a { color: var(--blue); text-decoration: none; font-weight: 600; }
+.social-text .web-link { font-weight: 400; text-decoration: underline; }
 .social-shared a:hover, .social-text a:hover, button.social-time:hover { text-decoration: underline; }
 button.social-time { min-height: 38px; }
 .social-text {
@@ -288,6 +292,7 @@ button.social-time { min-height: 38px; }
 }
 .social-quote .social-text { font-size: 14px; margin-top: var(--s2); }
 .social-quote-open { position: absolute; inset: 0; width: 100%; border-radius: inherit; }
+.social-quote .web-link { position: relative; z-index: 2; }
 .social-quote-open:hover { box-shadow: inset 0 0 0 1px var(--edge); }
 .social-quote .social-photos {
   display: flex;

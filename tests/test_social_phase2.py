@@ -1616,6 +1616,7 @@ def test_handles_autocomplete_ordering_wildcards_and_limits(tmp_path: Path) -> N
             "steam_avatar_url",
             "official",
             "admin",
+            "has_profile",
         }
 
         prefix = client.get("/api/social/handles", params={"q": "ana"}).json()["items"]

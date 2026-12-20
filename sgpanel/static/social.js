@@ -45,6 +45,11 @@
     const route = path.slice("/api/social/".length).split("?")[0];
     if (method === "DELETE" && /^(posts|comments)\/\d+$/.test(route)) return data.ok === true;
     if (route === "alerts/read") return method === "POST" && validCount(data.unread);
+    if (route === "mention-profiles") {
+      return method === "POST" && typeof data.created === "boolean" && data.profile?.has_profile === true &&
+        data.profile.steam64 === sent?.steam64 && typeof data.profile.handle === "string" &&
+        /^[a-z0-9_]{3,20}$/.test(data.profile.handle);
+    }
     if (/^posts\/\d+\/repost$/.test(route)) {
       return ["POST", "DELETE"].includes(method) && data.reposted === (method === "POST") && validCount(data.repost_count);
     }
@@ -458,12 +463,12 @@
     return path + (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(after || "");
   }
 
-  async function readPage(append = false) {
+  async function readPage(append = false, nextFeed = "") {
     const ticket = ++seq, snapshot = revision, version = alertVersion;
     const path = queue ? "/api/social/reports?state=" + queue :
       handle ? "/api/social/profiles/" + encodeURIComponent(handle) :
       postId ? "/api/social/posts/" + postId : tag ? "/api/social/tags/" + encodeURIComponent(tag) :
-      alertsView ? "/api/social/alerts" : "/api/social/feed?tab=" + feed;
+      alertsView ? "/api/social/alerts" : "/api/social/feed?tab=" + (nextFeed || feed);
     reading = true;
     const items = postId ? commentList : list;
     items.setAttribute("aria-busy", "true");
@@ -481,7 +486,7 @@
       let multiplePages = append;
       const target = postId ? targetComment : returnAlert;
       const previous = append ? (postId ? comments : alertsView ? alerts : posts) :
-        posts.filter((item) => publishedHere.has(item.id));
+        nextFeed ? [] : posts.filter((item) => publishedHere.has(item.id));
       const seen = new Set(previous.map((item) => item.id));
       const rows = [];
       const visited = new Set([after]);
@@ -502,8 +507,8 @@
         multiplePages = true;
       }
       // Un sondeo anterior a una escritura no puede deshacerla.
-      if (loaded && !append && (writing || snapshot !== revision)) return;
-      if (snapshot !== revision) return readPage(append);
+      if (loaded && !append && !nextFeed && (writing || snapshot !== revision)) return;
+      if (snapshot !== revision) return readPage(append, nextFeed);
       const firstNew = append ? items.childElementCount : 0;
       const firstComment = append && postId && rows[0];
       if (queue) {
@@ -517,6 +522,13 @@
         alerts = append ? alerts.concat(rows) : rows;
         if (version === alertVersion) setUnread(page.unread, usingOfficial);
       } else {
+        // Al cambiar de pestaña con un reproductor activo, conservar la lista
+        // hasta recibir la nueva. Si falla la lectura, la vista sigue siendo válida.
+        if (nextFeed) {
+          feed = nextFeed;
+          publishedHere.clear();
+          saveLink();
+        }
         if (handle && !append) profile = page;
         if (tag && page.tag !== tag) { tag = page.tag; saveLink(); }
         posts = previous.concat(rows);
@@ -560,11 +572,64 @@
   }
   more.onclick = () => readPage(true);
 
+  function cardFocus(container) {
+    const active = document.activeElement;
+    const card = container.contains(active) && active.closest("article");
+    if (!card) return;
+    // Los controles no tienen id y una tarjeta puede repetir el mismo enlace.
+    const attr = ["data-action", "data-detail", "data-photo", "data-profile", "data-tag", "data-video", "href"]
+      .find((name) => active.hasAttribute(name));
+    const selector = attr ? `${active.localName}[${attr}="${CSS.escape(active.getAttribute(attr))}"]` : active.localName;
+    const index = [...card.querySelectorAll(selector)].indexOf(active);
+    return { active, card, selector, index };
+  }
+
+  // Sacar un iframe del documento lo reinicia. Si hay vídeo en marcha, renovar
+  // alrededor de su caja y conservarla solo para el mismo id y el mismo texto.
+  function renderCards(container, html) {
+    if (container.renderedHTML === html) return;
+    if (!container.querySelector(".web-video iframe")) return put(container, html);
+    const focus = cardFocus(container);
+    const template = document.createElement("template");
+    put(template, html);
+    const key = (card) => card.dataset.post || card.dataset.comment;
+    const playing = new Map([...container.children].filter((card) => card.querySelector(".web-video iframe"))
+      .map((card) => [key(card), card]));
+    const rows = [...template.content.children].map((fresh) => {
+      const current = playing.get(key(fresh));
+      const videos = fresh.querySelector(":scope > .web-videos");
+      if (!current || !videos || current.querySelector(".social-text").textContent !==
+          fresh.querySelector(".social-text").textContent) return fresh;
+      const keep = current.querySelector(":scope > .web-videos");
+      current.className = fresh.className;
+      for (const child of [...current.childNodes]) if (child !== keep) child.remove();
+      let before = keep;
+      for (const child of [...fresh.childNodes]) {
+        if (child === videos) before = null;
+        else current.insertBefore(child, before);
+      }
+      return current;
+    });
+    const retained = new Set(rows);
+    for (const child of [...container.childNodes]) if (!retained.has(child)) child.remove();
+    rows.forEach((card, index) => {
+      const at = container.children[index] || null;
+      if (card === at) return;
+      if (card.isConnected && container.moveBefore) container.moveBefore(card, at);
+      else container.insertBefore(card, at);
+    });
+    container.renderedHTML = html;
+    if (focus && !focus.active.isConnected) {
+      const card = rows.find((row) => key(row) === key(focus.card));
+      const target = card?.querySelectorAll(focus.selector)[focus.index];
+      recoverFocus(target?.getClientRects().length && !target.disabled ? target : card);
+    }
+  }
   function renderPage() {
     showSections();
     if (profile) put($("#social-profile"), profileCard(profile));
-    put(list, queue ? reports.map(reportCard).join("") : alertsView ? alerts.map((item) => alertCard(item)).join("") : posts.map(postCard).join(""));
-    if (postId) put(commentList, comments.map(commentCard).join(""));
+    renderCards(list, queue ? reports.map(reportCard).join("") : alertsView ? alerts.map((item) => alertCard(item)).join("") : posts.map(postCard).join(""));
+    if (postId) renderCards(commentList, comments.map(commentCard).join(""));
     more.hidden = !cursor;
     let empty = "";
     if (postId && posts.length && !comments.length) empty = "Aún no hay comentarios.";
@@ -599,7 +664,12 @@
     return ` width="${esc(width)}" height="${esc(height)}"`;
   }
   function linkedText({ body, mentions = [] }, tags = false) {
+    const videos = new Map();
     const handles = new Map(mentions.map((m) => [m.handle, m.current_handle]));
+    const html = webLinks(body, (part) => socialTokens(part, handles, tags), videos);
+    return `<p class="social-text" dir="auto">${html}</p>${videoCards(videos)}`;
+  }
+  function socialTokens(body, handles, tags) {
     const tokens = /(?<![\p{L}\p{N}_])@([A-Za-z0-9_]{3,20})(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_#])#([\p{L}\p{N}_]{1,50})(?![\p{L}\p{N}_])/gu;
     let html = "", start = 0;
     for (const match of body.matchAll(tokens)) {
@@ -632,7 +702,7 @@
       <div class="social-row">${avatar(author)}<span><strong>${esc(author.display_name)}</strong>${marks(author)}
         <span class="social-handle">@${esc(author.handle)}</span></span>
         <span class="social-time">${dateTag(quote.created_at)}</span></div>
-      ${quote.body ? `<p class="social-text" dir="auto">${esc(quote.body)}</p>` : ""}
+      ${quote.body ? `<p class="social-text" dir="auto">${webLinks(quote.body)}</p>` : ""}
       ${preview ? "" : `<button class="social-quote-open" data-detail="${esc(quote.id)}" aria-label="Ver publicación de @${esc(author.handle)}"></button>`}
       ${photosHtml(quote.media)}
     </div>`;
@@ -663,7 +733,7 @@
         ${optionsMenu(post)}
       </div>
       ${post.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
-      ${post.body ? `<p class="social-text" dir="auto">${linkedText(post, true)}</p>` : ""}
+      ${post.body ? linkedText(post, true) : ""}
       ${photosHtml(media)}${quoteCard(post.quote)}
       <div class="social-actions">
         <button data-action="comment" aria-label="${asActor("Comentar")}, ${esc(replies)}">${icon("chat")}${esc(replies)}</button>
@@ -809,7 +879,7 @@
     throw new Error(`La foto sigue superando los ${maxMiB} MiB. Prueba con una imagen más pequeña.`);
   }
 
-  function setupHandles(input, onChoose) {
+  function setupHandles(input, update) {
     const options = document.createElement("div");
     options.className = "mention-options social-options";
     options.id = input.id + "-options";
@@ -817,6 +887,10 @@
     options.setAttribute("aria-label", "Personas");
     options.hidden = true;
     input.after(options);
+    const progress = document.createElement("div");
+    progress.className = "social-mention-status";
+    progress.setAttribute("role", "status");
+    input.closest("form").querySelector(".social-tools").before(progress);
     input.setAttribute("aria-controls", options.id);
     input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-expanded", "false");
@@ -827,11 +901,36 @@
       });
       return result.items.slice(0, 8).map((person) => ({ ...person, name: person.handle }));
     }, {
-      remote: true, onChoose,
+      remote: true, onChoose: update,
+      async resolveName(person, room) {
+        if (person.has_profile !== false) return;
+        input.setAttribute("aria-busy", "true");
+        progress.textContent = "Preparando la mención…";
+        update();
+        try {
+          const { profile } = await actorRequest("/api/social/mention-profiles", { steam64: person.steam64 }, "POST");
+          if (profile.handle.length > room) throw new Error("No queda espacio para la mención.");
+          return profile.handle;
+        } catch (error) {
+          const message = showError(error);
+          if (message && quoteDialog.open && quoteDialog.contains(input)) {
+            const alert = quoteDialog.querySelector("[role=alert]");
+            alert.textContent = message;
+            alert.hidden = false;
+          }
+        } finally {
+          input.removeAttribute("aria-busy");
+          progress.textContent = "";
+          update();
+        }
+      },
       renderOption(person) {
         const node = document.createElement("span");
         node.className = "social-row";
-        put(node, `${avatar(person)}<span>${esc(person.display_name)}${marks(person)} <span class="social-handle">@${esc(person.handle)}</span></span>`);
+        const detail = person.has_profile === false ?
+          `${person.matched_name ? ` <span class="social-handle">· antes «${esc(person.matched_name)}»</span>` : ""} <span class="secondary">Aún no ha entrado en Nexo</span>` :
+          ` <span class="social-handle">@${esc(person.handle)}</span>`;
+        put(node, `${avatar(person)}<span><strong>${esc(person.display_name)}</strong>${marks(person)}${detail}</span>`);
         return node;
       },
     });
@@ -885,7 +984,7 @@
       counter.classList.toggle("warn", body.value.length >= 1800);
       field("total").textContent = photos.length + "/" + MAX_PHOTOS;
       add.disabled = preparing || uploading || photos.length >= MAX_PHOTOS;
-      publish.disabled = preparing || uploading || (!body.value.trim() && !photos.length);
+      publish.disabled = preparing || uploading || body.hasAttribute("aria-busy") || (!body.value.trim() && !photos.length);
       publish.textContent = uploading ? "Publicando…" : preparing ? "Preparando…" :
         official ? (quote ? "Citar como Nexo" : "Publicar como Nexo") : "Publicar";
       compose.querySelector("fieldset").disabled = uploading;
@@ -1172,7 +1271,7 @@
         ${optionsMenu(comment, true)}
       </div>
       ${comment.hidden ? '<p class="social-label">Oculto por moderación</p>' : ""}
-      <p class="social-text" dir="auto">${linkedText(comment)}</p>
+      ${linkedText(comment)}
     </article>`;
   }
   function focusComments() {
@@ -1184,7 +1283,7 @@
     counter.textContent = commentBody.value.length + "/1000";
     counter.classList.toggle("warn", commentBody.value.length >= 900);
     commentBody.disabled = !me?.can_participate || commentForm.hasAttribute("aria-busy");
-    commentSubmit.disabled = commentBody.disabled || !commentBody.value.trim();
+    commentSubmit.disabled = commentBody.disabled || commentBody.hasAttribute("aria-busy") || !commentBody.value.trim();
   }
   setupHandles(commentBody, updateCommentForm);
   commentBody.oninput = updateCommentForm;
@@ -1773,6 +1872,7 @@
     const { feed, queue, profile, photo, action, retry } = button.dataset;
     if (button.hasAttribute("data-home")) return navigate({});
     if (retry !== undefined) return load(true);
+    if (feed && homeView() && list.querySelector(".web-video iframe")) return readPage(false, feed);
     if (feed) return navigate({ feed });
     if (queue) return navigate({ reports: queue });
     if (profile) return navigate({ profile }, true);

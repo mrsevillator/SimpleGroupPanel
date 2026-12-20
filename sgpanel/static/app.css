@@ -900,6 +900,48 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 :is(.chat-row, .task-comment) .row-link { color: inherit; }
 .chat-row.own strong { color: var(--green); }
 .chat-row.bot { background: var(--blue-bg); box-shadow: inset 2px 0 var(--blue); }
+
+/* La tarjeta y el reproductor ocupan la misma caja desde el primer pintado. */
+.web-link { color: var(--blue); text-underline-offset: 2px; overflow-wrap: anywhere; }
+.web-videos { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); margin-top: var(--s3); }
+.chat-row .web-videos { grid-column: 2; gap: var(--s2); margin: 0; }
+.chat-row:has(.web-videos) { row-gap: var(--s2); }
+.web-video { container-type: inline-size; width: 100%; }
+.web-video.short { width: min(100%, 315px, 42vh); }
+.chat-row .web-video.youtube { max-width: 320px; }
+.chat-row .web-video.short { max-width: 180px; }
+.chat-row .web-video.twitch { max-width: 416px; }
+.web-video > :is(button, iframe) {
+  display: block; position: relative; width: 100%; height: auto; aspect-ratio: 16 / 9;
+  overflow: hidden; border: 0; border-radius: var(--radius); background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.web-video.short > :is(button, iframe) { aspect-ratio: 9 / 16; }
+.web-video img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.web-video button { --video-accent: var(--danger-fill); }
+.web-video.twitch button {
+  --video-accent: #7141bf;
+  background: linear-gradient(125deg, var(--inset), color-mix(in srgb, var(--video-accent) 20%, var(--surface)));
+}
+.web-video button > span {
+  position: relative; display: inline-flex; align-items: center; gap: var(--s2); white-space: normal;
+  max-width: 94%; padding: 9px 14px; border-radius: var(--radius); font-size: 13px; font-weight: 600;
+  box-shadow: var(--shadow); background: var(--video-accent); color: white;
+}
+.video-play::before {
+  content: ""; flex: none; border-block: 6px solid transparent; border-left: 10px solid currentColor;
+}
+.web-video.twitch .video-play { display: none; }
+@container (min-width: 400px) {
+  .web-video.twitch.secure > :is(button, iframe) { min-height: 300px; }
+  .web-video.twitch.secure .video-play { display: inline-flex; }
+  .web-video.twitch.secure .video-external { display: none; }
+}
+.web-video button:hover > span { filter: brightness(1.12); }
+.web-video :is(button, iframe):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .web-video button > span { transition: filter .15s ease; }
+}
 .bot-text > strong, #chat-typing { color: var(--blue); }
 .bot-text { min-width: 0; overflow-wrap: anywhere; }
 .bot-text :is(p, ul, ol, pre, .table-wrap) { margin: 6px 0; }

@@ -1157,13 +1157,13 @@ Object.assign(auditActions, {
   social_repost: "Compartir", social_unrepost: "Dejar de compartir",
   social_follow: "Seguir", social_unfollow: "Dejar de seguir",
   social_comment_create: "Comentar", social_profile_update: "Editar perfil",
-  social_alerts_read: "Marcar avisos leídos",
+  social_alerts_read: "Marcar avisos leídos", social_mention_profile: "Preparar perfil para mención",
 });
 const officialAuditActions = new Set([
   "social_post_create", "social_post_edit", "social_post_delete",
   "social_comment_create", "social_comment_delete", "social_like", "social_unlike",
   "social_repost", "social_unrepost", "social_follow", "social_unfollow",
-  "social_profile_update", "social_alerts_read",
+  "social_profile_update", "social_alerts_read", "social_mention_profile",
 ]);
 const endReasons = { logout: "Salió del panel", idle_timeout: "Inactividad", absolute_timeout: "Tope de duración", revoked: "Revocada", disabled: "Cuenta deshabilitada" };
 const steamLoginFailures = {
@@ -5113,14 +5113,150 @@ function startChatPolling(open, previous) {
   poll();
   chatTimer = setInterval(poll, open ? CHAT_POLL_MS : 10000);
 }
-function botText(text, highlight = (value) => value) {
-  // Solo se procesa texto escapado. Ninguna captura se interpola en atributos.
-  const lines = esc(text).replace(/\r\n?/g, "\n").split("\n");
+// Enlaces de Nexo y del chat. Separar las URL antes de buscar menciones o dar formato.
+function trimWebLink(value) {
+  const opening = { ")": "(", "]": "[", "}": "{", "»": "«", '"': '"', "'": "'" };
+  const counts = new Map();
+  for (const char of value) counts.set(char, (counts.get(char) || 0) + 1);
+  let end = value.length;
+  while (end) {
+    const last = value[end - 1], first = opening[last];
+    if (first) {
+      const count = counts.get(last);
+      if (first === last ? count % 2 === 0 : count <= (counts.get(first) || 0)) break;
+      counts.set(last, count - 1);
+    } else if (!".,;:!?".includes(last)) break;
+    end--;
+  }
+  return value.slice(0, end);
+}
+function webAnchor(url, label) {
+  return `<a class="web-link" href="${esc(url.href)}" title="${esc(label)}" target="_blank" rel="noopener noreferrer nofollow ugc">${esc(label)}</a>`;
+}
+const botEmphasis = /\*\*([^*]+)\*\*|\*([^*]+)\*|\b__([^_]+)__\b|\b_([^_]+)_\b/g;
+function webLinks(text, plain = esc, videos, anchor = webAnchor) {
+  let html = "", end = 0;
+  for (const match of text.matchAll(/(?<![\p{L}\p{N}])https?:\/\/[^\s<>`]+/giu)) {
+    let label = trimWebLink(match[0]);
+    const marker = anchor !== webAnchor && /(?:\*\*?|__?)$/.exec(label)?.[0];
+    if (marker) {
+      // Probar el cierre con las mismas reglas de NexoBot. Cada URL ocupa un solo marcador.
+      const probe = html + esc(text.slice(end, match.index)) + "\0" + marker;
+      for (const span of probe.matchAll(botEmphasis)) {
+        if (span.index + span[0].length === probe.length) label = trimWebLink(label.slice(0, -marker.length));
+      }
+    }
+    let url;
+    try { url = new URL(label); } catch { continue; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    html += plain(text.slice(end, match.index), end) + anchor(url, label);
+    end = match.index + label.length;
+    if (videos) {
+      const video = webVideo(url);
+      if (video) {
+        const key = video.kind + ":" + video.id;
+        if (!videos.has(key)) videos.set(key, video);
+      }
+    }
+  }
+  return html + plain(text.slice(end), end);
+}
+
+const youtubeHosts = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+  "youtu.be", "www.youtube-nocookie.com"]);
+function videoSeconds(value) {
+  if (!value) return 0;
+  const time = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
+  const seconds = time ? (time[1] || 0) * 3600 + (time[2] || 0) * 60 + Number(time[3] || 0) :
+    /^\d+$/.test(value) ? Number(value) : 0;
+  return Number.isSafeInteger(seconds) ? seconds : 0;
+}
+function webVideo(url) {
+  const { hostname, pathname, searchParams, href } = url;
+  if (!/^https?:$/.test(url.protocol) || url.port || url.username || url.password) return null;
+  if (youtubeHosts.has(hostname)) {
+    const id = hostname === "youtu.be" ? /^\/([^/]+)\/?$/.exec(pathname)?.[1] :
+      pathname === "/watch" ? searchParams.get("v") : /^\/(?:shorts|live|embed|v)\/([^/]+)\/?$/.exec(pathname)?.[1];
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id || "")) return null;
+    const start = videoSeconds(searchParams.get("t")) || videoSeconds(searchParams.get("start")) ||
+      videoSeconds(new URLSearchParams(url.hash.slice(1)).get("t"));
+    return { kind: "youtube", id, href, start, short: pathname.startsWith("/shorts/"), title: "Vídeo de YouTube" };
+  }
+  const twitch = /^(?:www\.|m\.)?twitch\.tv$/.test(hostname);
+  let clip;
+  if (hostname === "clips.twitch.tv") {
+    clip = /^\/([^/]+)\/?$/.exec(pathname)?.[1];
+    if (clip === "embed") clip = searchParams.get("clip");
+  } else if (twitch) clip = /^\/[^/]+\/clip\/([^/]+)\/?$/.exec(pathname)?.[1];
+  if (clip && /^[A-Za-z0-9_-]+$/.test(clip) && clip.toLowerCase() !== "embed") {
+    return { kind: "clip", id: clip, href, title: "Clip de Twitch" };
+  }
+  const vod = twitch && /^\/videos\/(\d+)\/?$/.exec(pathname);
+  if (!vod) return null;
+  let time = searchParams.get("t");
+  if (!videoSeconds(time)) time = "";
+  else if (/^\d+$/.test(time)) time += "s";
+  return { kind: "twitch", id: vod[1], href, title: "Vídeo de Twitch", time };
+}
+function playerUrl(video) {
+  const { kind, id, start, time } = video;
+  if (kind === "youtube") {
+    return `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1` + (start ? "&start=" + start : "");
+  }
+  const params = "&parent=" + encodeURIComponent(location.hostname) + "&autoplay=true";
+  if (kind === "clip") return "https://clips.twitch.tv/embed?clip=" + id + params;
+  return "https://player.twitch.tv/?video=" + id + params + (time ? "&time=" + time : "");
+}
+function videoCards(videos) {
+  if (!videos.size) return "";
+  const cards = [...videos.values()].map((video) => {
+    const youtube = video.kind === "youtube";
+    const type = youtube ? (video.short ? "youtube short" : "youtube") :
+      "twitch" + (location.protocol === "https:" ? " secure" : "");
+    const thumb = youtube ? `<img loading="lazy" alt="" referrerpolicy="no-referrer" src="${esc("https://i.ytimg.com/vi/" + video.id + "/hqdefault.jpg")}">` : "";
+    const play = "Reproducir " + video.title[0].toLowerCase() + video.title.slice(1);
+    const outside = youtube ? "" : `<span class="video-external">Ver ${video.kind === "clip" ? "clip" : "vídeo"} en Twitch <span aria-hidden="true">↗</span><span class="sr-only"> (se abre en otra pestaña)</span></span>`;
+    return `<div class="web-video ${type}"><button type="button" data-video="${esc(video.href)}">
+      ${thumb}<span class="video-play">${esc(play)}</span>${outside}
+    </button></div>`;
+  });
+  return `<div class="web-videos">${cards.join("")}</div>`;
+}
+document.addEventListener("error", (event) => {
+  if (event.target.matches?.(".web-video img")) event.target.remove();
+}, true);
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-video]");
+  if (!button) return;
+  const url = new URL(button.dataset.video), video = webVideo(url);
+  if (!video) return;
+  const youtube = video.kind === "youtube";
+  if (!youtube && (location.protocol !== "https:" || button.getBoundingClientRect().width < 400)) {
+    const link = document.createElement("div");
+    put(link, webAnchor(url, url.href));
+    link.firstElementChild.click();
+    return;
+  }
+  const box = button.parentElement;
+  put(box, `<iframe src="${esc(playerUrl(video))}" title="${esc(video.title)}" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"></iframe>`);
+  box.firstElementChild.focus({ preventScroll: true });
+});
+
+function botText(text, highlight = (value) => value, videos) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const inline = (line) => line.split(/(`[^`]+`)/g).map((part, index) => {
-    if (index % 2) return "<code>" + part.slice(1, -1) + "</code>";
-    return highlight(part).replace(/\*\*([^*]+)\*\*|\*([^*]+)\*|\b__([^_]+)__\b|\b_([^_]+)_\b/g,
+    if (index % 2) return "<code>" + webLinks(part.slice(1, -1), esc, videos) + "</code>";
+    // El formato y el resaltado solo ven texto escapado, nunca el contenido de un enlace ni sus atributos.
+    const links = [];
+    const safe = webLinks(part.replace(/\0/g, "�"), esc, videos, (url, label) => {
+      links.push(webAnchor(url, label));
+      return "\0";
+    });
+    let next = 0;
+    return highlight(safe).replace(botEmphasis,
       (_, bold, italic, strong, emphasis) => bold || strong ?
-        "<strong>" + (bold || strong) + "</strong>" : "<em>" + (italic || emphasis) + "</em>");
+        "<strong>" + (bold || strong) + "</strong>" : "<em>" + (italic || emphasis) + "</em>")
+      .replace(/\0/g, () => links[next++]);
   }).join("");
   const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
   const listItem = /^\s*([-*+]|\d+\.)\s+(.+)$/;
@@ -5132,7 +5268,7 @@ function botText(text, highlight = (value) => value) {
       const code = [];
       while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++]);
       i++;
-      blocks.push("<pre><code>" + code.join("\n") + "</code></pre>");
+      blocks.push("<pre><code>" + webLinks(code.join("\n"), esc, videos) + "</code></pre>");
       continue;
     }
     if (line.includes("|") && lines[i]?.includes("|")) {
@@ -5169,23 +5305,21 @@ function botText(text, highlight = (value) => value) {
   }
   return blocks.join("");
 }
-function chatText({ id, text, mentions }, people, bot) {
+function chatText({ id, text, mentions = [] }, people, bot, videos) {
   // El servidor identifica las cuentas, no las posiciones. Se busca el nombre más largo primero.
-  const format = bot ? botText : esc;
-  if (!mentions?.length) return format(text);
+  if (!mentions?.length) return bot ? botText(text, undefined, videos) : webLinks(text, esc, videos);
   const names = people.filter((p) => mentions.includes(p.id));
   const { steam64, name } = state.me;
   if (name && mentions.includes(steam64) && !names.some((p) => p.id === steam64)) names.push({ id: steam64, name });
   if (mentions.includes("nexobot") && !names.some((p) => p.id === "nexobot")) names.push({ id: "nexobot", name: "NexoBot" });
-  if (!names.length) return format(text);
   names.sort((a, b) => b.name.length - a.name.length);
   if (bot) {
     const escaped = names.map((p) => ({ id: p.id, name: esc(p.name) }));
-    return botText(text, (part) => highlightMentions(part, escaped, id, true));
+    return botText(text, (part) => highlightMentions(part, escaped, id, true), videos);
   }
-  return highlightMentions(text, names, id, false);
+  return webLinks(text, (part, offset) => highlightMentions(part, names, id, false, offset), videos);
 }
-function highlightMentions(text, names, id, bot) {
+function highlightMentions(text, names, id, bot, offset = 0) {
   // El bot llega escapado y sus menciones solo se resaltan, incluso con players.view.
   const plain = bot ? (value) => value : esc;
   let html = "", end = 0;
@@ -5199,7 +5333,7 @@ function highlightMentions(text, names, id, bot) {
     end = index + 1 + match.name.length;
     const mine = match.id === state.me.steam64 ? ' class="mine"' : "";
     const label = text.slice(index, end);
-    html += `<mark${mine}>${bot ? label : playerLink(match.id, label, "mention:" + id + ":" + index)}</mark>`;
+    html += `<mark${mine}>${bot ? label : playerLink(match.id, label, "mention:" + id + ":" + (offset + index))}</mark>`;
   }
   return html + plain(text.slice(end));
 }
@@ -5207,13 +5341,14 @@ function chatRow(message, people) {
   const { author, at } = message, date = new Date(at * 1000);
   const bot = author.bot === true || author.id === "nexobot";
   const own = author.id === state.me.steam64;
-  const body = chatText(message, people, bot);
+  const videos = new Map();
+  const body = chatText(message, people, bot, videos);
   const content = bot ? `<div class="bot-text"><span class="chat-ai">IA</span> <strong>${esc(author.name)}</strong>${body}</div>` :
     `<span><strong>${playerLink(author.id, author.name || author.id, "chat-author:" + message.id)}:</strong> ${body}</span>`;
   const title = esc(chatDate.format(date));
   return `<div class="chat-row${bot ? " bot" : own ? " own" : ""}" title="${title}">
     <time datetime="${date.toISOString()}" aria-label="${title}">${chatTime.format(date)}</time>
-    ${content}</div>`;
+    ${content}${videoCards(videos)}</div>`;
 }
 function chatAtEnd() {
   const log = $("#chat-scroll");
@@ -5334,8 +5469,8 @@ async function loadChat(session, older = false) {
 }
 
 // Cada editor conserva su lista y su selección. El foco sigue en el texto.
-function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, onShow, remote = false } = {}) {
-  let completing = false, timer, version = 0;
+function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, onShow, resolveName, remote = false } = {}) {
+  let completing = false, timer, version = 0, resolving = false;
   function close() {
     version++;
     clearTimeout(timer);
@@ -5355,6 +5490,7 @@ function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, o
   }
   function show() {
     close();
+    if (resolving) return;
     const prefix = input.value.slice(0, input.selectionStart);
     const at = prefix.lastIndexOf("@"), query = prefix.slice(at + 1).toLowerCase();
     if (at < 0 || input.selectionStart !== input.selectionEnd || query.includes("\n") ||
@@ -5389,6 +5525,7 @@ function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, o
       option.setAttribute("role", "option");
       option.setAttribute("aria-selected", "false");
       option.dataset.name = person.name;
+      if (resolveName) option.person = person;
       option.append(renderOption ? renderOption(person) : person.name);
       return option;
     }));
@@ -5397,13 +5534,27 @@ function setupMentionOptions(input, list, getPeople, { onChoose, renderOption, o
     onShow?.();
     select(0);
   }
-  function choose(option) {
+  async function choose(option) {
+    if (list.hidden || resolving) return;
     const end = input.selectionStart;
     if (end !== input.selectionEnd || end <= 0) return close();
     const start = input.value.lastIndexOf("@", end - 1);
     if (start < 0) return close();
-    input.setRangeText("@" + option.dataset.name + " ", start, end, "end");
+    let name = option.dataset.name;
     close();
+    if (resolveName && !name) {
+      const ticket = version, draft = input.value;
+      const room = input.maxLength < 0 ? Infinity : input.maxLength - start - 2 - (draft.length - end);
+      resolving = true;
+      try {
+        name = await resolveName(option.person, room);
+        if (!name || version !== ticket || !input.isConnected || input.disabled || input.value !== draft ||
+            input.selectionStart !== end || input.selectionEnd !== end) return;
+      } finally {
+        resolving = false;
+      }
+    }
+    input.setRangeText("@" + name + " ", start, end, "end");
     onChoose?.();
     input.focus();
   }

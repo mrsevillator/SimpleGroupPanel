@@ -55,7 +55,7 @@ def test_social_uses_panel_requests_and_three_feeds():
     assert tabs == [("foryou", "true", "Para ti"), ("following", "false", "Siguiendo"), ("recent", "false", "Recientes")]
     links = SOCIAL.split("function readLink()", 1)[1].split("function marks(", 1)[0]
     assert 'feed = ["following", "recent"].includes(tab) ? tab : "foryou"' in links
-    assert '"/api/social/feed?tab=" + feed' in SOCIAL and "batch.next_cursor" in SOCIAL
+    assert '"/api/social/feed?tab=" + (nextFeed || feed)' in SOCIAL and "batch.next_cursor" in SOCIAL
     assert "MAX_PAGES_WITHOUT_NEW = 5" in SOCIAL and "seen.has(row.id)" in SOCIAL
     assert "encodeURIComponent(after" in SOCIAL and "publishedHere.add(post.id)" in SOCIAL
     assert "post.pinned" in SOCIAL and "Fijado" in SOCIAL
@@ -198,14 +198,14 @@ def test_social_audit_matches_central_actions_and_own_posts_cannot_be_reported()
     recorded = set(re.findall(r'_audit\(\s*request,\s*principal,\s*"(social_\w+)"', routes))
     actions = APP.split("Object.assign(auditActions, {", 1)[1].split("});", 1)[0]
     named = set(re.findall(r'\b(social_\w+): "[^"]+"', actions))
-    assert len(recorded) == 21 and named == recorded
+    assert len(recorded) == 22 and named == recorded
     for key, label in (("comment_delete", "Borrar comentario"), ("comment_hide", "Ocultar comentario"),
                        ("comment_unhide", "Mostrar comentario"), ("report", "Denunciar"),
                        ("like", "Dar me gusta"), ("unlike", "Quitar me gusta"),
                        ("repost", "Compartir"), ("unrepost", "Dejar de compartir"),
                        ("follow", "Seguir"), ("unfollow", "Dejar de seguir"),
                        ("comment_create", "Comentar"), ("profile_update", "Editar perfil"),
-                       ("alerts_read", "Marcar avisos leídos")):
+                       ("alerts_read", "Marcar avisos leídos"), ("mention_profile", "Preparar perfil para mención")):
         assert f'social_{key}: "{label}"' in actions
     audit = APP.split("function renderAudit(", 1)[1].split("function ", 1)[0]
     assert "officialAuditActions.has(e.action)" in audit and "as=nexo" in audit and '" como Nexo"' in audit
@@ -230,9 +230,43 @@ def test_social_escapes_text_in_cards_and_forms():
     assert "esc(word)" in linked and "esc(value)" in linked and "esc(label)" in linked
     assert "handles.get(written.toLowerCase())" in linked and "m.current_handle" in linked
     assert r"tags && hashtag && /\p{L}/u" in linked
-    assert "linkedText(post, true)" in SOCIAL and "linkedText(comment)" in SOCIAL and "esc(quote.body)" in SOCIAL
+    assert "linkedText(post, true)" in SOCIAL and "linkedText(comment)" in SOCIAL and "webLinks(quote.body)" in SOCIAL
     for field in ("post.body", "author.display_name", "person.display_name", "person.bio",
                   "me.display_name", "me.bio", "report.reason", "report.resolution", "photo.alt"):
         assert f"esc({field})" in SOCIAL
     assert not re.search(r"\$\{\s*\w+\.(body|display_name|bio|reason|resolution|alt)\s*\}", SOCIAL)
     assert "white-space: pre-wrap" in (STATIC / "social.css").read_text(encoding="utf-8")
+
+
+def test_social_and_chat_share_external_links_and_lazy_players():
+    links = APP.split("function webAnchor(", 1)[1].split("function botText(", 1)[0]
+    assert 'href="${esc(url.href)}" title="${esc(label)}"' in links
+    assert 'target="_blank" rel="noopener noreferrer nofollow ugc">${esc(label)}</a>' in links
+    assert 'new URL(label)' in links and 'url.protocol !== "http:" && url.protocol !== "https:"' in links
+    assert "webLinks(body," in SOCIAL and "webLinks(text," in APP.split("function chatText(", 1)[1]
+    quote = SOCIAL.split("function quoteCard(", 1)[1].split("function optionsMenu(", 1)[0]
+    assert "webLinks(quote.body)" in quote and "videoCards" not in quote and "linkedText" not in quote
+    cards, click = links.split('document.addEventListener("click"', 1)
+    assert "<iframe" not in cards and '<button type="button" data-video="${esc(video.href)}"' in cards
+    assert 'loading="lazy" alt=""' in cards and "https://i.ytimg.com/vi/" in cards
+    assert "https://www.youtube-nocookie.com/embed/" in cards
+    assert '"&parent=" + encodeURIComponent(location.hostname)' in cards
+    assert 'location.protocol !== "https:"' in click and ".width < 400" in click
+    assert 'referrerpolicy="strict-origin-when-cross-origin"' in click
+    assert '<iframe src="${esc(playerUrl(video))}" title="${esc(video.title)}"' in click
+    assert 'allow="autoplay; encrypted-media; picture-in-picture; fullscreen"' in click
+    assert "allowfullscreen" not in click.lower()
+    for title in ("Vídeo de YouTube", "Clip de Twitch", "Vídeo de Twitch"):
+        assert f'title: "{title}"' in cards
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|\s(?:onclick|style)=", links)
+
+
+def test_social_mentions_create_a_profile_as_the_selected_actor():
+    setup = SOCIAL.split("function setupHandles(", 1)[1].split("const composerTemplate", 1)[0]
+    assert "person.has_profile === false" in setup and "esc(person.matched_name)" in setup
+    assert "Aún no ha entrado en Nexo" in setup
+    assert 'await actorRequest("/api/social/mention-profiles", { steam64: person.steam64 }, "POST")' in setup
+    assert "showError(error)" in setup and "return profile.handle" in setup
+    receipt = SOCIAL.split('route === "mention-profiles"', 1)[1].split("\n    }", 1)[0]
+    assert 'method === "POST"' in receipt and "data.profile?.has_profile === true" in receipt
+    assert "data.profile.steam64 === sent?.steam64" in receipt and "data.profile.handle" in receipt

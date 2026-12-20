@@ -23,7 +23,7 @@ $PyiDist = Join-Path $Work "pyi-dist"
 $SpecDir = Join-Path $Work "spec"
 $Dist = Join-Path $Root "dist"
 
-$Version = "2.0.0a19"
+$Version = "2.0.0a20"
 $initText = Get-Content -Raw (Join-Path $Root "sgpanel\__init__.py")
 if ($initText -match '__version__\s*=\s*"([^"]+)"') { $Version = $Matches[1] }
 

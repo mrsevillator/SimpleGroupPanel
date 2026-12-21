@@ -246,7 +246,7 @@
     </section>
 
     <section id="tab-players" class="view" role="tabpanel" aria-labelledby="nav-players" hidden>
-      <div class="view-title"><h1>Jugadores</h1><span id="rcon-status" class="badge">Consultando RCon…</span></div>
+      <div class="view-title"><h1>Jugadores</h1><div class="view-meta"><span id="rcon-status" class="badge">Consultando RCon…</span><span class="meta" data-local-zone>Hora local</span></div></div>
       <dl class="metrics">
         <div><dt><span data-icon="pulse"></span>En línea <span class="metric-note">RCon</span></dt><dd id="metric-online">—</dd></div>
         <div><dt><span data-icon="users"></span>Registrados</dt><dd id="metric-players">—</dd></div>
@@ -330,7 +330,7 @@
           <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
-          <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta">Hora local</span></div>
+          <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta" data-local-zone>Hora local</span></div>
           <div id="map-side-tabs" class="detail-tabs map-side-tabs" role="tablist" aria-label="Lateral del mapa">
             <button id="map-side-tab-events" type="button" role="tab" aria-controls="map-side-events" aria-selected="true"><span data-icon="log"></span>Eventos</button>
             <button id="map-side-tab-players" type="button" role="tab" aria-controls="map-side-players" aria-selected="false" tabindex="-1"><span data-icon="users"></span>Jugadores <b id="map-players-count" class="count">—</b></button>
@@ -362,7 +362,7 @@
     </section>
 
     <section id="tab-events" class="view" role="tabpanel" aria-labelledby="nav-events" hidden>
-      <div class="view-title"><h1>Eventos</h1><span class="meta" id="events-zone">Hora local</span></div>
+      <div class="view-title"><h1>Eventos</h1><span class="meta" id="events-zone" data-local-zone>Hora local</span></div>
       <article class="card">
         <form id="events-query" class="query-bar" role="search" aria-label="Eventos del servidor">
           <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar por nombre, Steam64 o texto</span>
@@ -412,7 +412,7 @@
     </section>
 
     <section id="tab-ranking" class="view" role="tabpanel" aria-labelledby="nav-ranking" hidden>
-      <div class="view-title"><h1>Ranking</h1><span id="ranking-cache" class="meta"></span></div>
+      <div class="view-title"><h1>Ranking</h1><div class="view-meta meta"><span id="ranking-cache"></span><span data-local-zone>Hora local</span></div></div>
       <article class="card">
         <div class="card-bar">
           <h2><span data-icon="ranking"></span><span id="ranking-server"></span></h2>
@@ -458,7 +458,7 @@
     </section>
 
     <section id="tab-incidents" class="view" role="tabpanel" aria-labelledby="nav-incidents" hidden>
-      <div class="view-title"><h1>Incidencias</h1><span id="incidents-evaluated" class="meta"></span></div>
+      <div class="view-title"><h1>Incidencias</h1><div class="view-meta meta"><span id="incidents-evaluated"></span><span data-local-zone>Hora local</span></div></div>
       <article class="card">
         <div class="card-bar incident-filters">
           <fieldset id="incident-states"><legend class="sr-only">Estado de las incidencias</legend>
@@ -481,7 +481,7 @@
     </section>
 
     <section id="tab-bans" class="view" role="tabpanel" aria-labelledby="nav-bans" hidden>
-      <div class="view-title"><h1>Bans</h1></div>
+      <div class="view-title"><h1>Bans</h1><span class="meta" data-local-zone>Hora local</span></div>
       <article id="cf-banlist" class="card" aria-labelledby="cf-banlist-title" hidden>
         <div class="card-bar">
           <h2 id="cf-banlist-title" tabindex="-1"><span data-icon="ban"></span>CFTools · lista maestra <span id="cf-ban-count" class="count">—</span></h2>
@@ -704,15 +704,15 @@
     </section>
 
     <section id="tab-access" class="view" role="tabpanel" aria-labelledby="nav-access" hidden>
-      <div class="view-title"><h1>Accesos</h1></div>
+      <div class="view-title"><h1>Accesos</h1><span class="meta" data-local-zone>Hora local</span></div>
       <article class="card"><div class="card-bar"><h2><span data-icon="key"></span>Cuentas del panel <span id="access-count" class="count">—</span></h2></div>
-        <div class="table-wrap"><table aria-label="Cuentas y permisos"><thead><tr><th>Cuenta / Steam64</th><th>Estado</th><th>Último acceso (UTC)</th><th>Permisos</th><th><span class="sr-only">Gestión de la cuenta</span></th></tr></thead>
+        <div class="table-wrap"><table aria-label="Cuentas y permisos"><thead><tr><th>Cuenta / Steam64</th><th>Estado</th><th>Último acceso</th><th>Permisos</th><th><span class="sr-only">Gestión de la cuenta</span></th></tr></thead>
           <tbody id="access-body"></tbody></table></div>
       </article>
     </section>
 
     <section id="tab-sessions" class="view" role="tabpanel" aria-labelledby="nav-sessions" hidden>
-      <div class="view-title"><h1>Sesiones</h1></div>
+      <div class="view-title"><h1>Sesiones</h1><span class="meta" data-local-zone>Hora local</span></div>
       <article class="card"><form id="sessions-filters" class="query-bar">
         <fieldset class="presets"><legend>Mostrar sesiones</legend>
           <label class="preset"><input class="sr-only" type="radio" name="active" value="1" checked><span>Activas</span></label>
@@ -725,8 +725,8 @@
     </section>
 
     <section id="tab-audit" class="view" role="tabpanel" aria-labelledby="nav-audit" hidden>
-      <div class="view-title"><h1>Auditoría</h1></div>
-      <article class="card"><div class="card-bar"><h2><span data-icon="log"></span>Registro de actividad</h2><span class="meta">Horas en UTC</span></div>
+      <div class="view-title"><h1>Auditoría</h1><span class="meta" data-local-zone>Hora local</span></div>
+      <article class="card"><div class="card-bar"><h2><span data-icon="log"></span>Registro de actividad</h2></div>
         <form id="audit-filters" class="query-bar">
           <label class="field">Steam64<input name="steam64" type="search" inputmode="numeric" pattern="7656119[0-9]{10}" placeholder="Todas las cuentas"></label>
           <label class="field">Acción<input name="action" type="search" list="audit-action-list" placeholder="Todas las acciones"></label>
@@ -749,7 +749,7 @@
   <button id="shortcuts" aria-haspopup="dialog" aria-controls="shortcut-dialog"><span data-icon="keyboard"></span>Atajos <kbd>?</kbd></button>
   <button id="quick-search" hidden><kbd>/</kbd>Buscar en el panel</button>
   <span class="poll"><span data-icon="refresh"></span><span id="poll-label"></span></span>
-  <span class="clock"><span data-icon="clock"></span><span class="server-time-label">Hora del servidor</span><span id="clock" title="Hora del servidor">—</span></span>
+  <span class="clock"><span data-icon="clock"></span><span class="server-time-label"><span>Hora del </span>servidor</span><span id="clock" title="Hora del servidor">—</span></span>
 </footer>
 
 <dialog id="social-dialog" class="modal" aria-labelledby="social-title">
@@ -977,7 +977,7 @@
     </form>
   </section>
   <section aria-labelledby="my-history-title">
-    <h3 id="my-history-title">Mis sesiones</h3>
+    <div class="view-title"><h3 id="my-history-title">Mis sesiones</h3><span class="meta" data-local-zone>Hora local</span></div>
     <div id="mine-list" class="dialog-pad"></div><div id="pager-mine" class="pager"></div>
   </section>
 </dialog>

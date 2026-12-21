@@ -206,6 +206,24 @@ def test_identities_come_before_the_adm_for_the_name(tmp_path: Path) -> None:
     assert dev["last_event"] is not None
 
 
+@pytest.mark.parametrize(
+    ("zone", "at"),
+    [("Europe/Madrid", "2026-12-03T17:31:18Z"), ("America/New_York", "2026-12-03T23:31:18Z")],
+)
+def test_last_event_is_an_instant_and_not_the_server_wall_clock(tmp_path: Path, zone: str, at: str) -> None:
+    """El `.ADM` escribe la hora local del servidor (18:31:18) sin decir su zona.
+
+    Si sale tal cual, el navegador no puede pasarla a la hora de quien mira: sale en UTC
+    con `Z`, leída con `[dayz] adm_timezone`, como el resto de las horas del contrato.
+    """
+    cfg = make_config(tmp_path, rcon_port=1, profile_dir=_profile(tmp_path, sl=False))
+    cfg.dayz.adm_timezone = zone
+    dev = _player(_panel(cfg).build_state(), STEAM64)
+    assert dev is not None
+    assert dev["last_event"]["kind"] == "disconnected"
+    assert dev["last_event"]["at"] == at
+
+
 # -- §3: tamaño del mundo ---------------------------------------------------
 
 

@@ -6,6 +6,8 @@ no pasa por aquí (§8).
 
 from __future__ import annotations
 
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -25,7 +27,17 @@ async def api_map(request: Request, principal: Principal = Depends(require_perm(
     # RCon y, si falla, los conectados de `players.json` (BRIEF §2).
     online_guids = panel.online_guids()
     world = heartbeat.read_heartbeat(cfg.dayz.profile_dir).world
-    return JSONResponse(mapdata.build_map(cfg, gstate, adm_state.latest, online_guids, world=world))
+    doc = mapdata.build_map(cfg, gstate, adm_state.latest, online_guids, world=world)
+    # El estado local es la foto de este instante: posición en vivo y conexión
+    # de cada jugador salen de ahí (misma unión que hace el central).
+    state = panel.build_state()
+    moment = state.get("now")
+    if isinstance(moment, bool) or not isinstance(moment, (int, float)):
+        moment = time.time()
+    doc["players"] = mapdata.merge_players(
+        doc, state, now=float(moment), received_at=float(moment), fresh=True
+    )
+    return JSONResponse(doc)
 
 
 @router.get("/api/map/image")

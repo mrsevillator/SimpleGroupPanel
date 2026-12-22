@@ -1829,7 +1829,7 @@
     const menu = event.target;
     if (!menu.matches(".social-menu[open]")) return;
     const { top, bottom } = menu.getBoundingClientRect();
-    const limit = Math.min(innerHeight, $(".statusline").getBoundingClientRect().top,
+    const limit = Math.min(innerHeight - ($("#mobile-nav")?.offsetHeight || 0), $(".statusline").getBoundingClientRect().top,
       $("#toast:not(:empty)")?.getBoundingClientRect().top ?? innerHeight);
     const height = menu.querySelector("div").offsetHeight;
     menu.classList.toggle("up", bottom + height > limit && top >= height);

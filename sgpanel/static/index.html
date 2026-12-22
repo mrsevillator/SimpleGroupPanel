@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Nexo · Panel de control</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/login.css">
@@ -331,10 +331,12 @@
               <output id="zoom-level" aria-label="Zoom">100 %</output>
               <button id="zoom-in" class="icon-button" aria-label="Acercar" title="Acercar"><span data-icon="plus"></span></button>
             </div>
-            <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
-            <span id="map-coords" class="coords mono">X — · Z —</span>
+            <div class="map-actions">
+              <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
+              <span id="map-coords" class="coords mono">X — · Z —</span>
+            </div>
           </div>
-          <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
+          <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
           <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta" data-local-zone>Hora local</span></div>
@@ -751,6 +753,19 @@
     </section>
   </main>
 </div>
+
+<nav id="mobile-nav" aria-label="Secciones principales">
+  <button id="mobile-more" type="button" aria-haspopup="dialog" aria-controls="mobile-sections"><span data-icon="move"></span>Más</button>
+</nav>
+<dialog id="mobile-sections" class="modal" aria-labelledby="mobile-title">
+  <div class="dialog-bar">
+    <h2 id="mobile-title">Secciones</h2>
+    <button type="button" class="icon-button" data-close aria-label="Cerrar secciones" autofocus><span data-icon="close"></span></button>
+  </div>
+  <nav id="mobile-views" aria-label="Todas las secciones"></nav>
+  <div id="mobile-tools"></div>
+  <div id="mobile-account"></div>
+</dialog>
 
 <footer class="statusline">
   <button id="shortcuts" aria-haspopup="dialog" aria-controls="shortcut-dialog"><span data-icon="keyboard"></span>Atajos <kbd>?</kbd></button>

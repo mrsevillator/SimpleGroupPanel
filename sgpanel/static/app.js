@@ -247,7 +247,11 @@ function syncGroupsTab() {
   const tab = $("#nav-groups");
   if (!tab) return;
   const focused = document.activeElement === tab;
-  tab.hidden = $('[data-shortcut="groups"]').hidden = !allowedView("groups");
+  const hidden = !allowedView("groups");
+  if (tab.hidden !== hidden) {
+    tab.hidden = $('[data-shortcut="groups"]').hidden = hidden;
+    renderMobileNavigation();
+  }
   if (tab.hidden && state.tab === "groups") {
     switchTab("players", false);
     if (focused) $("#nav-players").focus();
@@ -320,6 +324,7 @@ function renderNavigation() {
   }).join("");
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
+  renderMobileNavigation();
   if (permittedView("tasks")) taskBoard.renderMentionCount();
   if (allowedView("social")) window.Social?.renderAlertCount();
   $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
@@ -333,6 +338,103 @@ function renderNavigation() {
     "<div><dt>Buscar en el panel</dt><dd><kbd>/</kbd>, <kbd>Ctrl</kbd> + <kbd>K</kbd> o <kbd>⌘</kbd> + <kbd>K</kbd></dd></div>" +
     "<div><dt>Mostrar atajos</dt><dd><kbd>?</kbd></dd></div>");
 }
+const mobileScreen = matchMedia("(max-width: 850px)");
+function markMobileView() {
+  for (const button of $$("#mobile-nav [data-view], #mobile-views [data-view]")) {
+    if (button.dataset.view === state.tab) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  if (state.tab) $("#tab-" + state.tab + " .view-title").append($("#server-note"), $("#state-error"));
+  const more = $("#mobile-more");
+  if ($("#mobile-nav [aria-current][data-view]")) more.removeAttribute("aria-current");
+  else more.setAttribute("aria-current", "page");
+}
+
+function syncMobileCounts() {
+  if (!mobileScreen.matches) return;
+  for (const badge of $$("#mobile-nav .count, #mobile-views .count")) {
+    const button = badge.parentElement, tab = $("#nav-" + button.dataset.view);
+    const source = tab.querySelector(".count");
+    badge.hidden = source.hidden;
+    badge.className = source.className;
+    badge.textContent = source.textContent;
+    if (tab.title) button.setAttribute("aria-label", tab.title);
+  }
+}
+
+function renderMobileNavigation() {
+  if (!mobileScreen.matches) return;
+  const nav = $("#mobile-nav"), more = $("#mobile-more"), sheet = $("#mobile-views");
+  const tabs = $$(".tab:not([hidden])");
+  const priority = ["players", "map", "incidents", "chat"];
+  const first = priority.map((name) => tabs.find((tab) => tab.dataset.tab === name)).filter(Boolean);
+  const quick = [...first, ...tabs.filter((tab) => !first.includes(tab))].slice(0, 4);
+  function buttonFor(tab) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.view = tab.dataset.tab;
+    button.setAttribute("aria-controls", tab.getAttribute("aria-controls"));
+    for (const child of tab.childNodes) button.append(child.cloneNode(true));
+    button.querySelector(".count")?.removeAttribute("id");
+    return button;
+  }
+  nav.replaceChildren(...quick.map(buttonFor), more);
+  sheet.replaceChildren(...tabs.map(buttonFor));
+  syncMobileCounts();
+  markMobileView();
+}
+
+function setupMobileNavigation() {
+  const sheet = $("#mobile-sections"), more = $("#mobile-more");
+  const toggle = $("#server-toggle");
+  let counts;
+  function layout() {
+    toggle.setAttribute("aria-expanded", "false");
+    if (mobileScreen.matches) {
+      $("#mobile-tools").append($("#open-health"), $("#refresh"), $(".theme-switch"));
+      $("#mobile-account").append($(".operator"));
+      $("#servers-title").after($("#game-clock"));
+      // Los sondeos de avisos son independientes. Actualizar solo las cifras conserva el foco.
+      counts ??= new MutationObserver(syncMobileCounts);
+      counts.observe($(".tabs"), {
+        subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "class", "aria-label"],
+      });
+      renderMobileNavigation();
+    } else if (counts) {
+      counts.disconnect();
+      sheet.close();
+      $(".top-actions").prepend($("#open-health"));
+      $(".top-actions").append($("#refresh"));
+      $(".topbar").append($(".theme-switch"));
+      $(".shell").before($(".operator"));
+      $(".scope").append($("#game-clock"));
+      $("#workspace").prepend($("#server-note"), $("#state-error"));
+    }
+    renderIncidentCounts();
+  }
+  layout();
+  mobileScreen.addEventListener("change", layout);
+  more.addEventListener("click", () => {
+    toggle.setAttribute("aria-expanded", "false");
+    more.focus({ preventScroll: true });
+    sheet.showModal();
+    sheet.scrollTop = 0;
+  });
+  sheet.addEventListener("click", (event) => {
+    if (event.target !== sheet) return;
+    const rect = sheet.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) sheet.close();
+  });
+  for (const nav of [$("#mobile-nav"), $("#mobile-views")]) {
+    nav.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-view]");
+      if (!button || !allowedView(button.dataset.view)) return;
+      sheet.close();
+      switchTab(button.dataset.view);
+    });
+  }
+}
+
 const icons = {
   repost: '<path d="m16 2 4 4-4 4M4 13V9a3 3 0 0 1 3-3h13M8 22l-4-4 4-4m12-3v4a3 3 0 0 1-3 3H4"/>',
   social: '<circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>',
@@ -1238,7 +1340,7 @@ function renderIncidentCounts() {
   $("#nav-incidents").setAttribute("aria-label", label);
   $("#nav-incidents").title = label;
   $("#open-incidents").setAttribute("aria-label", label);
-  $("#header-incidents-count").textContent = open;
+  $("#header-incidents-count").textContent = mobileScreen.matches ? (total == null ? "—" : number.format(total)) : open;
   $("#header-critical").hidden = !critical;
   $("#header-critical").textContent = breakdown;
 }
@@ -4121,7 +4223,7 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
-let mapFrame = 0, mapError = null, activeTip = null, drag = null;
+let mapFrame = 0, mapError = null, activeTip = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
@@ -4727,7 +4829,7 @@ async function copyEventText(text) {
 function setupEventHistory() {
   const categories = $("#events-categories"), player = $("#events-player"), search = $("#events-search");
   addEventCategories(categories, "events-body", "events-count-", false);
-  const compact = matchMedia("(max-width: 700px)");
+  const compact = mobileScreen;
   const layout = () => { $("#events-filters").open = !compact.matches; };
   layout();
   compact.addEventListener("change", layout);
@@ -4869,8 +4971,10 @@ function zoomMap(factor, point) {
   if (!state.map) return;
   const view = mapView();
   const pivot = point || { x: view.w / 2, y: view.h / 2 };
-  const anchor = worldAt(view, pivot.x, pivot.y);
-  const next = clamp(camera.zoom * factor, 1, 32);
+  placeMap(view, worldAt(view, pivot.x, pivot.y), pivot, camera.zoom * factor);
+}
+function placeMap(view, anchor, pivot, zoom) {
+  const next = clamp(zoom, 1, 32);
   const scale = view.scale * next / camera.zoom;
   camera.zoom = next;
   camera.x = clamp(anchor.x - (pivot.x - view.w / 2) / scale, 0, camera.size);
@@ -4981,6 +5085,7 @@ function drawGrid(ctx, view) {
   const labelX = Math.max(left, 0) + 4;
   ctx.font = "11px " + colors.getPropertyValue("--mono");
   const label = (value, x, y) => {
+    if (h > w && (y < top + 10 || x + ctx.measureText(value).width > Math.min(w, left + side))) return;
     ctx.strokeStyle = gridBackgroundColor; ctx.lineWidth = 3;
     ctx.strokeText(value, x, y);
     ctx.fillStyle = (gridTextColor ??= colors.color); ctx.fillText(value, x, y);
@@ -5095,16 +5200,58 @@ function updateMap(data, error, retryImage) {
   renderDetail();
   scheduleMap();
 }
-function displayTip() {
+function displayTip(view) {
   const tip = $("#map-tip");
   const marker = activeTip && markers.get(activeTip);
-  if (!marker || marker.hidden || state.tab !== "map") { tip.hidden = true; return; }
-  tip.textContent = markerLabel(marker.layer === "flags" ? "flag" : "player", marker.item);
-  tip.hidden = false;
-  const stage = $("#map-stage");
-  const x = parseFloat(marker.style.left), y = parseFloat(marker.style.top);
-  tip.style.left = clamp(x + 14, 4, Math.max(4, stage.clientWidth - tip.offsetWidth - 4)) + "px";
-  tip.style.top = clamp(y - tip.offsetHeight - 8, 4, Math.max(4, stage.clientHeight - tip.offsetHeight - 4)) + "px";
+  if (!marker || marker.hidden || marker.offscreen || state.tab !== "map") {
+    if (!tip.hidden) tip.hidden = true;
+    return;
+  }
+  const text = markerLabel(marker.layer === "flags" ? "flag" : "player", marker.item);
+  if (tip.textContent !== text) tip.textContent = text;
+  if (tip.hidden) tip.hidden = false;
+  view ??= mapView();
+  const { x, y } = project(view, marker.item.x, marker.item.z);
+  tip.style.left = clamp(x + 14, 4, Math.max(4, view.w - tip.offsetWidth - 4)) + "px";
+  tip.style.top = clamp(y - tip.offsetHeight - 8, 4, Math.max(4, view.h - tip.offsetHeight - 4)) + "px";
+}
+function drawMapOverlays(view) {
+  // El desplazamiento es común. Las posiciones dentro de la capa sólo cambian al variar la escala o los datos.
+  const local = { ...view, left: 0, top: 0 };
+  $("#markers").style.transform = `translate3d(${view.left}px, ${view.top}px, 0)`;
+  let enabled = 0;
+  for (const node of markers.values()) {
+    const item = node.item;
+    const visible = layers[node.layer] && (node.layer !== "flags" || !hiddenTiers.has(item.tier));
+    if (node.hidden !== !visible) node.hidden = !visible;
+    if (!visible) continue;
+    enabled++;
+    const { x, y } = project(local, item.x, item.z);
+    // Cambiar [hidden] en cada cruce del borde invalida estilos de todo el panel.
+    const offscreen = x + view.left < 0 || x + view.left > view.w || y + view.top < 0 || y + view.top > view.h;
+    if (node.offscreen !== offscreen) {
+      node.offscreen = offscreen;
+      node.style.display = offscreen ? "none" : "";
+    }
+    if (!offscreen && (node.mapX !== x || node.mapY !== y)) {
+      node.mapX = x;
+      node.mapY = y;
+      node.style.left = x + "px";
+      node.style.top = y + "px";
+    }
+  }
+  if (eventPin) {
+    const pin = $("#event-pin"), pt = project(view, ...pinPosition(eventPin));
+    pin.style.left = pt.x + "px";
+    pin.style.top = pt.y + "px";
+    // La etiqueta cambia de lado cerca del borde para no salirse del lienzo.
+    const label = pin.querySelector(".pin-label");
+    label.style.maxWidth = Math.min(240, Math.max(pt.x, view.w - pt.x) - 24) + "px";
+    pin.classList.toggle("flip-x", pt.x + 24 + label.offsetWidth > view.w && pt.x > view.w / 2);
+    pin.classList.toggle("flip-y", pt.y < 46);
+  }
+  displayTip(view);
+  return enabled;
 }
 function drawMap() {
   const stage = $("#map-stage"), canvas = $("#terrain");
@@ -5117,28 +5264,13 @@ function drawMap() {
   ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
   let enabled = 0;
   const pin = $("#event-pin");
-  pin.hidden = !eventPin || !state.map;
+  const hidePin = !eventPin || !state.map;
+  if (pin.hidden !== hidePin) pin.hidden = hidePin;
   if (state.map) {
     const view = mapView();
     drawGrid(ctx, view);
-    if (eventPin) {
-      const pt = project(view, ...pinPosition(eventPin));
-      pin.style.left = pt.x + "px";
-      pin.style.top = pt.y + "px";
-      // La etiqueta cambia de lado cerca del borde para no salirse del lienzo.
-      const label = pin.querySelector(".pin-label");
-      pin.classList.toggle("flip-x", pt.x + 24 + label.offsetWidth > view.w && pt.x > view.w / 2);
-      pin.classList.toggle("flip-y", pt.y < 46);
-    }
-    for (const node of markers.values()) {
-      const item = node.item;
-      const visible = layers[node.layer] && (node.layer !== "flags" || !hiddenTiers.has(item.tier));
-      if (visible) enabled++;
-      const pt = project(view, item.x, item.z);
-      node.hidden = !visible || pt.x < 0 || pt.x > view.w || pt.y < 0 || pt.y > view.h;
-      if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
-    }
-  }
+    enabled = drawMapOverlays(view);
+  } else displayTip();
   const status = mapMessage() || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
@@ -5146,11 +5278,82 @@ function drawMap() {
   $("#zoom-in").disabled = !state.map || camera.zoom >= 32;
   $("#fit-map").disabled = !state.map;
   $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
-  displayTip();
 }
 function stagePoint(event) {
   const bounds = $("#map-stage").getBoundingClientRect();
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+}
+function setupMapGestures(stage) {
+  const pointers = new Map();
+  let start, moved, tapTarget;
+  function measure() {
+    const [a, b] = pointers.values();
+    if (!b) return { pivot: a, distance: 1 };
+    return {
+      pivot: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+  function beginDrag() {
+    moved = true;
+    activeTip = null;
+    displayTip();
+    stage.focus({ preventScroll: true });
+    stage.classList.add("map-dragging");
+  }
+  function reanchor() {
+    // Al cambiar el número de dedos, se parte de la cámara que dejaron los anteriores.
+    const { pivot, distance } = measure();
+    start = { pivot, distance, zoom: camera.zoom, anchor: worldAt(mapView(), pivot.x, pivot.y) };
+  }
+  stage.addEventListener("pointerdown", (event) => {
+    if (!state.map || event.button !== 0 || pointers.size >= 2) return;
+    stage.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, stagePoint(event));
+    if (pointers.size === 1) {
+      moved = false;
+      tapTarget = event.target.closest("button");
+      if (!tapTarget) stage.focus({ preventScroll: true });
+    } else beginDrag();
+    reanchor();
+  });
+  function move(id, pt) {
+    pointers.set(id, pt);
+    const { pivot, distance } = measure();
+    if (!moved) {
+      if (Math.hypot(pivot.x - start.pivot.x, pivot.y - start.pivot.y) <= 8) return;
+      beginDrag();
+    }
+    placeMap(mapView(), start.anchor, pivot, start.zoom * distance / start.distance);
+  }
+  stage.addEventListener("pointermove", (event) => {
+    if (!state.map) return;
+    const pt = stagePoint(event);
+    if (pointers.has(event.pointerId)) move(event.pointerId, pt);
+    const at = worldAt(mapView(), pt.x, pt.y);
+    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
+    $("#map-coords").firstChild.data = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
+  });
+  function release(event) {
+    if (!pointers.has(event.pointerId)) return;
+    if (state.map && event.type === "pointerup") move(event.pointerId, stagePoint(event));
+    pointers.delete(event.pointerId);
+    if (pointers.size && state.map) reanchor();
+    else {
+      stage.classList.remove("map-dragging");
+      // Tras un arrastre Chromium a veces omite el clic del toque siguiente, incluso sin movimiento.
+      if (state.map && event.type === "pointerup" && !moved && tapTarget?.isConnected) tapTarget.click();
+      tapTarget = null;
+    }
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+  stage.addEventListener("click", (event) => {
+    // El puntero ya se resolvió al soltar. Se conservan el teclado y el click() del toque.
+    if (event.detail) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
 }
 function setupMap() {
   const stage = $("#map-stage");
@@ -5175,25 +5378,7 @@ function setupMap() {
     event.preventDefault();
     zoomMap(event.deltaY < 0 ? 1.2 : 1 / 1.2, stagePoint(event));
   }, { passive: false });
-  stage.addEventListener("pointerdown", (event) => {
-    if (!state.map || drag || event.button !== 0 || event.target.closest("button")) return;
-    stage.focus({ preventScroll: true });
-    stage.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, px: event.clientX, py: event.clientY, x: camera.x, z: camera.z, scale: mapView().scale };
-    stage.classList.add("dragging");
-  });
-  stage.addEventListener("pointermove", (event) => {
-    if (!state.map) return;
-    if (drag && drag.id === event.pointerId) {
-      camera.x = clamp(drag.x - (event.clientX - drag.px) / drag.scale, 0, camera.size);
-      camera.z = clamp(drag.z + (event.clientY - drag.py) / drag.scale, 0, camera.size);
-      scheduleMap();
-    }
-    const pt = stagePoint(event), at = worldAt(mapView(), pt.x, pt.y);
-    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
-    $("#map-coords").textContent = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
-  });
-  stage.addEventListener("lostpointercapture", () => { drag = null; stage.classList.remove("dragging"); });
+  setupMapGestures(stage);
   stage.addEventListener("pointerleave", () => { $("#map-coords").textContent = "X — · Z —"; });
   stage.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && activeTip) { activeTip = null; displayTip(); return; }
@@ -5215,7 +5400,7 @@ function setupMap() {
   for (const type of ["pointerover", "focusin", "pointerout", "focusout"]) {
     container.addEventListener(type, (event) => {
       const marker = event.target.closest("[data-marker]");
-      if (!marker || marker.contains(event.relatedTarget)) return;
+      if (!marker || event.pointerType === "touch" || marker.contains(event.relatedTarget)) return;
       activeTip = type === "pointerover" || type === "focusin" ? marker.dataset.marker : null;
       displayTip();
     });
@@ -6791,8 +6976,14 @@ function switchTab(name, load = true) {
     const active = button.dataset.tab === name;
     button.setAttribute("aria-selected", String(active));
     button.tabIndex = active ? 0 : -1;
-    if (active && $(".tabs").getAttribute("aria-orientation") === "horizontal") {
-      button.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+  if (mobileScreen.matches) {
+    markMobileView();
+    if (load) {
+      $("#server-toggle").setAttribute("aria-expanded", "false");
+      const heading = $("#tab-" + name + " h1");
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
     }
   }
   if (load) window.scrollTo(0, 0);
@@ -6829,7 +7020,7 @@ function bindTabs(tabs, activate) {
 // en su vista filtrada. Los grupos sin filtro propio se amplían aquí.
 const globalSearch = (() => {
   const panel = $("#search-panel"), input = $("#global-search"), toggle = $("#search-toggle");
-  const dialog = $("#search-dialog"), mobile = matchMedia("(max-width: 720px)");
+  const dialog = $("#search-dialog"), mobile = mobileScreen;
   const popup = $("#search-popup"), list = $("#search-results"), status = $("#search-status");
   const clear = $("#search-clear"), note = $("#search-note"), expanded = new Set();
   let opener, timer, options = [], active = -1, askedForTasks = false, moving = false;
@@ -7147,7 +7338,12 @@ function setup() {
   toggle.addEventListener("click", () => {
     const open = toggle.getAttribute("aria-expanded") !== "true";
     toggle.setAttribute("aria-expanded", String(open));
-    if (open) $("#server-list [aria-current=true]")?.focus({ preventScroll: true });
+    if (open) ($("#server-list [aria-current=true]") || $("#server-list button"))?.focus({ preventScroll: true });
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (toggle.getAttribute("aria-expanded") === "true" && !event.target.closest("#server-toggle, #server-panel")) {
+      toggle.setAttribute("aria-expanded", "false");
+    }
   });
   $("#server-panel").addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !toggle.getClientRects().length) return;
@@ -7226,7 +7422,7 @@ function setup() {
     $("#incident-severity").value = "";
     resetIncidentRows();
     switchTab("incidents");
-    open.focus();
+    if (!mobileScreen.matches) open.focus();
   });
   $(".incident-filters").addEventListener("change", () => {
     resetIncidentRows();
@@ -7289,13 +7485,7 @@ function setup() {
     const item = event.target.closest("button[data-inventory-item]");
     if (item) selectInventoryItem(Number(item.dataset.inventoryItem), item);
   });
-  const narrow = matchMedia("(max-width: 850px)");
-  const orientTabs = () => {
-    $(".tabs").setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
-    toggle.setAttribute("aria-expanded", "false");
-  };
-  orientTabs();
-  narrow.addEventListener("change", orientTabs);
+  setupMobileNavigation();
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
   const groupQuery = $("#group-query");
   function filterGroups() {
@@ -7403,7 +7593,7 @@ function setup() {
       if (document.activeElement === document.body) {
         const parent = $("dialog[open]");
         const filter = dialog === $("#incident-detail") && state.tab === "incidents" && $("#incident-states input:checked");
-        (parent?.querySelector("[data-close]") || filter || $("#nav-" + state.tab)).focus({ preventScroll: true });
+        (parent?.querySelector("[data-close]") || filter || (mobileScreen.matches ? $("#mobile-more") : $("#nav-" + state.tab))).focus({ preventScroll: true });
       }
     });
   }

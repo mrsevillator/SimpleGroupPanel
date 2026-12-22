@@ -101,8 +101,8 @@ async function bench(name, test) {
     let cdp;
     page.on("pageerror", (error) => fails.push("error de JavaScript: " + (error.stack || error.message).split("\n").slice(0, 4).map((line) => line.trim()).join(" | ")));
     if (clock) {
-      // install lo deja corriendo a la vez que el del ordenador: pauseAt es lo que lo para.
-      await page.clock.install({ time: new Date(Date.parse(now) - 1000) });
+      // install lo deja corriendo a la vez que el del ordenador: pauseAt es lo que lo para, y no puede ir hacia atrás. De ahí la hora de margen.
+      await page.clock.install({ time: new Date(Date.parse(now) - 3600000) });
       await page.clock.pauseAt(new Date(now));
       // El reloj falso no alcanza a AbortSignal.timeout: se rehace con setTimeout, que sí lo sigue.
       await page.addInitScript(() => {

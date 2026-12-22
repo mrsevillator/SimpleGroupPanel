@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from .. import names
 from ..deps import Principal, current_principal, get_config, get_panel
 from ..sources import groups as groups_source
-from ..sources import heartbeat
+from ..sources import heartbeat, mapdata
 
 router = APIRouter()
 
@@ -80,13 +80,22 @@ def minimal_health(request: Request) -> dict[str, Any]:
 
 
 def strip_positions(state: dict[str, Any]) -> dict[str, Any]:
-    """Quita las posiciones de terceros (§8) de un estado completo."""
+    """Quita las posiciones de terceros (§8) de un estado completo.
+
+    Sin `map.view` no viajan ni la del registro (`last_event.position`), ni la
+    del jugador (`position`), ni la del mod (`live_position`), ni la bandera.
+    """
     for row in state.get("players") or []:
+        if not isinstance(row, dict):
+            continue
+        row.pop("position", None)
+        row.pop("live_position", None)
         event = row.get("last_event")
         if isinstance(event, dict):
             event.pop("position", None)
     for group in state.get("groups") or []:
-        group.pop("flag_position", None)
+        if isinstance(group, dict):
+            group.pop("flag_position", None)
     return state
 
 
@@ -97,6 +106,7 @@ async def api_state(request: Request, principal: Principal = Depends(current_pri
             {"me": me_payload(principal, request), "health": minimal_health(request)}
         )
     full = get_panel(request).build_state()
+    mapdata.attach_live_positions(full.get("players"), full.get("health"), fresh=True)
     if not principal.has("map.view"):
         strip_positions(full)
     return JSONResponse(full)

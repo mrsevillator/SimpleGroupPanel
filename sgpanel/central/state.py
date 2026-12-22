@@ -143,7 +143,7 @@ class Central:
         """Estado de un servidor según la tabla del contrato (`unknown`…`online`)."""
         moment = float(self.clock() if now is None else now)
         server = self.spec.server(server_id)
-        snap = self.store.latest(server_id)
+        snap = self.store.photo(server_id)
         base: dict[str, Any] = {
             "id": server_id,
             "name": "" if server is None else server.name,
@@ -223,7 +223,7 @@ class Central:
         """
         out: dict[str, str] = {}
         for server in self.spec.servers:
-            snap = self.store.latest(server.id) or {}
+            snap = self.store.photo(server.id) or {}
             state = snap.get("state") if isinstance(snap, dict) else None
             players = state.get("players") if isinstance(state, dict) else None
             for player in players or []:
@@ -276,7 +276,7 @@ class Central:
         conectados, se mira a los miembros de `state.groups`. Un servidor sin
         foto o un Steam64 ausente dan `""` (nunca se inventa).
         """
-        snap = self.store.latest(server_id) or {}
+        snap = self.store.photo(server_id) or {}
         state = snap.get("state") if isinstance(snap, dict) else None
         if not isinstance(state, dict):
             return ""

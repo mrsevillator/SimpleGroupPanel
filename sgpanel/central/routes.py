@@ -43,6 +43,7 @@ from ..deps import (
 )
 from ..routes.orders import actor_text
 from ..routes.state import me_payload, strip_positions
+from ..sources import mapdata
 from ..sources.serverlog import CATEGORIES
 from .api_agent import _bearer, token_digest
 from .cftools import BAN_ID_RE, CFTOOLS_ID_RE, BanList, CftoolsError, profile_url
@@ -315,11 +316,22 @@ def _fill_state(
     server_id: str,
     snap: dict[str, Any],
     principal: Principal | None = None,
+    *,
+    moment: float | None = None,
 ) -> dict[str, Any]:
     """Estado de la foto con lo que solo sabe el central: nombres, fotos y contadores."""
     raw = snap.get("state")
     state: dict[str, Any] = copy.deepcopy(raw) if isinstance(raw, dict) else {}
     _fill_players(central, state, central.steam_profiles(), principal)
+    raw_map = snap.get("map")
+    world_size = raw_map.get("world_size") if isinstance(raw_map, dict) else None
+    stamp = float(central.clock() if moment is None else moment)
+    mapdata.attach_live_positions(
+        state.get("players"),
+        state.get("health"),
+        world_size,
+        fresh=central.store.is_fresh(server_id, stamp),
+    )
     state["incidents"] = central.store.incident_counts(server_id)
     status = central.server_status(server_id)
     state["server_id"] = server_id
@@ -373,10 +385,10 @@ async def api_server_state(
                 "server": central.server_status(server.id),
             }
         )
-    snap = central.store.latest(server.id)
+    snap = central.store.photo(server.id)
     if snap is None:
         raise HTTPException(404, "sin fotografía de ese servidor")
-    state = _fill_state(central, server.id, snap, principal)
+    state = _fill_state(central, server.id, snap, principal, moment=now(request))
     _refresh_steam_profiles(request, _photo_steam64s(state.get("players")), now(request))
     if not principal.has("map.view"):
         strip_positions(state)
@@ -394,6 +406,8 @@ def _photo_players(
     snap: dict[str, Any],
     profiles: dict[str, dict[str, str]] | None = None,
     principal: Principal | None = None,
+    *,
+    fresh: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """`steam64 -> entrada` de `state.players` de la foto, ya con los nombres.
 
@@ -402,9 +416,10 @@ def _photo_players(
     funcionando.
 
     Es la entrada tal cual la publica el agente (`_fill_players` solo le añade
-    los nombres): sus claves son las de la ficha de 1.x (`alive`, `online`,
-    `group_id`/`group_name`/`role`, `last_event` con su `position`…). Lo que la
-    foto no traiga no se inventa: no se completa con `sgpanel/card.py`.
+    los nombres) más `live_position`, que solo es la posición en vivo con la
+    foto reciente (`fresh`): sus claves son las de la ficha de 1.x (`alive`,
+    `online`, `group_id`/`group_name`/`role`, `last_event` con su `position`…).
+    Lo que la foto no traiga no se inventa: no se completa con `sgpanel/card.py`.
     """
     if profiles is None:
         profiles = central.steam_profiles()
@@ -417,6 +432,10 @@ def _photo_players(
         copied = []
     state: dict[str, Any] = {"players": copied}
     _fill_players(central, state, profiles, principal)
+    raw_map = snap.get("map")
+    world_size = raw_map.get("world_size") if isinstance(raw_map, dict) else None
+    health = raw.get("health") if isinstance(raw, dict) else None
+    mapdata.attach_live_positions(state["players"], health, world_size, fresh=fresh)
     found: dict[str, dict[str, Any]] = {}
     for player in state["players"]:
         if not isinstance(player, dict):
@@ -455,12 +474,18 @@ async def api_server_my_card(
         # Acceso de emergencia o modo contraseña: la sesión no tiene cuenta propia.
         raise HTTPException(404, "esta sesión no tiene Steam64")
     central = _central(request)
-    snap = central.store.latest(server.id)
+    snap = central.store.photo(server.id)
     if snap is None:
         raise HTTPException(503, "sin fotografía de ese servidor")
     # Una sola lectura para los jugadores de la foto y las cuentas sin personaje.
     profiles = central.steam_profiles()
-    players = _photo_players(central, snap, profiles, principal)
+    players = _photo_players(
+        central,
+        snap,
+        profiles,
+        principal,
+        fresh=central.store.is_fresh(server.id, now(request)),
+    )
     sees_players = principal.has("players.view")
 
     def account(steam64: str, alt: bool) -> dict[str, Any]:
@@ -1480,7 +1505,7 @@ async def api_server_cftools_bans_online(
                 "unknown": 0,
             }
         )
-    snap = central.store.latest(server.id)
+    snap = central.store.photo(server.id)
     if snap is None:
         raise HTTPException(404, "sin fotografía de ese servidor")
     try:
@@ -1960,7 +1985,7 @@ async def api_server_map(
 ) -> JSONResponse:
     server = _server_or_404(request, server_id)
     central = _central(request)
-    snap = central.store.latest(server.id)
+    snap = central.store.photo(server.id)
     if snap is None:
         raise HTTPException(404, "sin datos de mapa")
     doc = snap.get("map")
@@ -1969,6 +1994,18 @@ async def api_server_map(
     # La imagen la sirve el central: `has_image` no es lo que ve el agente en su
     # máquina, sino si `[central.maps]` tiene imagen para este servidor.
     doc = dict(doc)
+    moment = now(request)
+    received = snap.get("received_at")
+    if isinstance(received, bool) or not isinstance(received, (int, float)):
+        received = moment
+    state = snap.get("state")
+    doc["players"] = mapdata.merge_players(
+        doc,
+        state if isinstance(state, dict) else {},
+        now=float(moment),
+        received_at=float(received),
+        fresh=central.store.is_fresh(server.id, float(moment)),
+    )
     doc["has_image"] = central.spec.map_image(server.map) is not None
     return JSONResponse(doc)
 

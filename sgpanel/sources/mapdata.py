@@ -101,6 +101,79 @@ def _coordinate(value: Any, world_size: float) -> float | None:
     return number
 
 
+def _number(value: Any) -> float | None:
+    """Número finito de verdad (un booleano no es un número), o None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _world_size(health: Any, world_size: Any = None) -> float | None:
+    """Tamaño del mundo: el explícito o, si no, `health.map.world_size`."""
+    size = _number(world_size)
+    if size is not None and size > 0:
+        return size
+    if isinstance(health, dict):
+        map_health = health.get("map")
+        if isinstance(map_health, dict):
+            size = _number(map_health.get("world_size"))
+            if size is not None and size > 0:
+                return size
+    return None
+
+
+def _online_from_state(health: Any) -> bool:
+    """¿La lista de conectados de la foto es fiable?
+
+    `online_source` `slplayers`/`rcon` manda; un agente viejo sin la clave
+    solo se fía si `rcon.ok` es `True`. `heartbeat`, vacía o rota: no.
+    """
+    if not isinstance(health, dict):
+        return False
+    source = health.get("online_source")
+    if source in ("slplayers", "rcon"):
+        return True
+    if "online_source" in health:
+        return False
+    rcon = health.get("rcon")
+    return isinstance(rcon, dict) and rcon.get("ok") is True
+
+
+def live_position(player: Any, health: Any, world_size: float | None = None) -> list[float] | None:
+    """`[x, z, altura]` del mod si es la posición en vivo de un conectado; si no, `None`."""
+    try:
+        if not isinstance(health, dict) or health.get("online_source") != "slplayers":
+            return None
+        if not isinstance(player, dict) or player.get("online") is not True:
+            return None
+        position = player.get("position")
+        if not isinstance(position, list) or len(position) != 3:
+            return None
+        values: list[float] = []
+        for item in position:
+            number = _number(item)
+            if number is None:
+                return None
+            values.append(number)
+        last_event = player.get("last_event")
+        last = last_event.get("position") if isinstance(last_event, dict) else None
+        if position == last:
+            return None
+        x, altura, z = values
+        if world_size is not None:
+            size = _number(world_size)
+            if size is None or not (0 <= x <= size and 0 <= z <= size):
+                return None
+        return [x, z, altura]
+    except Exception:  # noqa: BLE001 - nunca lanza, le llegue lo que le llegue
+        return None
+
+
 def _guid_for(steam: str) -> str | None:
     try:
         return identity.steam64_to_guid(steam)
@@ -214,3 +287,171 @@ def build_map(
         "flags": flags,
         "players": players,
     }
+
+
+def _uid_for_steam(steam: str) -> str:
+    """UID del motor a partir del Steam64; vacío si no se puede calcular."""
+    if not steam:
+        return ""
+    try:
+        return identity.steam64_to_uid(steam)
+    except identity.IdentityError:
+        return ""
+
+
+def attach_live_positions(
+    players: Any,
+    health: Any,
+    world_size: Any = None,
+    *,
+    fresh: bool = True,
+) -> None:
+    """Pone `live_position` (`[x, z, altura]` o `None`) en cada fila de `state.players`."""
+    size = _world_size(health, world_size)
+    for player in players if isinstance(players, list) else []:
+        if isinstance(player, dict):
+            player["live_position"] = live_position(player, health, size) if fresh else None
+
+
+def merge_players(
+    map_doc: Any,
+    state: Any,
+    *,
+    now: float,
+    received_at: float,
+    fresh: bool = True,
+) -> list[dict[str, Any]]:
+    """Filas de `map.players` con la posición en vivo y la conexión del estado.
+
+    `now - received_at` es lo que ha tardado en llegar la foto: se suma a la
+    edad que traía cada fila y es la edad de las posiciones en vivo. Una foto
+    vieja (`fresh=False`) conserva la última posición en vivo conocida, pero
+    ya no la marca en vivo ni confirma conexiones.
+    """
+    doc: dict[str, Any] = map_doc if isinstance(map_doc, dict) else {}
+    body: dict[str, Any] = state if isinstance(state, dict) else {}
+    health = body.get("health")
+    size = _world_size(health, doc.get("world_size"))
+    try:
+        offset = max(0.0, float(now) - float(received_at))
+    except (TypeError, ValueError):
+        offset = 0.0
+    reliable = bool(fresh) and _online_from_state(health)
+    age_live = round(offset, 1)
+
+    rows: list[dict[str, Any]] = []
+    by_uid: dict[str, int] = {}
+    by_steam: dict[str, int] = {}
+
+    def remember(index: int) -> None:
+        row = rows[index]
+        if row["uid"]:
+            by_uid.setdefault(row["uid"], index)
+        if row["steam64"]:
+            by_steam.setdefault(row["steam64"], index)
+
+    raw_rows = doc.get("players")
+    for item in raw_rows if isinstance(raw_rows, list) else []:
+        if not isinstance(item, dict):
+            continue
+        uid = _text(item.get("uid"))
+        steam = _text(item.get("steam64")) or None
+        if not uid:
+            uid = _uid_for_steam(steam or "")
+        if not uid and not steam:
+            continue
+        x = _number(item.get("x"))
+        z = _number(item.get("z"))
+        if x is None or z is None:
+            continue
+        if size is not None and not (0 <= x <= size and 0 <= z <= size):
+            continue
+        if (uid and uid in by_uid) or (steam and steam in by_steam):
+            continue
+        age = _number(item.get("age_seconds"))
+        name = item.get("name") if isinstance(item.get("name"), str) else ""
+        event = item.get("event") if isinstance(item.get("event"), str) else None
+        group = _text(item.get("group_id")) or None
+        online = item.get("online") if isinstance(item.get("online"), bool) else None
+        rows.append(
+            {
+                "uid": uid,
+                "steam64": steam,
+                "name": name,
+                "x": x,
+                "z": z,
+                "event": event,
+                "age_seconds": round(max(0.0, age or 0.0) + offset, 1),
+                "online": online if reliable else None,
+                "live": False,
+                "group_id": group,
+            }
+        )
+        remember(len(rows) - 1)
+
+    matched: set[int] = set()
+    raw_players = body.get("players")
+    for item in raw_players if isinstance(raw_players, list) else []:
+        if not isinstance(item, dict):
+            continue
+        uid = _text(item.get("uid"))
+        steam = _text(item.get("steam64"))
+        if not uid:
+            uid = _uid_for_steam(steam)
+        if not uid and not steam:
+            continue
+        live = live_position(item, health, size)
+        index: int | None = None
+        if uid and uid in by_uid:
+            index = by_uid[uid]
+        elif steam and steam in by_steam:
+            index = by_steam[steam]
+        if index is not None and index in matched:
+            continue  # ya casa con otro conectado: no se duplica
+        state_name = item.get("name") if isinstance(item.get("name"), str) else ""
+        state_group = _text(item.get("group_id")) or None
+        state_online = item.get("online") is True
+        if index is not None:
+            matched.add(index)
+            row = rows[index]
+            if not row["steam64"] and steam:
+                row["steam64"] = steam
+            if not row["uid"] and uid:
+                row["uid"] = uid
+            if not row["name"] and state_name:
+                row["name"] = state_name
+            if not row["group_id"] and state_group:
+                row["group_id"] = state_group
+            if uid:
+                by_uid.setdefault(uid, index)
+            if row["steam64"]:
+                by_steam.setdefault(row["steam64"], index)
+            if live is not None:
+                row["x"], row["z"] = live[0], live[1]
+                row["live"] = bool(fresh)
+                row["age_seconds"] = age_live
+                row["online"] = state_online if (fresh and reliable) else None
+            else:
+                row["online"] = state_online if reliable else None
+            continue
+        if live is None:
+            continue
+        rows.append(
+            {
+                "uid": uid,
+                "steam64": steam or None,
+                "name": state_name,
+                "x": live[0],
+                "z": live[1],
+                "event": None,
+                "age_seconds": age_live,
+                "online": state_online if (fresh and reliable) else None,
+                "live": bool(fresh),
+                "group_id": state_group,
+            }
+        )
+        matched.add(len(rows) - 1)
+        remember(len(rows) - 1)
+
+    rows.sort(key=lambda item: ((item["name"] or "").lower(), item["uid"]))
+    return rows

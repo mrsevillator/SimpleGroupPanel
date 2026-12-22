@@ -543,6 +543,7 @@ class PlayerHistory:
             "left": f"salió del {group}",
             "created": f"creó el {group}",
             "dissolved": f"se disolvió el {group}",
+            "destroyed": f"destruyó la bandera del {group}",
             "leader": f"es ahora el líder del {group}",
         }.get(kind, kind)
 
@@ -591,6 +592,11 @@ class PlayerHistory:
                     by = {key: str(by.get(key) or "") for key in ("steam64", "name")}
                     if by["steam64"] == actor["steam64"]:
                         by = None
+                told = kind
+                if kind == "dissolved" and data.get("reason") in ("leader_destroy", "flag_deleted"):
+                    # La bandera la puede tirar alguien de fuera: no es que se disuelva su grupo.
+                    if isinstance(by, dict) and by["steam64"] == steam64:
+                        told = "destroyed"
                 event = {
                     "t": t,
                     "kind": kind,
@@ -598,7 +604,7 @@ class PlayerHistory:
                     "role": "self",
                     "important": True,
                     "text": self._group_text(
-                        kind, group_name, None if actor["steam64"] == steam64 else actor, by
+                        told, group_name, None if actor["steam64"] == steam64 else actor, by
                     ),
                     "pos": None,
                     "group": {"id": group_id, "name": group_name},

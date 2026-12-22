@@ -221,6 +221,8 @@ Tipos del historial de cada grupo y de su bandera. Todos llevan `group` y `by`:
 
 - Quien funda el grupo no genera `member_added`: ya lo dice `group_created`.
 - Si se va el último miembro salen dos líneas: `member_removed` y `group_dissolved`, las dos con `last_member`.
+- `flag_deleted` lleva en `by` a quien destruyó la bandera sin ser el líder, si el mod lo sabe; con `system`,
+  caducó o no se sabe quién fue.
 - Los pasos seguidos de un mismo jugador al subir o bajar la bandera se juntan en una línea, que se
   escribe al llegar al tope, al cambiar de sentido, con otro evento del grupo o tras 15 s sin pasos.
 

@@ -583,6 +583,12 @@ def test_group_changes_are_part_of_the_history(bench: Bench) -> None:
     assert joined["group"] == {"id": lobos["id"], "name": "Los Lobos"}
 
 
+def told(bench: Bench, steam64: str) -> list[tuple[str, dict[str, str] | None]]:
+    """Lo que la ficha de un jugador cuenta de sus grupos."""
+    events = bench.history(steam64)["events"]
+    return [(e["text"], e.get("other")) for e in events if e["category"] == "group"]
+
+
 def test_who_leads_or_creates_a_group_is_told_from_each_side(bench: Bench) -> None:
     ana, berto = member(1, "Ana"), member(2, "Berto")
     t0 = bench.clock()
@@ -591,18 +597,14 @@ def test_who_leads_or_creates_a_group_is_told_from_each_side(bench: Bench) -> No
         bench.clock.advance(30)
         bench.photo(here(ANA, 1000.0, 2000.0), groups=[group_row([ana, berto], leader=leader)])
 
-    def told(steam64: str) -> list[tuple[str, dict[str, str] | None]]:
-        events = bench.history(steam64)["events"]
-        return [(e["text"], e.get("other")) for e in events if e["category"] == "group"]
-
-    assert told(ANA) == [
+    assert told(bench, ANA) == [
         ('creó el grupo "Los Lobos"', None),
         (
             'dejó de ser el líder del grupo "Los Lobos"; ahora es "Berto"',
             {"steam64": BERTO, "name": "Berto"},
         ),
     ]
-    assert told(BERTO) == [
+    assert told(bench, BERTO) == [
         ('se unió al grupo "Los Lobos", recién creado', None),
         ('es ahora el líder del grupo "Los Lobos"', None),
     ]
@@ -626,21 +628,37 @@ def test_an_expulsion_is_told_from_each_side(bench: Bench) -> None:
     batch = {"after": "", "items": lines, "cursor": "events-20270115.jsonl:4"}
     bench.photo(here(ANA, 1000.0, 2000.0), mod_events=batch)
 
-    def told(steam64: str) -> list[tuple[str, dict[str, str] | None]]:
-        events = bench.history(steam64)["events"]
-        return [(e["text"], e.get("other")) for e in events if e["category"] == "group"]
-
     dissolved = ('se disolvió el grupo "Los Lobos"', None)
-    assert told(ANA) == [
+    assert told(bench, ANA) == [
         ('expulsó a "Berto" del grupo "Los Lobos"', {"steam64": BERTO, "name": "Berto"}),
         ('salió del grupo "Los Lobos"', None),
         dissolved,
     ]
-    assert told(BERTO) == [
+    assert told(bench, BERTO) == [
         ('fue expulsado del grupo "Los Lobos" por "Ana"', {"steam64": ANA, "name": "Ana"}),
         dissolved,
     ]
-    assert told(EVA) == [('fue expulsado del grupo "Los Lobos" por un administrador', None), dissolved]
+    assert told(bench, EVA) == [('fue expulsado del grupo "Los Lobos" por un administrador', None), dissolved]
+
+
+@pytest.mark.parametrize(("author", "reason"), [(BERTO, "flag_deleted"), (ANA, "leader_destroy")])
+def test_whoever_destroys_a_flag_is_told_so(bench: Bench, author: str, reason: str) -> None:
+    """La bandera la puede tirar alguien de fuera, y su ficha no puede contarlo como si perdiera su grupo."""
+    t0 = bench.clock()
+    group = group_row([member(1, "Ana")])
+    seen = [connected(t0, player) for player in (ANA, BERTO)]
+    bench.photo(here(ANA, 1000.0, 2000.0), events=seen, groups=[group])
+    bench.clock.advance(30)
+    line = {
+        "v": 1, "t": iso(t0 + 20), "type": "group_dissolved", "group": group["id"],
+        "by": author, "reason": reason, "name": "Los Lobos", "tier": 1,
+    }
+    batch = {"after": "", "items": [line], "cursor": "events-20270115.jsonl:1"}
+    bench.photo(here(ANA, 1000.0, 2000.0), mod_events=batch)
+    texts = {ANA: 'se disolvió el grupo "Los Lobos"'}
+    texts[author] = 'destruyó la bandera del grupo "Los Lobos"'
+    for player, text in texts.items():
+        assert told(bench, player) == [(text, None)]
 
 
 def test_a_name_that_looks_like_a_steam_id_does_not_borrow_a_history(bench: Bench) -> None:

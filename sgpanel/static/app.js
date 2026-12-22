@@ -1199,31 +1199,36 @@ function syncGroupHistory(node, id = "") {
 }
 async function loadGroupHistory(log, before = null) {
   const { node, id } = log;
-  if (log.loading || node.groupLog !== log || log.server !== server?.id || !allowedView("groups")) return;
+  if (node.groupLog !== log || log.server !== server?.id || !allowedView("groups")) return;
+  if (log.loading) {
+    if (log.loading === "refresh" && before != null) log.morePending = true;
+    return;
+  }
   const params = new URLSearchParams();
   if (id) params.set("group_id", id);
   if (before != null) params.set("before", before);
-  log.loading = true;
+  log.loading = before == null ? "refresh" : "more";
   node.setAttribute("aria-busy", "true");
   if (!log.items.length) renderGroupPaging(log);
-  const addedIds = before != null ? new Set() : null;
+  let addedIds = null;
   try {
     const query = String(params); // URLSearchParams.size no existe antes de Safari 17.
     const data = await request(serverPath("group-history") + (query && "?" + query));
     if (node.groupLog !== log) return;
     if (!Array.isArray(data.items) || (data.server_id != null && data.server_id !== log.server)) throw new Error();
-    const items = new Map(log.items.map((item) => [item.id, item]));
-    const overlaps = data.items.some((item) => items.has(item.id));
-    for (const item of data.items) {
-      if (id && item.group_id !== id) continue;
-      if (addedIds && !items.has(item.id)) addedIds.add(item.id);
-      items.set(item.id, item);
+    const page = data.items.filter((item) => !id || item.group_id === id);
+    const byDate = (a, b) => Date.parse(b.at) - Date.parse(a.at) || b.id - a.id;
+    const items = new Map(page.map((item) => [item.id, item]));
+    const linked = data.next_before != null && log.items.some((item) => items.has(item.id));
+    // Una hora corregida puede sacar un cambio de la primera página.
+    const kept = log.items.filter((item) => !items.has(item.id) &&
+      (before != null || (linked && byDate(item, page.at(-1)) > 0)));
+    if (before != null) {
+      addedIds = new Set(items.keys());
+      for (const item of log.items) addedIds.delete(item.id);
     }
-    // Solo conservamos el cursor anterior si la primera página enlaza con lo cargado.
-    if (before != null || !overlaps || data.next_before == null) {
-      log.before = data.next_before;
-    }
-    log.items = [...items.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.id - a.id);
+    if (before != null || !kept.length) log.before = data.next_before;
+    log.items = [...items.values(), ...kept].sort(byDate);
     log.started = data.started_at;
     log.error = null;
   } catch (error) {
@@ -1234,13 +1239,16 @@ async function loadGroupHistory(log, before = null) {
       log.before = null;
     }
   }
-  log.loading = false;
+  log.loading = null;
   node.removeAttribute("aria-busy");
   renderGroupEvents(log);
   renderGroupPaging(log, addedIds);
   if (log.changed) {
     log.changed = false;
     loadGroupHistory(log);
+  } else if (log.morePending && !log.error) {
+    log.morePending = false;
+    if (log.before != null) loadGroupHistory(log, log.before);
   }
 }
 function renderGroupPaging(log, addedIds) {
@@ -1270,7 +1278,7 @@ function matchesGroupEvent(item, needle) {
   const d = item.data;
   return groupMatches(needle, historyGroupName(item.group_name), item.group_id, item.name, item.steam64, d.by?.name, d.by?.steam64,
     d.from?.name, d.from?.steam64, d.leader?.name, d.leader?.steam64) ||
-    (item.kind === "renamed" && groupMatches(needle, historyGroupName(d.from), historyGroupName(d.to))) ||
+    (item.kind === "renamed" && groupMatches(needle, provisionalGroupName(d.from) ? "" : d.from, historyGroupName(d.to))) ||
     d.members?.some((m) => groupMatches(needle, m.name, m.steam64));
 }
 function groupChange(item, key) {
@@ -1291,8 +1299,8 @@ function groupChange(item, key) {
           player(item) + " puso la bandera y creó el grupo.";
       } else if (dissolved) {
         what = "Se disolvió el grupo.";
-        if (d.reason === "leader_destroy" && actor) what = actor + " destruyó la bandera y disolvió el grupo.";
-        else if (d.reason === "admin") what = "Un administrador disolvió el grupo.";
+        if (actor && (d.reason === "leader_destroy" || d.reason === "flag_deleted")) what = actor + " destruyó la bandera y disolvió el grupo.";
+        else if (d.reason === "admin") what = "<strong>Un administrador</strong> disolvió el grupo.";
         else if (d.reason === "flag_deleted") what = "Se disolvió el grupo: su bandera caducó o la destruyeron.";
         else if (d.reason === "orphan" || d.reason === "stale") what = "Se disolvió el grupo: ya no tenía bandera.";
         else if (d.reason === "last_member") what = "Se disolvió el grupo al quedarse sin miembros.";
@@ -1304,7 +1312,7 @@ function groupChange(item, key) {
     }
     case "joined": return ["plus", player(item) + " entró en el grupo."];
     case "left":
-      if (d.by === "admin") return ["minus", "Un administrador sacó a " + player(item) + " del grupo."];
+      if (d.by === "admin") return ["minus", "<strong>Un administrador</strong> sacó a " + player(item) + " del grupo."];
       if (d.reason === "kicked") return ["minus", (actor ? actor + " expulsó a " : "Expulsaron a ") + player(item) + " del grupo."];
       return ["minus", player(item) + " salió del grupo."];
     case "leader": {

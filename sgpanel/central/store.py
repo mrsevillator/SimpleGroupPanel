@@ -310,10 +310,15 @@ class Store:
                             item = {**item, "steam64": accounts_by_uid[event_uid]}
                     item = _with_disconnection(item)
                     category = str(item.get("category") or "")
+                    raw = item.get("raw")
+                    # Un agente que se reinicia relee su registro y lo manda con otro
+                    # cursor: la misma línea a la misma hora ya está guardada.
                     conn.execute(
                         "INSERT OR IGNORE INTO server_events "
                         "(server_id, cursor, at, category, payload, received_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS ("
+                        "SELECT 1 FROM server_events WHERE server_id = ? AND at = ? AND json_extract("
+                        "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.raw') = ?)",
                         (
                             server_id,
                             cursor,
@@ -321,6 +326,9 @@ class Store:
                             category,
                             json.dumps(item, ensure_ascii=False, separators=(",", ":")),
                             now,
+                            server_id,
+                            at,
+                            raw if isinstance(raw, str) and raw else None,
                         ),
                     )
                 if batch_cursor is not None and str(batch_cursor):

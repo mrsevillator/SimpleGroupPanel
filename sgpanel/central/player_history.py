@@ -261,6 +261,7 @@ class PlayerHistory:
                 "ORDER BY at, id",
                 (server_id, cutoff, uid),
             ).fetchall()
+            own_rows, death_rows = self._without_copies(own_rows), self._without_copies(death_rows)
             state_players = self._state_players(central, server_id)
             accounts = self._accounts_by_uid(conn, server_id, state_players)
 
@@ -438,6 +439,21 @@ class PlayerHistory:
                 "verb": verb.strip(),
             }
         return None
+
+    @staticmethod
+    def _without_copies(rows: list[Any]) -> list[Any]:
+        """Sin las copias que un reinicio del agente dejó en versiones anteriores."""
+        seen: set[tuple[float, str]] = set()
+        out: list[Any] = []
+        for row in rows:
+            raw = _loads(row["payload"]).get("raw")
+            if isinstance(raw, str) and raw:
+                key = (float(row["at"]), raw)
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(row)
+        return out
 
     def _own_event(self, row: Any, resolve: Callable[[str], str]) -> dict[str, Any]:
         payload = _loads(row["payload"])

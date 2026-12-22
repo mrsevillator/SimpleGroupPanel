@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from sgpanel import incidents
+from sgpanel import audit, incidents
 from sgpanel.identity import steam64_to_uid
 from sgpanel.sources import serverlog
 
@@ -424,6 +424,34 @@ def test_a_kill_shows_on_both_sides(bench: Bench) -> None:
     # Dónde estaba Ana, no dónde cayó Berto.
     assert kill["pos"] == [5040.0, 6020.0]
     assert "Berto" in kill["text"] and "AKM" in kill["text"] and "45.2 m" in kill["text"]
+
+
+@pytest.mark.parametrize("already_stored", [False, True])
+def test_a_restarted_agent_does_not_double_the_history(bench: Bench, already_stored: bool) -> None:
+    """Tras un reinicio el agente manda su registro otra vez, con otro sello en el cursor.
+
+    `already_stored`: copias que dejó en la base una versión anterior del central.
+    """
+    start = bench.clock()
+    lines = [connected(start), killed(start + 60, BERTO, ANA), disconnected(start + 120)]
+    bench.clock.advance(180)
+    bench.photo(events=lines)
+    if already_stored:
+        conn = audit.connect(bench.cfg.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO server_events (server_id, cursor, at, category, payload, received_at) "
+                "SELECT server_id, 'otro:' || id, at, category, payload, received_at FROM server_events"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        bench.photo(events=[{**item, "cursor": f"otro:{seq}"} for seq, item in enumerate(lines, 1)])
+    body = bench.history()
+    assert spans(body) == [(start, start + 120, True, True)]
+    assert kinds(body) == ["connected", "killed", "disconnected"]
+    assert body["sessions"][0]["kills"] == 1
 
 
 def test_a_nickname_cannot_fake_a_kill(bench: Bench) -> None:

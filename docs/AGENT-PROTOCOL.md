@@ -47,7 +47,8 @@ Sent every `publish_seconds` (default 5) per server. Body (`tests/fixtures/agent
 Response 200: `{"ok": true, "events_cursor": "<last cursor the central stored>"}`. The agent sends the next
 `events.after` from this value, so lost responses never drop events. The central de-duplicates **per item**
 by `(server_id, item.cursor)`, so a resent batch that overlaps stored events never stores them twice. A
-cursor the central does not recognise (agent restarted) is accepted as a new sequence.
+cursor the central does not recognise (agent restarted) is accepted as a new sequence. A restarted agent
+reads its log again and sends it all, so an item with the same `t` and `raw` as a stored one is skipped.
 
 ### `GET /agent/v1/commands?server_id=<id>&wait=<s>`
 

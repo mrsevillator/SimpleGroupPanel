@@ -90,14 +90,19 @@ bench("PESO DE LA HISTORIA", async ({ open, part }) => {
     const conTodas = async () => { p ??= await abrir(open, dos); if (!await p.page.locator(TODAS + "[aria-current=true]").count()) await elegir(p, TODAS); return p; };
 
     await part(quien + " · elegir", async (check) => {
-      p = await abrir(open, dos);
-      // Lo que estorba el equipo solo puede sumar: si se pasa del límite se repite, y vale la mejor de tres.
-      let una = Infinity, todas = Infinity;
-      for (let i = 0; i < 3 && Math.max(una, todas) >= 100; i++) {
-        una = Math.min(una, max(await tareas(p.page, () => elegir(p, "#history-sessions button:not([data-session=all]):nth-last-child(2)"))));
-        todas = Math.min(todas, max(await tareas(p.page, () => elegir(p, TODAS))));
-      }
-      console.log(`elegir${comparando}: una sesión, ${una} ms seguidos; todas, ${todas} (máximo 100)`);
+      // Lo que estorba el equipo solo puede sumar: si se pasa del límite se repite, y vale la mejor de tres. Cada vez, en una página recién abierta: la segunda
+      // vez en la misma, el navegador ya tiene el código compilado y tarda menos que en el móvil de quien acaba de entrar.
+      const intentos = [], mejor = (k) => Math.min(...intentos.map((ms) => ms[k]));
+      do {
+        await p?.close();
+        p = await abrir(open, dos);
+        intentos.push([
+          max(await tareas(p.page, () => elegir(p, "#history-sessions button:not([data-session=all]):nth-last-child(2)"))),
+          max(await tareas(p.page, () => elegir(p, TODAS))),
+        ]);
+      } while (intentos.length < 3 && Math.max(mejor(0), mejor(1)) >= 100);
+      const una = mejor(0), todas = mejor(1);
+      console.log(`elegir${comparando}: una sesión, ${una} ms seguidos; todas, ${todas} (máximo 100)${intentos.length > 1 ? "; intentos: " + intentos.map((ms) => ms.join(" y ")).join(", ") : ""}`);
       check(una < 100, `elegir una sesión bloquea la página ${una} ms seguidos en un móvil; máximo 100`);
       check(todas < 100, `elegir «Todas» bloquea la página ${todas} ms seguidos en un móvil; máximo 100`);
       const eventos = await p.page.locator("#history-count").innerText(), sesiones = await p.page.locator("#history-sessions [data-session]").count() - 1;

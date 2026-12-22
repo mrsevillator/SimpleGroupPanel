@@ -1101,9 +1101,12 @@
     window.addEventListener("scroll", positionPicker, { passive: true });
     window.addEventListener("resize", positionPicker);
     const closeOutside = (event) => {
-      if (state.openPicker && !node(`chatty-${state.openPicker}-channel`).parentElement.contains(event.target)) showPicker(null);
+      if (!state.openPicker) return;
+      const picker = node(`chatty-${state.openPicker}-channel`).parentElement;
+      // Pulsar el nombre de un canal pasa el foco a lo que contiene el selector: eso no es salir de él.
+      if (!picker.contains(event.target) && !(event.type === "focusin" && event.target.contains(picker))) showPicker(null);
     };
-    document.addEventListener("click", closeOutside);
+    document.addEventListener("pointerdown", closeOutside); // En iPhone, tocar una zona vacía no genera click.
     document.addEventListener("focusin", closeOutside);
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || !state.openPicker) return;

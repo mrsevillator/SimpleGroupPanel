@@ -174,7 +174,8 @@ kbd { background: var(--inset); border: 1px solid var(--line); }
 .shell { margin-left: var(--rail-width); min-width: 0; }
 main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(var(--foot) + 22px); }
 .view-title { justify-content: space-between; flex-wrap: wrap; margin-bottom: var(--s4); min-height: 31px; }
-.view-title h1:focus:not(:focus-visible) { outline: none; }
+/* Safari no da el foco al botón que se toca y trata el del título como si viniera del teclado. */
+.view-title h1:focus:is(.tapped, :not(:focus-visible)) { outline: none; }
 .view-meta { flex-wrap: wrap; justify-content: flex-end; }
 .metrics {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: var(--s4);
@@ -467,7 +468,7 @@ body:has(dialog[open]) { overflow: hidden; }
 #tab-groups th:first-child { min-width: 10rem; }
 #tab-groups th:last-child { min-width: 8rem; }
 #tab-groups .table-wrap:focus-visible { outline-offset: -2px; }
-.row-link[data-group-card]:not(:hover) { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; }
+.row-link[data-group-card]:not(:hover) { text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--edge); text-underline-offset: 3px; }
 .row-link[data-group-card], .group-log .row-link, .group-online .row-link { max-width: 100%; }
 .leader-label { display: none; }
 .group-id { margin-top: var(--s4); overflow-wrap: anywhere; }
@@ -737,6 +738,8 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
   position: relative; isolation: isolate; overflow: clip; height: clamp(340px, calc(100dvh - 468px), 900px);
   border-color: var(--edge);
   touch-action: none; cursor: grab; background-color: var(--inset);
+  /* Que un dedo quieto sobre el mapa no seleccione sus textos; Safari solo entiende el prefijo. */
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
   background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 12px 12px;
 }
 #map-stage:focus-visible { outline-offset: -2px; }
@@ -748,7 +751,7 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 #terrain, #markers { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 /* Marcador del evento: color propio (ningún marcador de jugador ni de bandera lo usa),
    la punta del alfiler y el punto central caen sobre la coordenada exacta. */
-#tab-map { --pin: light-dark(#b0127c, #ff6ad5); }
+#tab-map { --pin: var(--light, #b0127c) var(--dark, #ff6ad5); }
 #event-pin {
   position: absolute; z-index: 3; width: 0; height: 0; pointer-events: none;
 }
@@ -877,7 +880,7 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 /* El botón del mapa cubre la fila salvo el nombre, que tiene su propia acción. */
 .event-locate:enabled::after { content: ""; position: absolute; inset: 0; }
 .event-summary .row-link, .event-player { position: relative; z-index: 1; }
-.row-link[data-card]:not(:hover) { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; }
+.row-link[data-card]:not(:hover) { text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--edge); text-underline-offset: 3px; }
 .event-summary { font-size: 13px; }
 .layers { grid-column: 1 / -1; }
 .layers fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s5); padding: var(--s2) var(--s4); }
@@ -1197,11 +1200,11 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 /* Perfil del central. Un solo paisaje para las fichas y sus dos temas. */
 .profile-defs { position: absolute; }
 .profile-defs, .profile-portrait {
-  --zenith: light-dark(#a6c4d2, #304558); --horizon: light-dark(#ffe8c9, #c49578);
-  --skyline: light-dark(#edddc9, #eef1d9); --sun: light-dark(#fee2b4, #fbb776); --disc: light-dark(#fffdfa, #ffedb9);
-  --ridge0: light-dark(#c6bec0, #876d67); --ridge1: light-dark(#b7b1b1, #665960);
-  --ridge2: light-dark(#94a1a8, #3f4959); --ridge3: light-dark(#728694, #293745);
-  --ridge4: light-dark(#4e677a, #1a2934); --ridge5: light-dark(#344c60, #101923);
+  --zenith: var(--light, #a6c4d2) var(--dark, #304558); --horizon: var(--light, #ffe8c9) var(--dark, #c49578);
+  --skyline: var(--light, #edddc9) var(--dark, #eef1d9); --sun: var(--light, #fee2b4) var(--dark, #fbb776); --disc: var(--light, #fffdfa) var(--dark, #ffedb9);
+  --ridge0: var(--light, #c6bec0) var(--dark, #876d67); --ridge1: var(--light, #b7b1b1) var(--dark, #665960);
+  --ridge2: var(--light, #94a1a8) var(--dark, #3f4959); --ridge3: var(--light, #728694) var(--dark, #293745);
+  --ridge4: var(--light, #4e677a) var(--dark, #1a2934); --ridge5: var(--light, #344c60) var(--dark, #101923);
 }
 .central #tab-self { max-width: 1050px; margin-inline: auto; }
 #self-picker { position: relative; flex: 0 1 340px; margin-right: auto; min-width: 0; max-width: min(100%, 340px); }
@@ -1356,7 +1359,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 }
 
 /* Inventario del central. La rejilla es proporcional al tamaño de la carga. */
-.loadout { margin-top: 24px; --gear-edge: light-dark(#a6b0bd, #475360); }
+.loadout { margin-top: 24px; --gear-edge: var(--light, #a6b0bd) var(--dark, #475360); }
 .gear-heading, .gear-heading h2, .gear-status, .gear-absent, .gear-pack h4, .gear-legend,
 .gear-legend span, .gear-health, .gear-info { display: flex; align-items: center; gap: 8px; }
 .gear-heading { flex-wrap: wrap; margin-bottom: 15px; gap: 10px 18px; }
@@ -1379,8 +1382,8 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   background: radial-gradient(ellipse at 50% 40%, var(--accent-bg), transparent 68%), var(--inset);
 }
 .gear-figure {
-  --uniform: light-dark(#6d7f88, #53616d); --uniform-shadow: light-dark(#415362, #30414f);
-  --uniform-light: light-dark(#ccd5da, #91a1ac);
+  --uniform: var(--light, #6d7f88) var(--dark, #53616d); --uniform-shadow: var(--light, #415362) var(--dark, #30414f);
+  --uniform-light: var(--light, #ccd5da) var(--dark, #91a1ac);
   grid-area: 1/2/7/3; display: grid; align-items: center; position: relative; isolation: isolate;
   background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat;
 }
@@ -1393,7 +1396,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 .loadout .pristine { --condition: var(--green); }
 .loadout .worn { --condition: var(--blue); }
 .loadout .damaged { --condition: var(--amber); }
-.loadout .badly-damaged { --condition: light-dark(#9e3816, #ffa278); }
+.loadout .badly-damaged { --condition: var(--light, #9e3816) var(--dark, #ffa278); }
 .loadout .ruined { --condition: var(--danger); }
 .loadout .unknown { --condition: var(--muted); }
 .gear-piece, .gear-empty {

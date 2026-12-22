@@ -1835,14 +1835,16 @@
     menu.classList.toggle("up", bottom + height > limit && top >= height);
   }, true);
   function closeMenus(event) {
+    // Pulsar algo que no recibe el foco (en Safari, un botón) lo pasa a lo que lo contiene: eso no es salir del menú.
+    const outside = (menu) => !menu.contains(event.target) && !(event.type === "focusin" && event.target.contains(menu));
     for (const share of $$('[data-action=share][aria-expanded="true"]', root)) {
-      if (!share.parentElement.contains(event.target)) toggleShare(share, false);
+      if (outside(share.parentElement)) toggleShare(share, false);
     }
     for (const menu of $$(".social-menu[open]", root)) {
-      if (!menu.contains(event.target)) menu.open = false;
+      if (outside(menu)) menu.open = false;
     }
   }
-  document.addEventListener("click", closeMenus);
+  document.addEventListener("pointerdown", closeMenus); // En iPhone, tocar una zona vacía no genera click.
   document.addEventListener("focusin", closeMenus);
   root.addEventListener("keydown", (event) => {
     const share = event.target.closest(".social-share")?.querySelector('[aria-expanded="true"]');

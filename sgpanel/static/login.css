@@ -1,34 +1,38 @@
-/* Base compartida. El acceso público y las páginas de Steam funcionan sin JS. */
-:root {
-  color-scheme: dark;
-  --bg: light-dark(#edf0f3, #0d1014);
-  --rail: light-dark(#f8f9fb, #11151a);
-  --surface: light-dark(#ffffff, #15191f);
-  --raised: light-dark(#e9edf2, #1d232b);
-  --inset: light-dark(#f5f7fa, #101419);
-  --line: light-dark(#cbd1d9, #303843);
-  --soft-line: light-dark(#dce1e7, #272e37);
-  --edge: light-dark(#747f8c, #728093);
-  --text: light-dark(#171e28, #f1f4f8);
-  --muted: light-dark(#414f62, #b8c2ce);
-  --dim: light-dark(#536174, #99a6b6);
-  --focus: light-dark(#121a25, #fff);
+/* Base compartida. El acceso público y las páginas de Steam funcionan sin JS.
+   La función light-dark no existe antes de Safari 17.5: cada color se elige con dos interruptores que entienden todos los navegadores,
+   var(--light, claro) var(--dark, oscuro). El que vale initial escribe su color; el que está vacío no escribe nada. */
+:root, .dark-only {
+  color-scheme: dark; --light: ; --dark: initial;
+  --bg: var(--light, #edf0f3) var(--dark, #0d1014);
+  --rail: var(--light, #f8f9fb) var(--dark, #11151a);
+  --surface: var(--light, #ffffff) var(--dark, #15191f);
+  --raised: var(--light, #e9edf2) var(--dark, #1d232b);
+  --inset: var(--light, #f5f7fa) var(--dark, #101419);
+  --line: var(--light, #cbd1d9) var(--dark, #303843);
+  --soft-line: var(--light, #dce1e7) var(--dark, #272e37);
+  --edge: var(--light, #747f8c) var(--dark, #728093);
+  --text: var(--light, #171e28) var(--dark, #f1f4f8);
+  --muted: var(--light, #414f62) var(--dark, #b8c2ce);
+  --dim: var(--light, #536174) var(--dark, #99a6b6);
+  --focus: var(--light, #121a25) var(--dark, #fff);
   --accent: var(--text);
   --accent-ink: var(--text);
-  --accent-edge: light-dark(#687484, #778596);
-  --accent-bg: light-dark(#dfe5ec, #29313b);
-  --accent-hover: light-dark(#d4dce6, #343e4a);
-  --danger: light-dark(#a22132, #ff9498);
-  --danger-bg: light-dark(#fff0f1, #361d24);
-  --danger-edge: light-dark(#c14551, #b95d69);
-  --danger-fill: light-dark(#ab2534, #b12638);
+  --accent-edge: var(--light, #687484) var(--dark, #778596);
+  --accent-bg: var(--light, #dfe5ec) var(--dark, #29313b);
+  --accent-hover: var(--light, #d4dce6) var(--dark, #343e4a);
+  --danger: var(--light, #a22132) var(--dark, #ff9498);
+  --danger-bg: var(--light, #fff0f1) var(--dark, #361d24);
+  --danger-edge: var(--light, #c14551) var(--dark, #b95d69);
+  --danger-fill: var(--light, #ab2534) var(--dark, #b12638);
   --danger-hover: #961929;
-  --green: light-dark(#096446, #54dca9);
-  --green-bg: light-dark(#e1f6ec, #102d26);
-  --amber: light-dark(#854600, #ffc06a);
-  --amber-bg: light-dark(#fff3db, #34281b);
-  --blue: light-dark(#275d91, #92c7ff);
-  --blue-bg: light-dark(#e9f4ff, #182a3d);
+  --green: var(--light, #096446) var(--dark, #54dca9);
+  --green-bg: var(--light, #e1f6ec) var(--dark, #102d26);
+  --amber: var(--light, #854600) var(--dark, #ffc06a);
+  --amber-bg: var(--light, #fff3db) var(--dark, #34281b);
+  --blue: var(--light, #275d91) var(--dark, #92c7ff);
+  --blue-bg: var(--light, #e9f4ff) var(--dark, #182a3d);
+}
+:root {
   --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
   --heading: var(--sans);
   --mono: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
@@ -38,12 +42,13 @@
   --motion: 120ms ease-out;
   font: 13px/1.45 var(--sans);
   font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%; /* Que el iPhone no agrande el texto al girarlo. */
   background: var(--bg);
   color: var(--text);
 }
-:root:has(.theme-switch [value="light"]:checked) { color-scheme: light; }
+:root:has(.theme-switch [value="light"]:checked) { color-scheme: light; --light: initial; --dark: ; }
 @media (prefers-color-scheme: light) {
-  :root:has(.theme-switch [value="system"]:checked), :root:not(:has(.theme-switch)) { color-scheme: light; }
+  :root:has(.theme-switch [value="system"]:checked), :root:not(:has(.theme-switch)) { color-scheme: light; --light: initial; --dark: ; }
 }
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; }

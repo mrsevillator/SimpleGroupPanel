@@ -139,6 +139,7 @@ bench("DETALLES", async ({ open, part, recorded }) => {
     await escape(p);
     list = groups;
     await p.advance(16000);
+    await page.locator(line).waitFor();
 
     // Jugadores: con enlace si el grupo está en la lista y como texto si no.
     await p.tab("players");
@@ -279,6 +280,11 @@ bench("DETALLES", async ({ open, part, recorded }) => {
       await page.waitForSelector("#action-dialog[open]");
     };
     const field = '#action-form [name="groupName"]', send = "#action-submit";
+    // Cierra lo que esté abierto. Con una orden en marcha el panel no abre otro diálogo, así que antes espera a que diga cómo ha ido.
+    const leave = async () => {
+      await p.until(() => page.locator(send).evaluate((button) => button.hidden || !button.disabled));
+      for (const dialog of ["#action-dialog", "#detail"]) if (await page.locator(dialog).evaluate((d) => d.open)) await escape(p, dialog);
+    };
     await dissolve(fresh.id);
     const asked = await read(page, "#action-dialog");
     check(asked.includes("Se disolverá «" + NAMELESS + "», de Ana (2 miembros)."), "el diálogo de disolver dice «" + asked + "», y no se sabe cuál de los grupos sin nombre es");
@@ -295,12 +301,11 @@ bench("DETALLES", async ({ open, part, recorded }) => {
     if (!orders().length) {
       await page.fill(field, NAMELESS);
       await page.click(send);
-      await p.until(() => orders().length, 3000);
+      await p.until(() => orders().length);
       check(orders()[0]?.body?.confirm_name === TEMP, "al escribir lo que se enseña, se manda " + JSON.stringify(orders()[0]?.body ?? null));
     }
     await hidden(page, check, "orden de disolver enviada");
-    if (await page.locator("#action-dialog").evaluate((d) => d.open)) await escape(p, "#action-dialog");
-    if (await page.locator("#detail").evaluate((d) => d.open)) await escape(p);
+    await leave();
     // Un grupo con nombre, como siempre.
     await dissolve(wolves.id);
     check(await read(page, "#action-form small") === wolves.name, "un grupo con nombre pide escribir «" + await read(page, "#action-form small") + "»");
@@ -310,10 +315,9 @@ bench("DETALLES", async ({ open, part, recorded }) => {
     check(!sent(p, "/api/groups/" + wolves.id + "/dissolve").length, "«Grupo sin nombre» disuelve un grupo que tiene nombre");
     await page.fill(field, wolves.name);
     await page.click(send);
-    await p.until(() => sent(p, "/api/groups/" + wolves.id + "/dissolve").length, 3000);
+    await p.until(() => sent(p, "/api/groups/" + wolves.id + "/dissolve").length);
     check(sent(p, "/api/groups/" + wolves.id + "/dissolve")[0]?.body?.confirm_name === wolves.name, "un grupo con nombre ya no manda el suyo");
-    if (await page.locator("#action-dialog").evaluate((d) => d.open)) await escape(p, "#action-dialog");
-    if (await page.locator("#detail").evaluate((d) => d.open)) await escape(p);
+    await leave();
     // Una bandera cuyo grupo no está en la lista: la ficha sale de lo que trae el mapa.
     await p.tab("map");
     await page.waitForSelector(`#markers [data-marker="flag:${lost}"]`);
@@ -333,8 +337,7 @@ bench("DETALLES", async ({ open, part, recorded }) => {
     await page.waitForSelector("#action-dialog[open]");
     check((await read(page, "#action-dialog")).includes("de «" + NAMELESS + "»"), "el diálogo de sacar a un miembro dice «" + await read(page, "#action-dialog") + "»");
     await hidden(page, check, "diálogo de sacar a un miembro");
-    await escape(p, "#action-dialog");
-    if (await page.locator("#detail").evaluate((d) => d.open)) await escape(p);
+    await leave();
     // La ficha local de un personaje y la propia.
     await p.tab("players");
     await page.click(`#players-body [data-card="${ANA}"]`);
@@ -359,17 +362,21 @@ bench("DETALLES", async ({ open, part, recorded }) => {
   both("G10", async (check, screen, suffix) => {
     const servers = copy(recorded["GET /api/servers"].body);
     for (const s of servers.servers) s.status = "online";
-    const p = await openGroups(open, { ...screen, clock: true, answers: central(mixed, { "GET /api/servers": servers, [other + "state"]: ({ recorded: s }) => snapshot(s ?? copy(recorded[base + "state"].body)),
-      [other + "group-history"]: ({ url }) => ({ ...pageOf(mixed, url), server_id: "nexo-2" }), [other + "map"]: world(copy(recorded[base + "map"].body)), [other + "incidents"]: { incidents: [] } }) }), { page } = p;
+    let events = mixed;
+    const p = await openGroups(open, { ...screen, clock: true, answers: central([], { "GET /api/servers": servers, [base + "state"]: ({ recorded: s }) => ({ ...snapshot(s), group_history_rev: events.length }), [route]: ({ url }) => pageOf(events, url), [other + "state"]: ({ recorded: s }) => snapshot(s ?? copy(recorded[base + "state"].body)),
+      [other + "group-history"]: ({ url }) => ({ ...pageOf(events, url), server_id: "nexo-2" }), [other + "map"]: world(copy(recorded[base + "map"].body)), [other + "incidents"]: { incidents: [] } }) }), { page } = p;
     await page.locator(feed + " [data-event-id]").first().waitFor();
-    const everything = "5,4,3,2,1", rows = () => page.locator("#groups-body tr[data-group]").count();
+    const everything = "6,5,4,3,2,1", rows = () => page.locator("#groups-body tr[data-group]").count();
     check(await off(page), "sin ningún filtro, «Limpiar filtros» está encendido");
     await page.selectOption(kind, "members");
     check(await shown(page) === "5,3,1", "el tipo «Miembros» deja " + await shown(page));
     check(!await off(page), "con solo el tipo puesto, «Limpiar filtros» sigue apagado");
     await shoot(p, "G10-solo-el-tipo" + suffix, screen.touch ? clear : feed);
+    // Llega un cambio más: con los mismos datos el panel no repinta nada, y no se probaría que el filtro aguanta.
+    events = [...mixed, row(6, "joined", ana)];
     await p.advance(31000);
-    check(await value(page, kind) === "members" && !await off(page), "al refrescar los datos, «Limpiar filtros» se apaga o el tipo se pierde");
+    await page.locator(feed + ' [data-event-id="6"]').waitFor();
+    check(await value(page, kind) === "members" && await shown(page) === "6,5,3,1" && !await off(page), `al llegar un cambio nuevo, «Limpiar filtros» se apaga o el tipo se pierde: «${await value(page, kind)}» con ${await shown(page)}`);
     if (!await off(page)) {
       await press(page, screen.touch, clear);
       check(await value(page, kind) === "" && await shown(page) === everything, `«Limpiar filtros» no quita el tipo: sigue en «${await value(page, kind)}» con ${await shown(page)}`);

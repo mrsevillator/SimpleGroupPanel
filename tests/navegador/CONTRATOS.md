@@ -265,7 +265,8 @@ Amplía la parte 2. Todo se comprueba a 1440 y a 360 px de ancho.
   - **Todos los grupos sin nombre se leen igual**, y disolver no tiene vuelta atrás: el diálogo dice además de quién es. «Se disolverá «Grupo sin nombre», de Ana (2 miembros).» Si el líder no tiene nombre, su Steam64; si no hay líder,
     sin esa parte. Con un solo miembro, ahí y en la etiqueta de la bandera, se dice «1 miembro».
 - **G10. «Limpiar filtros» los limpia todos.** `#groups-clear` quita la búsqueda, el nivel y el tipo de cambio (`#groups-history .group-kind`), y deja el foco en el buscador. Se enciende en cuanto hay uno de los tres puesto, también si
-  el tipo es el único, y se apaga cuando no queda ninguno, también si se quita a mano. Al cambiar de servidor no queda ninguno puesto.
+  el tipo es el único, y se apaga cuando no queda ninguno, también si se quita a mano. Al cambiar de servidor no queda ninguno puesto; cuando solo llegan
+  datos nuevos, siguen como estaban.
   - El filtro de la ficha de un grupo (`#group-history .group-kind`) va por su cuenta: ni enciende ese botón ni se limpia con él.
   - Sin coincidencias, el historial dice «Ningún cambio coincide con la búsqueda.» si solo se ha buscado, y «Ningún cambio coincide con los filtros.» si hay un tipo elegido, con búsqueda o sin ella; en la ficha, igual. Si quedan
     páginas, sigue avisando de que solo ha mirado en lo cargado (P9).

@@ -300,7 +300,7 @@
         </table></div>
       </article>
       <article id="groups-history" class="card group-log" aria-labelledby="groups-history-title" hidden>
-        <div class="card-bar"><h2 id="groups-history-title" tabindex="-1"><span data-icon="clock"></span>Historial de grupos</h2><span class="meta" data-local-zone></span></div>
+        <div class="card-bar"><h2 id="groups-history-title" tabindex="-1"><span data-icon="clock"></span>Historial de grupos</h2><select class="group-kind" aria-label="Filtrar cambios"><option value="">Todos</option><option value="members">Miembros</option><option value="flag">Bandera</option></select><span class="meta" data-local-zone></span></div>
         <div class="group-events"></div>
         <div class="group-paging" role="status"></div>
       </article>
@@ -376,7 +376,7 @@
             <ol id="event-list" tabindex="0" aria-label="Eventos del servidor, más recientes primero" hidden></ol>
           </div>
           <div id="map-side-players" class="map-side-panel" role="tabpanel" aria-labelledby="map-side-tab-players" hidden>
-            <div class="map-player-search"><label class="search"><span data-icon="search"></span><span class="sr-only">Buscar jugador en el mapa</span><input id="map-player-query" type="search" placeholder="Buscar jugador" autocomplete="off" aria-describedby="map-players-hint"></label><label class="preset"><input id="map-players-online" type="checkbox" class="sr-only" aria-controls="map-player-list"><span>Solo en línea</span></label><span id="map-players-hint" class="sr-only">Intro localiza el primer jugador de la lista; Escape vacía la búsqueda.</span></div>
+            <div class="map-player-search"><label class="search"><span data-icon="search"></span><span class="sr-only">Buscar jugador o grupo en el mapa</span><input id="map-player-query" type="search" placeholder="Buscar jugador o grupo" autocomplete="off" aria-describedby="map-players-hint"></label><label class="preset"><input id="map-players-online" type="checkbox" class="sr-only" aria-controls="map-player-list"><span>Solo en línea</span></label><span id="map-players-hint" class="sr-only">Busca por jugador o grupo. Intro localiza el primer jugador de la lista; Escape vacía la búsqueda.</span></div>
             <p id="map-players-status" class="card-note" role="status">Cargando posiciones…</p>
             <ol id="map-player-list" aria-label="Jugadores con posición, en línea primero" hidden></ol>
           </div>
@@ -796,7 +796,7 @@
 <footer class="statusline">
   <button id="shortcuts" aria-haspopup="dialog" aria-controls="shortcut-dialog"><span data-icon="keyboard"></span>Atajos <kbd>?</kbd></button>
   <button id="quick-search" hidden><kbd>/</kbd>Buscar en el panel</button>
-  <span class="poll"><span data-icon="refresh"></span><span id="poll-label"></span></span>
+  <span class="poll"><span data-icon="refresh"></span><span id="poll-label">Actualización automática</span></span>
   <span class="clock"><span data-icon="clock"></span><span class="server-time-label"><span>Hora del </span>servidor</span><span id="clock" title="Hora del servidor">—</span></span>
 </footer>
 
@@ -1057,12 +1057,12 @@
 </dialog>
 
 <dialog id="detail" class="drawer" aria-labelledby="detail-title">
-  <div class="dialog-bar"><span id="detail-kind" class="meta"></span><button id="detail-close" class="icon-button" data-close aria-label="Cerrar ficha"><span data-icon="close"></span></button></div>
+  <div class="dialog-bar"><span id="detail-kind" class="meta"></span><button id="detail-back" type="button" class="button" hidden></button><button id="detail-close" class="icon-button" data-close aria-label="Cerrar ficha"><span data-icon="close"></span></button></div>
   <div id="player-menu" hidden></div>
   <div id="detail-body" class="dialog-pad">
     <div id="detail-overview"></div>
     <section id="group-history" class="group-log" aria-labelledby="group-history-title" hidden>
-      <h3 id="group-history-title" tabindex="-1"><span data-icon="clock"></span>Historial del grupo</h3>
+      <div class="group-log-heading"><h3 id="group-history-title" tabindex="-1"><span data-icon="clock"></span>Historial del grupo</h3><select class="group-kind" aria-label="Filtrar cambios"><option value="">Todos</option><option value="members">Miembros</option><option value="flag">Bandera</option></select></div>
       <div class="group-events"></div>
       <div class="group-paging" role="status"></div>
     </section>

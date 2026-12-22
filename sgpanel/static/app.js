@@ -60,13 +60,14 @@ function serverPath(resource, id = server?.id) {
   }
   return (id ? "/api/servers/" + encodeURIComponent(id) : "/api") + "/" + resource;
 }
-async function loadServers(me = state.me) {
+async function loadServers(me = state.me, signal) {
   let data;
-  try { data = await request("/api/servers"); }
+  try { data = await request("/api/servers", undefined, "GET", signal); }
   catch (error) {
     if (!state.me && error.status === 404) return; // Panel 1.x
     throw error;
   }
+  if (signal?.aborted) return;
   if (!Array.isArray(data.servers) || !data.servers.length) throw new Error("No hay servidores disponibles.");
   servers = data.servers;
   receivedAt = performance.now();
@@ -94,15 +95,16 @@ async function loadServers(me = state.me) {
   globalSearch.refresh();
   if (changed) refresh();
 }
-let pollingServers = false;
+let pollingServers;
 async function pollServers() {
-  if (pollingServers) return;
-  pollingServers = true;
-  try { await loadServers(); }
+  if (pollingServers && !pollingServers.signal.aborted) return;
+  const controller = pollingServers = new AbortController();
+  try { await loadServers(state.me, controller.signal); }
   catch (error) {
+    if (controller.signal.aborted) return;
     renderServers();
     notice($("#server-note"), "No se pudo actualizar la lista de servidores. " + error.message);
-  } finally { pollingServers = false; }
+  } finally { if (pollingServers === controller) pollingServers = null; }
 }
 function renderServerAge() {
   renderGameClock();
@@ -151,11 +153,13 @@ function selectServer(id, loadTasks = true) {
   if (!selected || server.id === id) return;
   globalSearch.close();
   const scopeChanged = server === panelBoard || selected === panelBoard;
-  serverVersion++;
+  cancelRefresh();
+  if (mapGroup) $("#map-player-query").value = "";
+  mapGroup = null;
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
-  for (const name of ["self", "map", "incidents", "bans", "ranking", "tasks", "lists"]) {
+  for (const name of ["self", "incidents", "bans", "ranking", "tasks", "lists"]) {
     viewRequests[name]++;
     $("#tab-" + name).removeAttribute("aria-busy");
   }
@@ -581,11 +585,24 @@ function reloadAccount(me) {
   else if (lastDenial && performance.now() - lastDenial.at < POLL_MS) sessionStorage.setItem("sgp-permission-message", lastDenial.message);
   location.reload();
 }
+function anySignal(...signals) {
+  if (AbortSignal.any) return AbortSignal.any(signals);
+  // Un iPhone con iOS 16 no lo tiene.
+  const controller = new AbortController();
+  for (const signal of signals) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
+}
 async function request(path, body, method = body === undefined ? "GET" : "POST", signal) {
   const options = { credentials: "same-origin", headers: { Accept: "application/json" }, signal };
-  if (method === "GET" && !signal) {
+  if (method === "GET") {
     const frequent = /^\/api\/(?:me|servers|(?:servers\/[^/]+\/)?(?:state|map))(?:\?|$)/.test(path);
-    options.signal = globalThis.AbortSignal?.timeout(frequent ? 20000 : 45000);
+    if (frequent || !signal) {
+      const timeout = globalThis.AbortSignal?.timeout(frequent ? 20000 : 45000);
+      options.signal = signal ? anySignal(signal, timeout) : timeout;
+    }
   }
   if (method !== "GET") {
     options.method = method;
@@ -598,6 +615,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
   let response;
   try { response = await fetch(path, options); }
   catch { throw networkError(); }
+  if (options.signal?.aborted) throw networkError();
   if (response.status === 401) {
     expiredSession();
     throw Object.assign(new Error("La sesión ha caducado."), { status: 401 });
@@ -612,6 +630,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
     if (response.ok && (options.signal?.aborted || error instanceof TypeError)) throw networkError();
     return null;
   });
+  if (options.signal?.aborted) throw networkError();
   const optionalProfile = method === "GET" && /^\/api\/servers\/[^/]+\/players\/\d+\/(?:cftools|identity)$/.test(path);
   const centralInventory = server && /^\/api\/servers\/[^/]+\/players\/\d+\/inventory(?:\/snapshot)?$/.test(path);
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
@@ -720,7 +739,10 @@ function age(seconds) {
   return duration(Math.floor(seconds / 60));
 }
 function position(coords) { return coords?.length ? coords.map(Math.round).join(", ") : "—"; }
-function whenJoined(ms) { return ms == null ? "—" : age(ms / 1000) + " desde el arranque"; }
+function flagPosition([x, height, z] = []) {
+  return Number.isFinite(x) && Number.isFinite(z) ? position(Number.isFinite(height) ? [x, z, height] : [x, z]) : "";
+}
+function whenJoined(ms) { return ms >= 1000 ? " · Alta: " + age(ms / 1000) + " desde el arranque" : ""; }
 function badge(label, tone = "") { return `<span class="badge ${tone}">${esc(label)}</span>`; }
 const unidentifiedHint = "No se puede abrir la ficha sin un Steam64 válido.";
 function connection(online) { return online == null ? badge("Sin confirmar", "warn") : online ? badge("En línea", "good") : badge("Desconectado"); }
@@ -1097,6 +1119,9 @@ function playerGroupLink(id, label, focus) {
 function groupMatches(needle, ...values) {
   return values.some((value) => searchText(value).includes(needle));
 }
+function groupMapButton(id, name) {
+  return id && allowedView("map") ? `<button type="button" class="button" data-map-group="${esc(id)}" data-group-name="${esc(name || id)}" data-focus="map-group:${esc(id)}">${icon("map")}Ver en el mapa</button>` : "";
+}
 function renderGroups() {
   const groups = state.data?.groups, needle = searchText($("#group-query").value).trim();
   let visible = 0;
@@ -1110,13 +1135,13 @@ function renderGroups() {
     visible++;
     const storage = groupStorage(g);
     return `<tr data-group="${esc(g.id)}">
-    <td>${groupLink(g.id, g.name, "group:" + g.id)}<span class="secondary">${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span>${match}</td>
+    <td>${groupLink(g.id, g.name, "group:" + g.id)}<span class="secondary">${g.leader_uid || g.leader_name ? '<span class="leader-label">Líder · </span>' : ""}${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span>${match}</td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
     <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
-    <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(position(g.flag_position))}</td></tr>`;
+    <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(flagPosition(g.flag_position || []) || "—")}</td></tr>`;
   }).join("");
-  put($("#groups-count"), groups ? number.format(visible) + " de " + number.format(groups.length) : "—");
+  put($("#groups-count"), groups ? (needle ? number.format(visible) + " de " : "") + number.format(groups.length) : "—");
   const groupState = state.data?.health.groups;
   const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
   const failed = (!groups && !!state.error) || unreadable;
@@ -1145,8 +1170,9 @@ function syncGroupHistory(node, id = "") {
   if (!log || log.id !== id || log.server !== server.id) {
     clearGroupHistory(node);
     log = node.groupLog = { node, server: server.id, id, items: [], before: null };
-    node.hidden = false;
+    node.querySelector(".group-kind").value = "";
   }
+  node.hidden = false;
   if (!state.data && log.signature !== undefined) return;
   const signature = JSON.stringify(id ? groupSignature(snapshotGroups.get(id)) ?? null : state.data.groups.map(groupSignature));
   if (signature === log.signature) return;
@@ -1240,7 +1266,11 @@ function groupChange(item, key) {
     }
     case "joined": return ["plus", player(item) + " entró en el grupo."];
     case "left": return ["minus", player(item) + " salió del grupo."];
-    case "leader": return ["user", player(item) + " es ahora líder del grupo en lugar de " + player(d.from, "previous") + "."];
+    case "leader": {
+      const previous = d.from?.steam64 || d.from?.name ? player(d.from, "previous") : "";
+      if (!item.steam64 && !item.name) return ["user", "El grupo se quedó sin líder." + (previous ? " Antes lo era " + previous + "." : "")];
+      return ["user", player(item) + " es ahora líder del grupo" + (previous ? " en lugar de " + previous : "") + "."];
+    }
     case "renamed": return ["rename", `El nombre cambió de «${esc(d.from)}» a «${esc(d.to)}».`];
     case "tier": return ["layers", `La bandera ${d.to > d.from ? "subió" : "bajó"} del nivel ${esc(d.from)} al ${esc(d.to)}.`];
     case "flag_raised": return ["raise", "Subieron la bandera. Caduca el " + cfTime(d.to) + "."];
@@ -1256,8 +1286,12 @@ function renderGroupEvents(log) {
   const { node, id, items } = log;
   const list = node.querySelector(".group-events");
   const needle = !id && searchText($("#group-query").value).trim();
+  const kind = node.querySelector(".group-kind").value;
+  const kinds = kind === "members" ? ["joined", "left", "leader"] :
+    kind === "flag" ? ["created", "dissolved", "tier", "flag_raised", "flag_lowered"] : null;
   const entries = [], initial = new Map();
   for (const item of items) {
+    if (kinds && !kinds.includes(item.kind)) continue;
     if (!id && item.kind === "first_seen") {
       if (!initial.has(item.at)) {
         initial.set(item.at, []);
@@ -1273,13 +1307,14 @@ function renderGroupEvents(log) {
     const item = batch[0], date = entryDate.format(timestamp(item.at));
     if (day !== date) {
       day = date;
-      html += `<h4 class="group-day">${esc(day)}</h4>`;
+      const heading = id ? "h4" : "h3";
+      html += `<${heading} class="group-day">${esc(day)}</${heading}>`;
     }
     const first = !id && item.kind === "first_seen";
     if (first) {
       const open = needle || $$("details[open]", list).some((el) => el.dataset.at === item.at);
       const found = needle ? " · " + batch.length + (batch.length === 1 ? " coincidencia" : " coincidencias") : "";
-      html += `<details data-at="${esc(item.at)}"${open ? " open" : ""}><summary data-focus="initial:${esc(item.at)}">Al iniciar el registro había ${entry.length} ${entry.length === 1 ? "grupo" : "grupos"}${found}${groupEventTime(item)}</summary>`;
+      html += `<details data-at="${esc(item.at)}"${open ? " open" : ""}><summary data-focus="initial:${esc(item.at)}">Al iniciar el registro había ${log.before != null ? "al menos " : ""}${entry.length} ${entry.length === 1 ? "grupo" : "grupos"}${found}${groupEventTime(item)}</summary>`;
     }
     for (const event of batch) {
       const key = node.id + ":" + event.id;
@@ -1290,7 +1325,8 @@ function renderGroupEvents(log) {
     }
     if (first) html += "</details>";
   }
-  put(list, html || (items.length ? '<p class="card-note">Ningún cambio coincide con la búsqueda en el historial cargado.</p>' : ""));
+  const empty = log.before != null ? "Solo se ha buscado en lo cargado. Pulsa «Ver más cambios» para buscar más atrás." : "";
+  put(list, html || (items.length ? '<p class="card-note">Ningún cambio coincide con la búsqueda. ' + empty + "</p>" : ""));
 }
 const incidentRules = {
   mod_read_only: "Mod en solo lectura", save_failed: "Fallo de guardado",
@@ -1443,7 +1479,7 @@ function incidentEvidence(item) {
   switch (item.rule) {
     case "group_online_limit": {
       const members = Array.isArray(e.members) ? e.members : [];
-      return facts([["Conectados", e.online], ["Máximo permitido", e.limit], ["Desde", e.since, false, localTime],
+      return groupMapButton(e.group_id, e.group_name) + facts([["Conectados", e.online], ["Máximo permitido", e.limit], ["Desde", e.since, false, localTime],
         ["Pico de conectados", e.peak], ["Umbral de tiempo", reading(e.minutes) + " min"], ["Comprobado", e.checked_at, false, localTime]]) +
         '<h4>Miembros conectados</h4><ul class="group-online">' + members.map((m) =>
           "<li>" + playerLink(m.steam64, m.name || m.steam64, "limit:" + item.id + ":" + m.steam64) + "</li>").join("") + "</ul>";
@@ -1719,23 +1755,31 @@ function storageDetail(group) {
 }
 function groupDetail(g) {
   const gate = server || state.data.admin_channel.alive ? "" : channelOff;
-  const members = g.members.map((m) => {
-    const leader = m.steam64 === g.leader_uid;
+  const isLeader = (m) => !!g.leader_uid && m.steam64 === g.leader_uid;
+  const ordered = [...g.members].sort((a, b) => Number(!!onlineOf(b)) - Number(!!onlineOf(a)) || isLeader(b) - isLeader(a));
+  const members = ordered.map((m) => {
+    const leader = isLeader(m);
     return `<li><span class="member-name">${playerLink(m.steam64, m.name || "Sin nombre", "member:" + m.steam64)}</span> ${connection(onlineOf(m))}
       <span class="secondary mono">${steamProfileLink(m.steam64 || "Steam64 desconocido", "member-steam:" + m.steam64)}</span>
-      <span class="secondary">${leader ? "Líder" : "Miembro"} · Alta: ${esc(whenJoined(m.join_uptime_ms))}</span>
+      <span class="secondary">${leader ? "Líder" : "Miembro"}${esc(whenJoined(m.join_uptime_ms))}</span>
       <div class="actions">${actionButton("ban", "Banear", m.steam64, rconGate(m.steam64))}
       ${actionButton("remove", "Sacar del grupo", m.steam64, gate || (!m.steam64 && "Steam64 desconocido"))}</div></li>`;
   }).join("");
-  return `<h2 id="detail-title">${esc(g.name)}</h2><p class="secondary mono">${esc(g.id)}</p>` +
-    facts([["Líder", g.leader_name || "", false, (name) => g.leader_uid ? playerLink(g.leader_uid, name, "group-leader:" + g.id) : esc(name || "Sin líder")],
-      ["Miembros", g.member_count], ["En línea", state.data.health.rcon.ok ? g.members_online : "Sin confirmar"],
-      ["Nivel", g.tier], ["Desplegables", g.deployed_count + " / " + (g.deploy_limit ?? "—")], ["Parcelas", g.garden_plot_count],
-      ["Vehículos protegidos", g.vehicles], ["Bandera (X, altura, Z)", position(g.flag_position), true]]) +
+  const deployed = g.deployed_count == null ? null : g.deployed_count + (g.deploy_limit == null ? "" : " / " + g.deploy_limit);
+  const fields = [
+    ["En línea", onlineListKnown() ? g.members_online : "Sin confirmar"],
+    ["Líder", g.leader_name || g.leader_uid, false, (name) => playerLink(g.leader_uid, name, "group-leader:" + g.id)],
+    ["Nivel", g.tier], ["Caduca la bandera", g.flag_expires_at || null, false, localTime],
+    ["Miembros", g.member_count], ["Desplegables", deployed], ["Parcelas", g.garden_plot_count],
+    ["Vehículos protegidos", g.vehicles], ["Bandera (X, Z, altura)", flagPosition(g.flag_position || []), true],
+  ];
+  return `<h2 id="detail-title">${esc(g.name || g.id)}</h2>` + groupMapButton(g.id, g.name) +
+    facts(fields.filter(([, value]) => value != null && value !== "" && value !== "—")) +
     (server ? "" : '<section class="group-storage" aria-labelledby="storage-title">' + storageDetail(g) + "</section>") +
     `<div class="group-members-heading"><h3>Miembros del grupo</h3>${server && allowedView("groups") ? '<button type="button" class="button" id="jump-group-history">' + icon("clock") + 'Ver historial</button>' : ""}</div><ul class="member-list">${members || '<li class="muted">Sin miembros.</li>'}</ul>
       ${!server && has("groups.manage") ? '<h3>Administración del grupo</h3><div class="actions">' + actionButton("dissolve", "Disolver grupo", g.id, gate) + "</div>" : ""}
-      ${has("groups.manage") && gate ? '<p class="secondary">' + esc(gate) + "</p>" : ""}`;
+      ${has("groups.manage") && gate ? '<p class="secondary">' + esc(gate) + "</p>" : ""}
+      <p class="secondary mono group-id">${esc(g.id)}</p>`;
 }
 const unavailable = "No disponible";
 const validSteam = (steam) => typeof steam === "string" && /^7656119\d{10}$/.test(steam);
@@ -2387,7 +2431,6 @@ function editTeamNotes(opener, { steam64, notes }) {
   showDialog(dialog, opener);
 }
 function positionLabel(player) {
-  if (!Object.hasOwn(player, "live_position")) return "Posición del evento";
   return player.live_position ? "Posición · En vivo" : "Posición del último evento";
 }
 function positionText(player) {
@@ -2550,7 +2593,17 @@ function renderDetail() {
   const selected = state.selected;
   if (!selected) return;
   const { kind, id } = selected;
-  if (kind !== "group") clearGroupHistory($("#group-history"));
+  if (kind === "group" && state.health?.groups?.status === "absent") {
+    $("#detail").close();
+    return;
+  }
+  const back = $("#detail-back");
+  back.hidden = !selected.back;
+  if (selected.back && back.textContent !== "Volver a " + selected.back.name) back.textContent = "Volver a " + selected.back.name;
+  if (kind !== "group") {
+    if (selected.back?.kind === "group") $("#group-history").hidden = true;
+    else clearGroupHistory($("#group-history"));
+  }
   const centralPlayer = server && kind === "player" && canOpenCard(id);
   const card = centralPlayer ? snapshotPlayers.get(id) : selected.card;
   $("#detail-kind").textContent = kind === "group" ? "Ficha de grupo" : server ? "Ficha de jugador" : "Ficha de personaje";
@@ -2594,12 +2647,12 @@ function renderDetail() {
       if (g) selected.name = g.name || g.id;
       syncGroupHistory($("#group-history"), id);
       if (!g && server && selected.name && state.data && !["missing", "unreadable"].includes(state.health?.groups?.status)) {
-        put($("#detail-overview"), `<h2 id="detail-title">${esc(selected.name)}</h2><p class="secondary mono">${esc(id)}</p>${badge("Grupo disuelto")}`);
+        put($("#detail-overview"), `<h2 id="detail-title">${esc(selected.name)}</h2>${badge("Grupo disuelto")}<p class="secondary mono group-id">${esc(id)}</p>`);
         return;
       }
     }
     const fallback = kind === "group" ? "Grupo no disponible" : server ? "Jugador no disponible en la última foto." : selected.error || "Cargando personaje…";
-    put($("#detail-overview"), g ? groupDetail(g) : flag ? '<h2 id="detail-title">' + esc(flag.name) + "</h2>" + facts([["Nivel", flag.tier], ["Miembros", flag.members], ["Bandera", "X " + flag.x + " · Z " + flag.z]]) : '<h2 id="detail-title" role="status">' + esc(fallback) + "</h2>");
+    put($("#detail-overview"), g ? groupDetail(g) : flag ? '<h2 id="detail-title">' + esc(flag.name) + "</h2>" + groupMapButton(id, flag.name) + facts([["Nivel", flag.tier], ["Miembros", flag.members], ["Bandera", "X " + flag.x + " · Z " + flag.z]]) : '<h2 id="detail-title" role="status">' + esc(fallback) + "</h2>");
     return;
   }
   put($("#detail-overview"), characterOverview(card));
@@ -2647,7 +2700,23 @@ function selectOwnCard() {
   state.selected = { kind: "self", id: state.me.steam64 };
   renderDetail();
 }
+function previousDetail(opener) {
+  const { kind, id, entry, name, back } = state.selected;
+  return { kind, id, entry, name: $("#detail-title")?.textContent || name || id, back,
+    focus: opener?.dataset.focus, scroll: $("#detail").scrollTop };
+}
+function goBackDetail() {
+  const previous = state.selected?.back;
+  if (!previous) return;
+  state.selected = previous;
+  renderDetail();
+  $("#detail").scrollTop = previous.scroll;
+  const target = previous.focus && $("#detail [data-focus=" + CSS.escape(previous.focus) + "]");
+  (target || $("#detail-close")).focus({ preventScroll: true });
+  if (previous.kind === "player") loadCard(previous);
+}
 function openDetail(kind, id, opener, returnFocus = opener) {
+  if (kind === "group" && state.health?.groups?.status === "absent") return;
   const entry = opener?.closest("#event-list li, #events-body tr")?.eventEntry;
   if (kind === "player" && !canOpenCard(id)) {
     toast(!validSteam(id) ? unidentifiedHint : permissionMessage());
@@ -2659,7 +2728,8 @@ function openDetail(kind, id, opener, returnFocus = opener) {
   let name = opener?.matches("[data-card], [data-group-card]") ? opener.textContent : opener?.item?.name;
   if (kind === "group" && opener === $("#incident-profile") && inbox.detail) name = incidentEntity(inbox.detail).name;
   if (opener?.matches("mark > [data-card]")) name = name.replace(/^@/, "");
-  state.selected = { kind, id, entry, name };
+  const back = switching && state.selected ? previousDetail(opener) : null;
+  state.selected = { kind, id, entry, name, back };
   renderDetail();
   showDialog($("#detail"), returnFocus);
   if (switching) $("#detail-close").focus({ preventScroll: true });
@@ -3312,7 +3382,7 @@ function mountLoadout(node, steam, initial) {
     if (post) { view.expired = false; button.disabled = true; message("Pidiendo foto…"); }
     try {
       const result = initial ?? await request(post ? path + "/snapshot" : path, post ? {} : undefined, post ? "POST" : "GET",
-        AbortSignal.any([signal, controller.signal]));
+        anySignal(signal, controller.signal));
       initial = null;
       if (signal.aborted || controller.signal.aborted) return;
       if (post) { waitForPhoto(); return; }
@@ -4234,6 +4304,7 @@ const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
 let mapFrame = 0, mapError = null, activeTip = null;
 let eventPin = null, pendingEventPin = null;
+let mapGroup = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
   hit: ["Golpes", "Golpe", "warn"], build: ["Construcción", "Construcción", "build"], item: ["Objetos", "Objeto"],
@@ -4432,9 +4503,16 @@ function playerStatus(p) {
   return p.online == null ? "Sin confirmar" : p.online ? "En línea" : "Desconectado";
 }
 const mapPlayerRows = new Map();
+function mapGroupId(player) {
+  return player.group_id || snapshotPlayers.get(player.steam64)?.group_id;
+}
+function mapGroupName(player) {
+  const id = mapGroupId(player);
+  return snapshotGroups.get(id)?.name || player.group_name || markers.get("flag:" + id)?.item.name;
+}
 function renderMapPlayers() {
   const list = $("#map-player-list"), players = state.map?.players || [];
-  const query = $("#map-player-query").value.trim().toLowerCase(), onlineOnly = $("#map-players-online").checked;
+  const query = searchText($("#map-player-query").value).trim(), onlineOnly = $("#map-players-online").checked;
   const online = players.filter((p) => p.online).length;
   const count = $("#map-players-count");
   count.textContent = state.map ? `${number.format(online)}/${number.format(players.length)}` : "—";
@@ -4443,7 +4521,7 @@ function renderMapPlayers() {
   if ($("#map-side-players").hidden) return;
   const rank = (p) => (p.online ? 0 : p.online == null ? 1 : 2);
   const shown = players.filter((p) => (!onlineOnly || p.online) &&
-      (!query || (p.name || "").toLowerCase().includes(query) || String(p.uid ?? "").toLowerCase().includes(query)))
+      (mapGroup ? mapGroupId(p) === mapGroup.id : !query || groupMatches(query, p.name, p.uid, mapGroupName(p))))
     .sort((a, b) => rank(a) - rank(b) || (a.name || "").localeCompare(b.name || "", "es") || String(a.uid ?? "").localeCompare(String(b.uid ?? "")));
   const seen = new Set();
   const rows = shown.map((p) => {
@@ -4479,15 +4557,52 @@ function renderMapPlayers() {
     !rows.length ? "Ningún jugador coincide con la búsqueda." :
     query || onlineOnly ? `${number.format(rows.length)} de ${number.format(players.length)} jugadores` : "");
 }
+function showMapLayer(layer) {
+  if (layers[layer]) return;
+  layers[layer] = true;
+  const input = $(`#map-layers input[data-layer="${layer}"]`);
+  if (input) input.checked = true;
+}
+function showMapGroup(button) {
+  if (!allowedView("map")) return;
+  const id = button.dataset.mapGroup;
+  for (const dialog of [$("#detail"), $("#incident-detail")]) {
+    if (!dialog.open) continue;
+    dialog.opener = $("#map-stage");
+    dialog.close();
+  }
+  exitHistory(false);
+  clearEventPin();
+  mapGroup = { id, pending: true };
+  $("#map-player-query").value = snapshotGroups.get(id)?.name || button.dataset.groupName;
+  $("#map-players-online").checked = false;
+  switchTab("map");
+  switchMapSide($("#map-side-tab-players"));
+  $("#map-stage").focus({ preventScroll: true });
+}
+function fitMapGroup() {
+  const { id } = mapGroup;
+  mapGroup.pending = false;
+  const points = state.map.players.filter((p) => mapGroupId(p) === id && Number.isFinite(p.x) && Number.isFinite(p.z));
+  for (const p of points) showMapLayer(playerLayer(p));
+  if (!points.length) {
+    const flag = state.map.flags.find((f) => f.group_id === id);
+    if (!flag) return fitMap();
+    showMapLayer("flags");
+    hiddenTiers.delete(flag.tier);
+    points.push(flag);
+  }
+  const xs = points.map((p) => p.x), zs = points.map((p) => p.z);
+  const x = Math.min(...xs), z = Math.min(...zs);
+  const width = Math.max(...xs) - x, height = Math.max(...zs) - z;
+  const view = mapView(), pivot = { x: view.w / 2, y: view.h / 2 };
+  const scale = Math.min((view.w - 96) / Math.max(1, width), (view.h - 96) / Math.max(1, height));
+  // Con puntos casi coincidentes conservamos el contexto de la zona, como al localizar a un jugador.
+  placeMap(view, { x: x + width / 2, z: z + height / 2 }, pivot, Math.min(6, camera.zoom * scale / view.scale));
+}
 function locatePlayer(row) {
   const p = row.player, key = row.dataset.marker;
-  // La capa del jugador puede estar apagada: se enciende para que se vea su marcador bajo el alfiler.
-  const layer = playerLayer(p);
-  if (!layers[layer]) {
-    layers[layer] = true;
-    const input = $(`#map-layers input[data-layer="${layer}"]`);
-    if (input) input.checked = true;
-  }
+  showMapLayer(playerLayer(p));
   const { label, name, text } = playerPinText(p);
   locateEvent({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
 }
@@ -4510,7 +4625,7 @@ function switchMapSide(tab) {
 function setupMapPlayers() {
   bindTabs($$("#map-side-tabs [role=tab]"), switchMapSide);
   const query = $("#map-player-query");
-  query.addEventListener("input", renderMapPlayers);
+  query.addEventListener("input", () => { mapGroup = null; renderMapPlayers(); });
   $("#map-players-online").addEventListener("change", renderMapPlayers);
   query.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -4520,6 +4635,7 @@ function setupMapPlayers() {
       event.preventDefault();
       event.stopPropagation();
       query.value = "";
+      mapGroup = null;
       renderMapPlayers();
     }
   });
@@ -5761,6 +5877,7 @@ function syncMarkers(data) {
     if (!node) {
       node = document.createElement("button");
       node.type = "button";
+      node.hidden = true; // Hasta el primer dibujo todavía no tiene coordenadas en pantalla.
       node.dataset.marker = key;
       node.dataset.focus = "map:" + key;
       node.dataset.id = id;
@@ -5800,9 +5917,10 @@ function updateMap(data, error, retryImage) {
     notice($("#map-status"), mapMessage());
     return;
   }
+  const text = data && JSON.stringify(data);
   if (data) {
     mapAt = performance.now();
-    if (!pendingEventPin && JSON.stringify(data) === JSON.stringify(state.map)) {
+    if (!pendingEventPin && !mapGroup?.pending && text === mapText) {
       if (state.tab === "map") prepareImage(data.has_image, retryImage);
       if (recovering) scheduleMap();
       return;
@@ -5811,6 +5929,7 @@ function updateMap(data, error, retryImage) {
   if (Boolean(data) !== Boolean(state.map)) {
     for (const button of $$("#event-list .event-locate")) button.disabled = !data;
   }
+  mapText = text;
   state.map = data;
   $("#world-size").textContent = data ? "Mundo de " + number.format(data.world_size / 1000) + " km por lado" : "";
   if (data) {
@@ -5823,6 +5942,7 @@ function updateMap(data, error, retryImage) {
       locateEvent(pendingEventPin);
       pendingEventPin = null;
     }
+    if (mapGroup?.pending && state.tab === "map" && !playerHistory) fitMapGroup();
     syncMarkers(data);
     if (state.tab === "map") prepareImage(data.has_image, retryImage);
   } else {
@@ -5925,6 +6045,22 @@ function stagePoint(event) {
   const bounds = $("#map-stage").getBoundingClientRect();
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
 }
+function nearestMapButton(stage, event) {
+  const { clientX: x, clientY: y } = event;
+  const hit = document.elementFromPoint(x, y)?.closest("button");
+  let best = stage.contains(hit) ? hit : null, radius = 22;
+  // Medimos solo al soltar, también cuando se han separado dos marcas superpuestas.
+  for (const button of $$("button", stage)) {
+    const box = button.getBoundingClientRect();
+    if (!box.width || !box.height) continue;
+    const distance = Math.hypot(box.left + box.width / 2 - x, box.top + box.height / 2 - y);
+    if (distance < radius || (distance === radius && (!best || button === hit))) {
+      best = button;
+      radius = distance;
+    }
+  }
+  return best;
+}
 function setupMapGestures(stage) {
   const pointers = new Map();
   let start, moved, tapTarget;
@@ -5984,7 +6120,10 @@ function setupMapGestures(stage) {
     else {
       stage.classList.remove("map-dragging");
       // Tras un arrastre Chromium a veces omite el clic del toque siguiente, incluso sin movimiento.
-      if (state.map && event.type === "pointerup" && !moved && tapTarget?.isConnected) tapTarget.click();
+      if (state.map && event.type === "pointerup" && !moved) {
+        if (event.pointerType === "touch") tapTarget = nearestMapButton(stage, event);
+        if (tapTarget?.isConnected) tapTarget.click();
+      }
       tapTarget = null;
     }
   }
@@ -6044,6 +6183,8 @@ function setupMap() {
     container.addEventListener(type, (event) => {
       const marker = event.target.closest("[data-marker]");
       if (!marker || event.pointerType === "touch" || marker.contains(event.relatedTarget)) return;
+      if (type === "focusin" && !marker.matches(":focus-visible")) return;
+      if ((type === "focusout" || type === "pointerout") && activeTip !== marker.dataset.marker) return;
       activeTip = type === "pointerover" || type === "focusin" ? marker.dataset.marker : null;
       displayTip();
     });
@@ -6051,6 +6192,8 @@ function setupMap() {
   container.addEventListener("click", (event) => {
     const node = event.target.closest("[data-marker]");
     if (!node) return;
+    activeTip = null;
+    displayTip();
     if (node.layer === "flags") openDetail("group", node.dataset.id, node);
     else if (canSeeHistory(node.item.steam64)) openPlayerMenu(node);
     else if (canOpenCard(node.item.steam64)) openDetail("player", node.item.steam64, node);
@@ -7366,6 +7509,13 @@ async function loadEntries(list, sequence, signal) {
 }
 
 const viewRequests = { self: 0, audit: 0, map: 0, bans: 0, incidents: 0, access: 0, sessions: 0, ranking: 0, tasks: 0, lists: 0 };
+let mapController, mapPendingAt;
+function cancelMapRead() {
+  viewRequests.map++;
+  mapController?.abort();
+  mapController = mapPendingAt = null;
+  $("#tab-map").removeAttribute("aria-busy");
+}
 async function loadView(name, force = false) {
   if (!allowedView(name)) return;
   if (name === "social") return window.Social?.load(force);
@@ -7393,9 +7543,20 @@ async function loadView(name, force = false) {
     poll.nextRead = performance.now() + CF_POLL_MS;
     poll.controller = new AbortController();
   }
+  // Con mala cobertura el mapa tarda más que la foto siguiente: hasta los 10 s no se da por colgado.
+  if (name === "map" && mapController && performance.now() - mapController.at < 10000) return;
   const sequence = ++viewRequests[name];
   panel.setAttribute("aria-busy", "true");
-  if (name === "map") loadServerEvents(sequence);
+  if (name === "map") {
+    mapController?.abort();
+    mapController = new AbortController();
+    mapController.at = performance.now();
+    mapPendingAt ??= performance.now();
+    loadServerEvents(sequence);
+    // Deja que fetch procese la cancelación antes de lanzar la siguiente lectura.
+    await Promise.resolve();
+    if (sequence !== viewRequests.map) return;
+  }
   try {
     if (name === "tasks") return await taskBoard.load(sequence);
     if (name === "ranking") return await loadRanking(sequence, poll.controller.signal);
@@ -7412,7 +7573,7 @@ async function loadView(name, force = false) {
       $("#bans-status").className = "notice";
       notice($("#bans-status"), "Consultando los bans al agente…");
     }
-    let data = await request(path);
+    let data = await request(path, undefined, "GET", name === "map" ? mapController.signal : undefined);
     if (sequence !== viewRequests[name]) return;
     if (name === "self") renderOwnSnapshot(data);
     if (name === "access") renderAccess(data.users);
@@ -7469,13 +7630,14 @@ async function loadView(name, force = false) {
     }
   } finally {
     if (sequence === viewRequests[name]) {
+      if (name === "map") mapController = mapPendingAt = null;
       panel.removeAttribute("aria-busy");
       if (name === "tasks") globalSearch.refresh();
       if (poll?.dirty && state.tab === name) loadView(name);
     }
   }
 }
-let stateAt = 0, mapAt = 0, serverVersion = 0, refreshTimer;
+let stateAt = 0, mapAt = 0, stateText, mapText, refreshTimer;
 function canKeep(error, at) {
   return (!error.status || error.status >= 500) && performance.now() - at < STALE_MS;
 }
@@ -7509,58 +7671,75 @@ function updateStaleData() {
     }
     renderStateError();
   }
+  // Las sustituciones cada 15 s tampoco pueden prorrogar datos sin respuesta.
+  if (!mapError && mapPendingAt != null && performance.now() - mapPendingAt >= 20000) {
+    updateMap(null, new Error("El panel tardó demasiado en responder."), false);
+  }
   if (mapError && state.map) {
     if (canKeep(mapError, mapAt)) notice($("#map-status"), mapMessage());
     else updateMap(null, mapError, false);
   }
 }
-let refreshing = false, refreshAgain = false, retryBackground = false;
+let refreshController, refreshAgain = false;
+function cancelRefresh() {
+  refreshController?.abort();
+  cancelMapRead();
+  if (pollingServers) {
+    pollingServers.abort();
+    pollServers();
+  }
+}
 async function refresh(retryImage = false) {
-  retryBackground ||= retryImage;
-  if (refreshing) { refreshAgain = true; return; }
+  if (retryImage) cancelRefresh();
+  if (refreshController && !refreshController.signal.aborted) { refreshAgain = true; return; }
+  const controller = refreshController = new AbortController();
+  const { signal } = controller;
   const zone = zoneLabel();
   for (const node of $$("[data-local-zone]")) if (node.textContent !== zone) node.textContent = zone;
-  refreshing = true;
   $("#refresh").setAttribute("aria-busy", "true");
   try {
     do {
       refreshAgain = false;
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(refresh, POLL_MS);
-      const retryMissingImage = retryBackground;
-      retryBackground = false;
-      const version = serverVersion, previous = state.data;
+      const retryMissingImage = retryImage;
+      retryImage = false;
+      const previous = state.data;
       try {
-        const me = await request("/api/me");
-        if (version !== serverVersion) continue;
+        const me = await request("/api/me", undefined, "GET", signal);
+        if (signal.aborted) return;
         if (state.me && accountAccess(me) !== accountAccess(state.me)) {
           // Descarta también las fichas y los diálogos abiertos con los permisos anteriores.
           reloadAccount(me);
           return;
         }
         if (!state.me) {
-          await loadServers(me);
+          await loadServers(me, signal);
+          if (signal.aborted) return;
           configureAccount(me);
         } else {
           state.me = me;
           renderAccountIdentity(me);
         }
+        if (state.tab === "map") loadView("map", retryMissingImage);
         if (server === panelBoard || server?.status === "unknown") {
           state.data = state.health = null;
         } else {
-          const snapshot = await request(serverPath("state"));
-          if (version !== serverVersion) continue;
+          const snapshot = await request(serverPath("state"), undefined, "GET", signal);
+          if (signal.aborted) return;
           const fullState = !Object.hasOwn(snapshot, "me");
           if (fullState !== has("players.view")) { reloadAccount(); return; }
           stateAt = performance.now();
-          if (!fullState || JSON.stringify(snapshot) !== JSON.stringify(state.data)) {
+          const text = fullState && JSON.stringify(snapshot);
+          if (!state.data || text !== stateText) {
+            stateText = text;
             state.data = fullState ? snapshot : null;
             state.health = snapshot.health;
           }
         }
         state.error = "";
       } catch (error) {
-        if (version !== serverVersion) continue;
+        if (signal.aborted) return;
         if (!canKeep(error, stateAt)) state.data = state.health = null;
         state.error = error.message;
       }
@@ -7577,21 +7756,30 @@ async function refresh(retryImage = false) {
       else renderDetail();
       loadServerBans();
       if (!server) await refreshInventoryOrders();
-      // Tareas tiene su propio intervalo de 20 s.
-      const loading = state.tab === "tasks" && !retryMissingImage ? null : loadView(state.tab, retryMissingImage);
-      if (!server || !["bans", "ranking", "lists", "events"].includes(state.tab)) await loading;
-      if (!server) await loadCard(state.selected);
-      if ($("#my-sessions-dialog").open) await loadMySessions();
-      if (altView && !$("#alt-controls").disabled) await loadAltList(altView);
-    } while (refreshAgain);
+      if (signal.aborted) return;
+      // El mapa ya se pidió en paralelo con la foto. Tareas tiene su propio intervalo de 20 s.
+      if (state.tab !== "map" && (state.tab !== "tasks" || retryMissingImage)) {
+        const loading = loadView(state.tab, retryMissingImage);
+        if (!server || !["bans", "ranking", "lists", "events"].includes(state.tab)) await loading;
+      }
+      if (!signal.aborted && !server) await loadCard(state.selected);
+      if (!signal.aborted && $("#my-sessions-dialog").open) await loadMySessions();
+      if (!signal.aborted && altView && !$("#alt-controls").disabled) await loadAltList(altView);
+    } while (!signal.aborted && refreshAgain);
   } finally {
-    refreshing = false;
-    $("#refresh").removeAttribute("aria-busy");
+    if (refreshController === controller) {
+      refreshController = null;
+      $("#refresh").removeAttribute("aria-busy");
+    }
   }
 }
 function switchTab(name, load = true) {
   if (!allowedView(name)) return;
   if (name !== "map") {
+    if (state.tab === "map") {
+      cancelMapRead();
+      if (mapGroup) mapGroup.pending = false;
+    }
     closePlayerMenu();
     exitHistory(false);
   }
@@ -7616,8 +7804,6 @@ function switchTab(name, load = true) {
   renderDirectory();
   taskBoard.schedule();
   syncEventLink();
-  const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : name === "tasks" ? TASK_POLL_MS : POLL_MS;
-  $("#poll-label").textContent = "Cada " + age(interval / 1000);
   renderServerNote();
   if (allowedView("players")) renderHealth();
   // Al cambiar de ámbito la vista anterior puede haber perdido su botón.
@@ -7933,7 +8119,6 @@ function setupConsole() {
     showPreferences();
     try { localStorage.setItem("sgp-shortcuts", enabled.checked ? "on" : "off"); } catch { /* Solo esta página. */ }
   });
-  $("#poll-label").textContent = "Cada " + age(POLL_MS / 1000);
   $("#inspect-health").addEventListener("click", (event) => showDialog($("#health-dialog"), event.currentTarget));
   $("#shortcuts").addEventListener("click", (event) => showDialog($("#shortcut-dialog"), event.currentTarget));
   $("#quick-search").addEventListener("click", globalSearch.open);
@@ -8151,6 +8336,9 @@ function setup() {
     filterGroups();
   });
   for (const node of $$(".group-log")) {
+    node.querySelector(".group-kind").addEventListener("change", () => {
+      if (node.groupLog) renderGroupEvents(node.groupLog);
+    });
     node.querySelector(".group-paging").addEventListener("click", (event) => {
       const log = node.groupLog;
       if (log && event.target.closest("button")) loadGroupHistory(log, log.error ? log.error.before : log.before);
@@ -8168,6 +8356,7 @@ function setup() {
     const button = event.target.closest("[data-unban]");
     if (button) unban(button.dataset.unban, button);
   });
+  $("#detail-back").addEventListener("click", goBackDetail);
   $("#detail-body").addEventListener("click", (event) => {
     if (event.target.closest("#jump-group-history")) {
       const heading = $("#group-history-title");
@@ -8182,6 +8371,8 @@ function setup() {
     openIncident(item, link);
   });
   document.addEventListener("click", (event) => {
+    const mapButton = event.target.closest("button[data-map-group]");
+    if (mapButton) { showMapGroup(mapButton); return; }
     if (event.target.closest("[data-ranking]")) {
       if ($("#detail").open) {
         $("#detail").opener = $("#ranking-stat");
@@ -8224,6 +8415,7 @@ function setup() {
       if (dialog.open) return; // Un cierre anterior puede llegar después de reabrir la ficha.
       if (dialog === $("#detail")) {
         if (server) clearProfiles(dialog);
+        $("#detail-back").hidden = true;
         clearGroupHistory($("#group-history"));
         state.selected = null;
         put($("#detail-overview"), "");

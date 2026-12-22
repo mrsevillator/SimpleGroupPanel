@@ -1,0 +1,14 @@
+{
+  "name": "sgpanel-pruebas-de-navegador",
+  "private": true,
+  "description": "Pruebas de navegador del panel. Solo hacen falta para desarrollar: el panel no usa Node.",
+  "scripts": {
+    "puerta": "node puerta.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

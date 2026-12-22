@@ -1,0 +1,25 @@
+{
+  "world_size": 12800,
+  "tiers": [
+    {
+      "id": "tier1",
+      "label": "Tier 1",
+      "color": "#22c55e"
+    },
+    {
+      "id": "tier2",
+      "label": "Tier 2",
+      "color": "#3b82f6"
+    },
+    {
+      "id": "tier3",
+      "label": "Tier 3",
+      "color": "#facc15"
+    },
+    {
+      "id": "tier4",
+      "label": "Tier 4",
+      "color": "#ef4444"
+    }
+  ]
+}

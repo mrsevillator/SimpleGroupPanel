@@ -126,14 +126,19 @@ MAPS = Path(__file__).resolve().parents[1] / "maps"
 
 
 def test_every_bundled_catalog_loads_and_says_whose_it_is():
+    expected = {
+        "chernarus-loot": (15360, ("BOHEMIA INTERACTIVE", "ADPL-SA")),
+        "namalsk-loot": (12800, ("SumrakDZN", "Namalsk Server project")),
+    }
     manifests = sorted(MAPS.glob("*/" + loottiers.MANIFEST))
-    assert [item.parent.name for item in manifests] == ["chernarus-loot"]
+    assert {item.parent.name for item in manifests} == expected.keys()
     for manifest in manifests:
+        world_size, attribution = expected[manifest.parent.name]
         catalog = loottiers.load(manifest)
-        assert catalog.world_size == 15360
+        assert catalog.world_size == world_size
         assert sorted(path.stem for path in manifest.parent.glob("*.png")) == sorted(tier.id for tier in catalog.tiers)
         notice = (manifest.parent / "NOTICE.md").read_text(encoding="utf-8")
-        assert "BOHEMIA INTERACTIVE" in notice and "ADPL-SA" in notice
+        assert all(text in notice for text in attribution)
 
 
 def test_bundled_images_carry_nothing_but_pixels():

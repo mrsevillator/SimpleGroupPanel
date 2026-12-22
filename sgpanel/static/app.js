@@ -164,7 +164,7 @@ function selectServer(id, loadTasks = true) {
     $("#tab-" + name).removeAttribute("aria-busy");
   }
   state.data = state.health = state.bans = state.bansRcon = state.selected = null;
-  $("#group-query").value = "";
+  $("#group-query").value = $("#groups-tier").value = "";
   clearGroupHistory($("#groups-history"));
   clearGroupHistory($("#group-history"));
   clearProfiles(document);
@@ -1124,30 +1124,44 @@ function groupMatches(needle, ...values) {
 function groupMapButton(id, name) {
   return id && allowedView("map") ? `<button type="button" class="button" data-map-group="${esc(id)}" data-group-name="${esc(name || id)}" data-focus="map-group:${esc(id)}">${icon("map")}Ver en el mapa</button>` : "";
 }
-function renderGroups() {
-  const groups = state.data?.groups, needle = searchText($("#group-query").value).trim();
+function renderGroupRows() {
+  const groups = state.data?.groups, query = $("#group-query").value, tier = $("#groups-tier").value;
+  const needle = searchText(query).trim(), onlineKnown = onlineListKnown();
   let visible = 0;
+  $("#groups-clear").disabled = !query && !tier;
   const rows = groups?.map((g) => {
+    if (tier && String(g.tier) !== tier) return "";
     let match = "";
     if (needle && !groupMatches(needle, g.name, g.id)) {
       const members = g.members.filter((m) => groupMatches(needle, m.name, m.steam64));
-      if (!members.length) return "";
-      match = '<span class="group-match">Coincide con ' + members.map((m) => esc(m.name || m.steam64)).join(", ") + "</span>";
+      // El líder ya se lee en la fila, y puede no figurar entre los miembros.
+      if (!members.length && !groupMatches(needle, g.leader_name, g.leader_uid)) return "";
+      if (members.length) match = '<span class="group-match">Coincide con ' + members.map((m) => esc(m.name || m.steam64)).join(", ") + "</span>";
     }
     visible++;
     const storage = groupStorage(g);
     return `<tr data-group="${esc(g.id)}">
     <td>${groupLink(g.id, g.name, "group:" + g.id)}<span class="secondary">${g.leader_uid || g.leader_name ? '<span class="leader-label">Líder · </span>' : ""}${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span>${match}</td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
-    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
+    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineKnown ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
     <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(flagPosition(g.flag_position || []) || "—")}</td></tr>`;
   }).join("");
-  put($("#groups-count"), groups ? (needle ? number.format(visible) + " de " : "") + number.format(groups.length) : "—");
+  put($("#groups-count"), groups ? (needle || tier ? number.format(visible) + " de " : "") + number.format(groups.length) : "—");
   const groupState = state.data?.health.groups;
   const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
   const failed = (!groups && !!state.error) || unreadable;
-  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" : needle ? "Ningún grupo coincide con la búsqueda." : "Sin grupos registrados.", failed));
+  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" : !groups.length ? "Sin grupos registrados." : `Ningún grupo coincide con ${tier ? "los filtros" : "la búsqueda"}.`, failed));
+}
+function renderGroups() {
+  const select = $("#groups-tier"), tier = select.value;
+  const tiers = new Set((state.data?.groups || []).map((group) => group.tier).filter(Number.isInteger));
+  // Mantener el nivel elegido si desaparece de la siguiente foto.
+  if (tier) tiers.add(Number(tier));
+  put(select, '<option value="">Todos</option>' + [...tiers].sort((a, b) => a - b).map((level) =>
+    `<option value="${level}">${number.format(level)}</option>`).join(""));
+  select.value = tier;
+  renderGroupRows();
   const cfg = state.data?.config;
   put($("#modconfig"), cfg?.available ? Object.entries(configLabels).filter(([key]) => key in cfg).map(([key, label]) =>
     `<div><dt>${label}</dt><dd>${esc(Array.isArray(cfg[key]) ? cfg[key].join(" / ") : cfg[key])}</dd></div>`).join("") : "");
@@ -8903,7 +8917,7 @@ function setup() {
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
   const groupQuery = $("#group-query");
   function filterGroups() {
-    renderGroups();
+    renderGroupRows();
     const log = $("#groups-history").groupLog;
     if (log) renderGroupEvents(log);
   }
@@ -8912,6 +8926,13 @@ function setup() {
     if (event.key !== "Escape" || !groupQuery.value) return;
     event.preventDefault();
     groupQuery.value = "";
+    filterGroups();
+  });
+  $("#groups-tier").addEventListener("change", renderGroups);
+  $("#groups-clear").addEventListener("click", () => {
+    groupQuery.value = $("#groups-tier").value = "";
+    groupQuery.focus();
+    renderGroups();
     filterGroups();
   });
   for (const node of $$(".group-log")) {

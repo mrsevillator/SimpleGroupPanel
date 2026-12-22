@@ -1191,7 +1191,8 @@ async function loadGroupHistory(log, before = null) {
   if (!log.items.length) renderGroupPaging(log);
   const previous = log.items.at(-1)?.id;
   try {
-    const data = await request(serverPath("group-history") + (params.size ? "?" + params : ""));
+    const query = String(params); // URLSearchParams.size no existe antes de Safari 17.
+    const data = await request(serverPath("group-history") + (query && "?" + query));
     if (node.groupLog !== log) return;
     if (!Array.isArray(data.items) || (data.server_id != null && data.server_id !== log.server)) throw new Error();
     // Una subida de bandera puede prolongar el mismo evento. Conservamos las páginas antiguas y su cursor.
@@ -4739,7 +4740,7 @@ function clearEventPages() {
   if (!since.validity.valid || !until.validity.valid) problem = "Completa la fecha y la hora.";
   else if (start > end) problem = "La fecha de inicio debe ser anterior a la de fin.";
   eventHistory.invalid = !!problem;
-  const count = filters.size - Number(filters.has("since") && filters.has("until"));
+  const count = [...filters].length - Number(filters.has("since") && filters.has("until"));
   $("#events-filters summary").textContent = "Filtros" + (count ? " · " + count + (count === 1 ? " activo" : " activos") : "");
   $("#events-categories").classList.toggle("filtered", count > 0);
   $("#events-all").hidden = filters.has("categories");

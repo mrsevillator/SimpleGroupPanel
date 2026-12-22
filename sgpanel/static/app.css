@@ -467,7 +467,7 @@ body:has(dialog[open]) { overflow: hidden; }
 #tab-groups th:first-child { min-width: 10rem; }
 #tab-groups th:last-child { min-width: 8rem; }
 #tab-groups .table-wrap:focus-visible { outline-offset: -2px; }
-.row-link[data-group-card]:not(:hover) { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; }
+.row-link[data-group-card]:not(:hover) { text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--edge); text-underline-offset: 3px; }
 .row-link[data-group-card], .group-log .row-link, .group-online .row-link { max-width: 100%; }
 .leader-label { display: none; }
 .group-id { margin-top: var(--s4); overflow-wrap: anywhere; }
@@ -879,7 +879,7 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 /* El botón del mapa cubre la fila salvo el nombre, que tiene su propia acción. */
 .event-locate:enabled::after { content: ""; position: absolute; inset: 0; }
 .event-summary .row-link, .event-player { position: relative; z-index: 1; }
-.row-link[data-card]:not(:hover) { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; }
+.row-link[data-card]:not(:hover) { text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--edge); text-underline-offset: 3px; }
 .event-summary { font-size: 13px; }
 .layers { grid-column: 1 / -1; }
 .layers fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s5); padding: var(--s2) var(--s4); }

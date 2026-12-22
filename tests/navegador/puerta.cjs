@@ -39,7 +39,7 @@ const run = (task) => new Promise((done) => {
     done(ok);
   };
   child.on("error", (error) => { out += error.message; end(false); });
-  child.on("close", (code) => end(code === 0));
+  child.on("close", (code, signal) => { if (code !== 0 && !out.trim()) out = `Ha acabado sin escribir nada (${signal || "código " + code}).`; end(code === 0); });
 });
 
 (async () => {

@@ -45,12 +45,13 @@ bench("MAPA", async ({ open, part }) => {
     await pan(await center(p, flag), -42, 24, "una bandera");
     await fit(p);
     for (const [selector, kind] of [[player, "jugador"], [flag, "grupo"]]) {
-      const a = await center(p, selector);
+      const a = await center(p, selector), name = (await p.page.locator(selector).first().getAttribute("aria-label")).split(" · ")[0];
       await p.drag(a, plus(a, 8, 0), 2);
       check(await p.until(() => dialog(p)), "no se abrió la ficha de " + kind);
       if (await dialog(p)) {
         const title = selector === player ? "Jugador en el mapa" : "Ficha de grupo";
         check(await p.page.locator("#detail-kind").innerText() === title && await p.page.locator("#player-menu").isVisible() === (selector === player), "se abrió el diálogo equivocado");
+        check(await p.until(async () => (await p.page.locator("#detail").innerText()).includes(name)), "lo que se abre no es de " + name);
         await p.page.keyboard.press("Escape");
         await p.page.waitForSelector("#detail", { state: "hidden" });
       }
@@ -60,12 +61,15 @@ bench("MAPA", async ({ open, part }) => {
     await p.page.touchscreen.tap(...await center(p, withoutCard));
     await frame(p);
     check(await p.page.locator("#map-tip").isVisible() && !await dialog(p), "el jugador sin ficha no muestra la etiqueta");
-    await p.fingers("touchStart", [mid]);
-    await p.fingers("touchMove", [plus(mid, 30, -10)]);
-    await p.fingers("touchCancel", []);
-    await frame(p);
-    check(await p.page.locator("#map-stage").evaluate((node) => getComputedStyle(node).cursor === "grab"), "pointercancel dejó un arrastre activo");
-    await pan(mid, 43, 36, "el gesto posterior a pointercancel");
+    for (const [what, start, end] of [["un dedo", [mid], [plus(mid, 30, -10)]], ["dos dedos", [plus(mid, -30, 0), plus(mid, 30, 0)], [plus(mid, -50, 0), plus(mid, 50, 0)]]]) {
+      await p.fingers("touchStart", start);
+      await p.fingers("touchMove", end);
+      await p.fingers("touchCancel", []);
+      await frame(p);
+      check(await p.page.locator("#map-stage").evaluate((node) => getComputedStyle(node).cursor === "grab"), `cancelar un gesto de ${what} dejó un arrastre activo`);
+      await pan(mid, 43, 36, `el terreno, tras cancelarse un gesto de ${what}`);
+      await fit(p);
+    }
     await p.close();
   });
 

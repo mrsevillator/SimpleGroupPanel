@@ -276,12 +276,13 @@ async function openGroups(p) {
 }
 async function assertFits(page, check, selector) {
   const problems = await page.locator(selector).evaluate((root) => {
-    const bad = [];
-    if (root.scrollWidth > root.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth) bad.push("desbordamiento horizontal");
+    // En un móvil, innerWidth crece con la página: el ancho de la pantalla lo da clientWidth.
+    const bad = [], html = document.documentElement, width = html.clientWidth;
+    if (root.scrollWidth > root.clientWidth + 1 || html.scrollWidth > width) bad.push("desbordamiento horizontal");
     for (const el of root.querySelectorAll("[data-group-card], .group-log button, .group-log summary, .group-online button, #jump-group-history, #group-query")) {
       const rect = el.getBoundingClientRect();
       if (!rect.height) continue;
-      if (rect.height < (el.closest("p, td") ? 24 : 40) || parseFloat(getComputedStyle(el).fontSize) < 12 || rect.right > innerWidth + 1) bad.push(el.outerHTML.slice(0, 100));
+      if (rect.height < (el.closest("p, td") ? 24 : 40) || parseFloat(getComputedStyle(el).fontSize) < 12 || rect.right > width + 1) bad.push(el.outerHTML.slice(0, 100));
     }
     return bad;
   });

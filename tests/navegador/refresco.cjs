@@ -506,7 +506,8 @@ bench("REFRESCO", async ({ open, part, recorded }) => {
     const p = await panel({ ...cardRoutes, [state]: () => bad ? DOWN : photo(), [map]: () => bad ? fail(503) : points() },
       { width, height: mobile ? 844 : 1000, touch: mobile });
     const shot = async label => {
-      check(await p.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "desborda " + label);
+      // En un móvil, innerWidth crece con la página: el ancho de la pantalla lo da clientWidth.
+      check(await p.page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), "desborda " + label);
       if (width !== 360) await p.shot(width + "-" + label);
     };
     const scroll = selector => p.page.locator(selector).evaluate(node => node.scrollIntoView({ block: "center" }));

@@ -10,7 +10,7 @@ const ROOT = path.join(__dirname, "../.."), STATIC = path.join(ROOT, "sgpanel/st
 const args = process.argv.slice(2), old = args.includes("--viejo") || Boolean(process.env.VIEJO), only = args.filter((a) => a !== "--viejo");
 
 // En cuántos trozos se parte cada prueba, con las más largas primero para que no quede una sola al final.
-const TESTS = { historia: 5, "ronda-historia": 3, ronda: 3, refresco: 4, "mio-movil": 2, movil: 1, grupos: 2, viejos: 1, mapa: 1, humo: 1, hora: 1, logo: 1 };
+const TESTS = { historia: 5, "ronda-historia": 3, ronda: 3, refresco: 4, movil: 4, grupos: 2, viejos: 1, mapa: 1, humo: 1, hora: 1, logo: 1 };
 // Miden tiempo de procesador: van al final y de una en una, y enseñan siempre lo que han medido.
 const ALONE = ["mapa_peso", "historia_peso"];
 
@@ -26,7 +26,7 @@ const together = [
 const chosen = (list) => only.length ? list.filter((task) => only.some((name) => task.name.split(" ")[0] === name)) : list;
 
 const run = (task) => new Promise((done) => {
-  const start = Date.now(), child = spawn(task.command, task.args, { cwd: ROOT, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", ...(old && { VIEJO: "1" }), ...task.env }, windowsHide: true });
+  const start = Date.now(), child = spawn(task.command, task.args, { cwd: ROOT, env: { ...process.env, SOLO: "", TROZO: "", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", ...(old && { VIEJO: "1" }), ...task.env }, windowsHide: true });
   let out = "";
   child.stdout.on("data", (data) => { out += data; });
   child.stderr.on("data", (data) => { out += data; });

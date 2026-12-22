@@ -310,7 +310,8 @@ const apart = ([x, y], [a, b]) => Math.hypot(x - a, y - b);
 async function fits(p, check) {
   const faults = await p.page.evaluate(() => {
     const bad = [], root = document.documentElement;
-    if (root.scrollWidth > innerWidth) bad.push("ancho " + root.scrollWidth);
+    // En un móvil, innerWidth crece con la página: el ancho de la pantalla lo da clientWidth.
+    if (root.scrollWidth > root.clientWidth) bad.push("ancho " + root.scrollWidth + " de " + root.clientWidth);
     for (const n of document.querySelectorAll("#map-history *, #player-menu *, #history-clock *, .history-mark, #history-key")) {
       if (!n.checkVisibility()) continue;
       const r = n.getBoundingClientRect();

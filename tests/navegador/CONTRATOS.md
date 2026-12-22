@@ -101,7 +101,7 @@ Sin `since` ni `until` devuelve la última sesión.
 - **H9. Sin datos.** Sin sesiones: que no hay actividad en los últimos `retention_days` días. Con sesión pero sin recorrido: que el recorrido se guarda desde `track_since` o desde la actualización del
   panel. Con `truncated`: que faltan eventos y cuáles se ven. Si falla: aviso y reintentar.
 
-## 4. Móvil (`movil.cjs`), a 360, 390 y 430 px de ancho y pantalla táctil
+## 4. Móvil (`movil.cjs`; M5 y M6, en `mapa.cjs`; M8, en `mapa_peso.cjs`), a 360, 390 y 430 px de ancho y pantalla táctil
 
 Hoy la cabecera ocupa 228 px de 844, y las 15 secciones van en una tira que hay que arrastrar.
 
@@ -119,7 +119,7 @@ Hoy la cabecera ocupa 228 px de 844, y las 15 secciones van en una tira que hay 
   marcadores uno a uno. Con 300 marcadores y esa lentitud, la mediana tiene que bajar de 35 ms. Un refresco de datos con el mapa abierto no puede bloquear la página más de 100 ms seguidos (hoy, hasta 341 ms), y no
   repinta lo que no está a la vista.
 - **M7. En escritorio nada se mueve sin querer:** a 1440 px ni la barra de abajo ni la hoja existen a la vista, y cada pieza está y mide lo que dice
-  `escritorio.json`. Si el cambio es a propósito, se vuelve a grabar: `ACTUALIZA=1 SOLO=M7 node tests/navegador/movil.cjs`.
+  `escritorio.json`. Si el cambio es a propósito, se vuelve a grabar: `node tests/navegador/movil.cjs M7 --actualiza`.
 
 ## 5. Ronda de mejoras (P1 a P18, `ronda.cjs`)
 

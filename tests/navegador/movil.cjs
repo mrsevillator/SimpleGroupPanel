@@ -1,842 +1,555 @@
-// Prueba de navegador de la parte 4 (Móvil) del contrato.
+// Móvil a 360, 390 y 430 px, tableta y escritorio: M1 a M4 y M7 del contrato. El mapa con el dedo (M5 y M6) está en mapa.cjs, y que vaya suave (M8), en mapa_peso.cjs.
 "use strict";
-const { bench, copy } = require("./banco.cjs");
+const fs = require("node:fs"), path = require("node:path");
+const { bench, ANA, BERTO } = require("./banco.cjs");
 
-const WIDTHS = [[360, 800], [390, 844], [430, 932]];
-const HEADER_MAX = 64;
-const TITLE_MAX_TOP = 90;
-// Medido en sgpanel/static a 1440×1000 (M7): no debe cambiar en escritorio.
-const DESKTOP = { headerH: 56, railW: 230, titleX: 253.75, titleY: 75.09 };
+const views = ["social", "players", "groups", "map", "events", "ranking", "tasks", "incidents", "bans",
+  "lists", "chat", "chatty", "sessions", "audit", "access"];
+const quick = ["players", "map", "incidents", "chat"];
+const task = {
+  id: 7, column: "pendiente", title: "Revisar el reinicio", body: "Confirmar la hora con el equipo.",
+  position: 1, label: "config", created_at: 1797890200, created_by: { name: "Ana" },
+  comment_count: 0, attachment_count: 0, attachments: [], assignee: null,
+};
+const viewport = (width) => ({ width, height: 844, touch: true });
+const bar = "#mobile-nav", sheet = "#mobile-sections", more = "#mobile-more";
+const ids = (page, selector) => page.locator(selector + " [data-view]").evaluateAll(nodes => nodes.map(n => n.dataset.view));
+const focused = (page, selector) => page.evaluate(s => document.activeElement.matches(s), selector);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const M3_FN = `
-function cssSel(el) {
-  if (!el) return "";
-  if (el.id) return "#" + CSS.escape(el.id);
-  let path = "", cur = el, depth = 0;
-  while (cur && cur.nodeType === 1 && depth < 4) {
-    let part = cur.tagName.toLowerCase();
-    if (cur.classList.length) part += "." + [...cur.classList].slice(0, 2).map((c) => CSS.escape(c)).join(".");
-    const parent = cur.parentElement;
-    if (parent) {
-      const same = [...parent.children].filter((c) => c.tagName === cur.tagName);
-      if (same.length > 1) part += ":nth-of-type(" + (same.indexOf(cur) + 1) + ")";
-    }
-    path = path ? part + " " + path : part;
-    if (cur.id) { path = "#" + CSS.escape(cur.id) + " " + path; break; }
-    cur = parent; depth++;
-  }
-  return path.trim();
+function fixtures(recorded) {
+  const base = "/api/servers/nexo-1/";
+  return {
+    ["GET " + base + "tasks"]: { ...recorded["GET " + base + "tasks"].body, tasks: [task] },
+    ["GET " + base + "tasks/7"]: { task, comments: [] },
+    "GET /api/chatty/channels": { enabled: true, channels: [{ id: 1, login: "nexo", display_name: "Nexo", status: {
+      mode: "helix", live: true, present: 2, viewer_count: 7, last_event_at: 1797890200,
+    } }] },
+    "GET /api/chatty/accounts": { accounts: [] },
+    "GET /api/chatty/present": { total: 2, viewers: ["ana", "berto"].map(login => ({ login, channel_id: 1, since: 1797890100, last_seen: 1797890200 })) },
+    "GET /api/chatty/events": { events: Array.from({ length: 10 }, (_, i) => ({
+      at: 1797890200 - i * 60, kind: "message", channel: { login: "nexo" }, user: { login: "ana" }, text: "Mensaje " + (i + 1),
+    })) },
+    "GET /api/chatty/matches": { matches: [{ id: 1, incident_id: 11, server_id: "nexo-1", player_name: "Dev",
+      steam64: ANA, viewer_login: "ana", channel: "nexo", name_source: "dayz", last_at: 1797890200 }] },
+    "GET /api/me/sessions": recorded["GET /api/sessions?active=1&limit=51"].body,
+    "GET /api/tasks/mentions": { unread: 2, items: [] },
+    "GET /api/social/feed": { posts: Array.from({ length: 8 }, (_, i) => ({
+      id: i + 1, created_at: 1797890200 - i * 120, author: { display_name: "Ana", handle: "ana", steam64: ANA },
+      body: ["¿Alguien cerca de la costa?", "Vuelvo al servidor esta noche.", "Nos vemos en Chernarus."][i % 3],
+      like_count: i, media: [], can_moderate: true,
+    })), next_cursor: null },
+    "GET /api/social/alerts": { unread: 3, items: [] },
+    "GET /api/social/alerts/count": { unread: 3 },
+    "GET /api/chat/unread": ({ n }) => ({ mentions: n === 1 ? 4 : 0, unread: { admins: n === 1 ? 4 : 0, nexobot: 0 } }),
+    "GET /api/chat/messages": ({ url, recorded }) => ({ ...recorded,
+      messages: url.searchParams.has("after") ? [] : [
+        { id: 1, at: 1797890200, author: { id: ANA, name: "Ana" }, text: "¿Quién revisa el reinicio de esta noche?" },
+        { id: 2, at: 1797890380, author: { id: BERTO, name: "Berto" }, text: "Puedo estar a las 22:00." },
+      ],
+    }),
+  };
 }
-function measureScope(root) {
-  if (!root) return null;
-  const issues = [];
-  const seen = new Set();
-  const visible = (el) => {
-    if (!el || !el.getClientRects().length) return false;
-    if (el.closest(".sr-only")) return false;
-    for (let p = el; p && p !== document.body; p = p.parentElement) {
-      const cs = getComputedStyle(p);
-      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
-      if ((cs.clipPath || "").includes("inset(50%")) return false;
-      if (p !== root && /(hidden|clip)/.test(cs.overflow + " " + cs.overflowX + " " + cs.overflowY)) {
-        const pr = p.getBoundingClientRect();
-        if (pr.width <= 1.5 && pr.height <= 1.5) return false;
-      }
-    }
-    return true;
-  };
-  const add = (el, ratio, desc) => {
-    issues.push({ sel: cssSel(el), ratio, desc });
-  };
-  const targets = root.querySelectorAll("button, a[href], select, textarea, summary, [role=button], [role=tab], [role=link], [role=option], [role=switch], input:not([type=hidden]), .marker");
-  for (const el of targets) {
-    if (el.disabled || el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") continue;
-    const type = el.getAttribute("type");
-    if (el.matches("input") && (type === "checkbox" || type === "radio")) {
-      const label = (el.labels && el.labels[0]) || el.closest("label");
-      const target = label || el;
-      if (!visible(target) || seen.has(target)) continue;
-      seen.add(target);
-      const r = target.getBoundingClientRect();
-      if (r.width + 0.4 < 40 || r.height + 0.4 < 40) {
-        add(target, Math.min(r.width / 40, r.height / 40), Math.round(r.width) + "×" + Math.round(r.height) + " px (mín 40×40)");
-      }
-      continue;
-    }
-    if (!visible(el)) continue;
-    const link = el.matches("a[href], .marker, [role=link]") || (el.matches(".row-link") && !!el.closest("td, p, li, dd, .account-cell"));
-    const min = link ? 24 : 40;
-    const r = el.getBoundingClientRect();
-    if (r.width + 0.4 < min || r.height + 0.4 < min) {
-      add(el, Math.min(r.width / min, r.height / min), Math.round(r.width) + "×" + Math.round(r.height) + " px (mín " + min + "×" + min + ")");
-    }
-  }
-  for (const el of root.querySelectorAll("*")) {
-    if (!visible(el)) continue;
-    const tag = el.tagName;
-    if (tag === "SCRIPT" || tag === "STYLE" || tag === "OPTION") continue;
-    const cs = getComputedStyle(el);
-    let text = false;
-    for (const node of el.childNodes) if (node.nodeType === 3 && node.nodeValue.trim()) { text = true; break; }
-    if (text) {
-      const size = parseFloat(cs.fontSize);
-      if (size > 0 && size < 11.95) add(el, size / 12, "texto " + size.toFixed(1) + " px (mín 12)");
-    }
-    for (const pseudo of ["::before", "::after"]) {
-      const pcs = getComputedStyle(el, pseudo);
-      const content = pcs.content;
-      if (!content || content === "none" || content === "normal" || content === '""' || content === "''") continue;
-      const size = parseFloat(pcs.fontSize);
-      if (size > 0 && size < 11.95) add(el, size / 12, "texto " + pseudo + " " + size.toFixed(1) + " px (mín 12)");
-    }
-  }
-  for (const el of root.querySelectorAll("input, textarea, select")) {
-    if (!visible(el)) continue;
-    const type = (el.getAttribute("type") || "text").toLowerCase();
-    if (el.matches("input") && ["checkbox", "radio", "hidden", "file", "range", "color"].includes(type)) continue;
-    const size = parseFloat(getComputedStyle(el).fontSize);
-    if (size < 15.95) add(el, size / 16, "campo de texto a " + size.toFixed(1) + " px (mín 16)");
-  }
-  issues.sort((a, b) => a.ratio - b.ratio || a.sel.localeCompare(b.sel));
-  return { count: issues.length, worst: issues.slice(0, 3) };
-}
-`;
 
-const M4_FN = `
-function overflowScope(root) {
-  if (!root) return null;
-  const vw = innerWidth;
-  const issues = [];
-  const visible = (el) => {
-    if (!el || !el.getClientRects().length || el.closest(".sr-only")) return false;
-    for (let p = el; p && p !== document.body; p = p.parentElement) {
-      const cs = getComputedStyle(p);
-      if (cs.display === "none" || cs.visibility === "hidden") return false;
-      if ((cs.clipPath || "").includes("inset(50%")) return false;
-      if (p !== root && /(hidden|clip)/.test(cs.overflow + " " + cs.overflowX + " " + cs.overflowY)) {
-        const pr = p.getBoundingClientRect();
-        if (pr.width <= 1.5 && pr.height <= 1.5) return false;
-      }
+// Todo lo que se ve: nada se sale ni se corta a lo ancho, los textos se leen y lo que se pulsa cabe bajo un dedo.
+// Una casilla comparte área con su etiqueta. A un enlace dentro de un texto y a un marcador del mapa les bastan 24 px.
+// Con words: false no mira si los textos caben, solo que no ensanchen nada.
+function inspect(words) {
+  const faults = new Set(), elements = document.querySelectorAll("body *"), range = document.createRange();
+  const visible = node => node.checkVisibility({ visibilityProperty: true }) && node.getClientRects().length;
+  const name = el => el.id || el.className || el.outerHTML.slice(0, 60);
+  // innerWidth no vale aquí: en un móvil crece con la página.
+  const width = document.documentElement.clientWidth, widths = [document.documentElement, ...document.querySelectorAll(".view:not([hidden]), dialog[open], .table-wrap:has(.reflow)")];
+  for (const root of widths) {
+    if (root.scrollWidth > root.clientWidth + 1) faults.add("ancho " + name(root) + " " + root.scrollWidth + "/" + root.clientWidth);
+  }
+  for (const el of elements) {
+    if (!(el instanceof HTMLElement) || el.closest(".sr-only, .skip:not(:focus), .reflow thead") || !visible(el)) continue;
+    const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+    if (!rect.width || !rect.height || style.clipPath === "inset(50%)") continue;
+    const font = parseFloat(style.fontSize), texts = [...el.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim());
+    if (font < 12 && texts.length) faults.add(name(el) + " texto " + font);
+    for (const where of ["::before", "::after"]) {
+      const { content, fontSize } = getComputedStyle(el, where);
+      if (/^"[^"]/.test(content) && parseFloat(fontSize) < 12) faults.add(name(el) + " texto de " + where + " " + parseFloat(fontSize));
     }
-    return true;
+    if (words && texts.length && el.closest(".view")) {
+      const boxes = texts.map(n => { range.selectNodeContents(n); return range.getBoundingClientRect(); });
+      if (boxes.some(r => r.width && r.height && (r.left < -1 || r.right > width + 1))) faults.add(name(el) + " texto fuera de pantalla");
+      else if (/hidden|clip/.test(style.overflowX) && el.scrollWidth > el.clientWidth + 1) faults.add(name(el) + " texto cortado " + el.scrollWidth + "/" + el.clientWidth);
+    }
+    if (el.matches("input:not([type=checkbox],[type=radio],[type=range],[type=file]), textarea, select, [contenteditable=true]") && font < 16)
+      faults.add(name(el) + " campo " + font);
+    if (!el.matches("button, a[href], input, select, textarea, summary, [role=button], [role=option], [role=tab], [role=link], [role=switch], label:has(input:is([type=radio],[type=checkbox]))")) continue;
+    const target = el.matches("input[type=checkbox], input[type=radio]") ? el.closest("label") || el : el;
+    const r = target.getBoundingClientRect();
+    const small = el.matches(".marker") || (el.matches("a[href], .row-link") && el.closest("td, p, .event-summary, .chat-row, .task-comment"));
+    if (Math.min(r.width, r.height) < (small ? 24 : 40) - .01) faults.add(name(target) + " " + Math.round(r.width) + "×" + Math.round(r.height));
+    if ((r.left < -1 || r.right > width + 1) && !el.closest(".table-wrap, .detail-tabs, #map-stage")) faults.add(name(el) + " fuera de pantalla");
+  }
+  return [...faults];
+}
+async function audit(page, check, label, words = true) {
+  const errors = await page.evaluate(inspect, words);
+  check(!errors.length, label + " · " + errors.join(", "));
+}
+
+async function settle(page, id) {
+  const ready = {
+    players: "#players-body .row-link", groups: "#groups-body .row-link", incidents: "#incidents-body tr[data-incident]",
+    events: "#events-body tr", social: "#social-list .social-post", tasks: "#task-open-7", chat: "#chat-archive .chat-row",
+    chatty: "#chatty-feed-body time", audit: "#audit-body time", access: "#access-body tr", sessions: "#sessions-list tr",
+    lists: "#entry-lists .entry-body > *", map: "#event-list li", bans: "#cf-ban-body tr", ranking: "#ranking-stat option",
   };
-  for (const el of root.querySelectorAll("*")) {
-    if (!visible(el)) continue;
-    let text = false, rangeRight = 0, rangeLeft = vw;
-    for (const node of el.childNodes) if (node.nodeType === 3 && node.nodeValue.trim()) {
-      text = true;
-      const range = document.createRange();
+  await page.locator(ready[id]).first().waitFor({ state: "attached" });
+  if (id !== "chat") await page.waitForFunction(id => !document.getElementById("tab-" + id).matches('[aria-busy="true"]'), id);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+async function go(page, id, check) {
+  const direct = (await ids(page, bar)).includes(id);
+  if (!direct) await page.tap(more);
+  await page.tap((direct ? bar : sheet) + ' [data-view="' + id + '"]');
+  await settle(page, id);
+  check(!await page.isVisible(sheet) && await page.isVisible("#tab-" + id), "tocar " + id + " no abre su sección o deja la hoja abierta");
+  const active = page.locator(bar + ' [aria-current="page"]');
+  check(await active.count() === 1 && await active.getAttribute(direct ? "data-view" : "id") === (direct ? id : "mobile-more"), "al abrir " + id + ", la barra no la marca como actual (aria-current)");
+  check(await focused(page, "#tab-" + id + " h1") && await page.evaluate(() => scrollY === 0), "al abrir " + id + ", el foco no va a su título o la página no empieza arriba");
+}
+
+// M1. La cabecera es corta y dentro de ella se leen el servidor elegido y su estado, y están a mano buscar, incidencias y menciones.
+async function header(page, check, id) {
+  const at = await page.evaluate((id) => {
+    const top = document.querySelector(".topbar").getBoundingClientRect(), range = document.createRange(), pen = document.createElement("canvas").getContext("2d");
+    const inside = (r) => r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= top.bottom && r.right <= document.documentElement.clientWidth;
+    const select = document.querySelector("#server-select"), style = getComputedStyle(select), name = select.selectedOptions[0].textContent.trim();
+    const status = document.querySelector("#server-current .server-status"), words = document.createTreeWalker(status, NodeFilter.SHOW_TEXT);
+    pen.font = style.font;
+    let read = "";
+    while (words.nextNode()) {
+      const node = words.currentNode;
       range.selectNodeContents(node);
-      const rr = range.getBoundingClientRect();
-      if (rr.width > 0 && rr.height > 0) { rangeRight = Math.max(rangeRight, rr.right); rangeLeft = Math.min(rangeLeft, rr.left); }
+      if (!node.parentElement.closest(".sr-only") && node.parentElement.checkVisibility({ visibilityProperty: true }) && inside(range.getBoundingClientRect())) read += node.data;
     }
-    if (!text) continue;
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-    if (r.width > 0 && r.height > 0 && (rangeRight > vw + 1 || rangeLeft < -1)) {
-      issues.push({ sel: cssSel(el), desc: "texto fuera del borde (" + Math.round(rangeLeft) + ".." + Math.round(rangeRight) + " de " + vw + ")" });
-    } else if ((cs.overflowX === "hidden" || cs.overflowX === "clip") && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
-      issues.push({ sel: cssSel(el), desc: "texto cortado (" + el.scrollWidth + ">" + el.clientWidth + ")" });
-    }
-  }
-  return { docOverflow: Math.round((document.documentElement.scrollWidth - vw) * 10) / 10, issues };
-}
-`;
-
-async function viewsOf(p) {
-  return p.page.evaluate(() => {
-    const views = [...document.querySelectorAll("[role=tab][id^=nav-]")].filter((b) => !b.hidden && !b.closest("[hidden]")).map((b) => {
-      const count = b.querySelector(".count");
-      const label = Array.from(b.childNodes).filter((n) => n.nodeType !== 1 || !n.classList.contains("count")).map((n) => n.textContent).join("").trim() || b.textContent.trim();
-      return { name: b.id.slice(4), label: label.replace(/\s+/g, " ") };
-    });
-    const bar = document.querySelector("#mobile-nav");
-    return { views, barViews: bar ? [...bar.querySelectorAll("[data-view]")].map((b) => b.dataset.view) : [], hasBar: !!bar, hasSheet: !!document.querySelector("#mobile-sections") };
-  });
-}
-
-async function showView(p, view, barViews) {
-  let tapped;
-  if (barViews.includes(view)) {
-    tapped = await tapAt(p.page, `#mobile-nav [data-view="${view}"]`);
-  } else {
-    await tapAt(p.page, "#mobile-more");
-    const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-    if (!opened) return false;
-    tapped = await tapAt(p.page, `#mobile-sections [data-view="${view}"]`);
-  }
-  if (!tapped) return false;
-  const shown = await p.until(() => p.page.evaluate((name) => {
-    const section = document.getElementById("tab-" + name);
-    return !!section && !section.hidden && section.getClientRects().length > 0;
-  }, view));
-  if (!shown) return false;
-  await p.until(async () => p.page.evaluate((name) => {
-    const section = document.getElementById("tab-" + name);
-    return !section || (!/Cargando/.test(section.innerText) && !section.querySelector('[aria-busy="true"]'));
-  }, view));
-  await sleep(35);
-  return true;
-}
-
-// Texto de nodos de texto visibles cuya caja cae dentro de la franja superior.
-const TOP_BAND_FN = `
-function topFixed() {
-  let max = 0;
-  for (const el of document.querySelectorAll("body *")) {
-    if (!el.getClientRects().length) continue;
-    const cs = getComputedStyle(el);
-    if (cs.position !== "fixed" && cs.position !== "sticky") continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2 || r.height > innerHeight / 2) continue;
-    if (r.top <= 0.5 && r.bottom > 0) max = Math.max(max, r.bottom);
-  }
-  return Math.round(max * 10) / 10;
-}
-function visibleTextInTop() {
-  const out = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  while (walker.nextNode()) {
-    const node = walker.currentNode, value = node.nodeValue.trim(), parent = node.parentElement;
-    if (!value || !parent) continue;
-    if (parent.closest(".sr-only, .skip, script, style, noscript")) continue;
-    const cs = getComputedStyle(parent);
-    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) continue;
-    if (!parent.getClientRects().length) continue;
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const r = range.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) continue;
-    if (r.top >= -1 && r.bottom <= 64.5 && r.right <= innerWidth + 1 && r.left >= -1) out.push(value);
-  }
-  const pen = document.createElement("canvas").getContext("2d");
-  for (const el of document.querySelectorAll("select")) {
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el), text = el.selectedOptions[0]?.textContent.trim();
-    if (!text || !el.getClientRects().length || r.top < -1 || r.bottom > 64.5 || r.right > innerWidth + 1 || r.left < -1) continue;
-    pen.font = cs.font;
-    if (pen.measureText(text).width <= r.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) + 1) out.push(text);
-  }
-  return out.join(" ");
-}
-function boxInTop(el) {
-  if (!el || !el.getClientRects().length) return null;
-  const cs = getComputedStyle(el);
-  if (cs.display === "none" || cs.visibility === "hidden") return null;
-  const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0 && r.top >= -1 && r.bottom <= 64.5 && r.left >= -1 && r.right <= innerWidth + 1;
-}
-`;
-
-async function tapLocator(page, selector) {
-  const loc = page.locator(selector).first();
-  if (await loc.count() === 0) return false;
-  try { await loc.scrollIntoViewIfNeeded(); await loc.tap(); return true; } catch { return false; }
-}
-
-async function tapAt(page, selector) {
-  const pos = await page.evaluate((sel) => {
-    const el = document.querySelector(sel);
-    if (!el || !el.getClientRects().length) return null;
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }, selector);
-  if (!pos) return false;
-  await page.touchscreen.tap(pos.x, pos.y);
-  return true;
-}
-
-bench("MOVIL", async ({ open, check, part, recorded }) => {
-  const stateBody = recorded["GET /api/servers/nexo-1/state"].body;
-  const serverName = recorded["GET /api/servers"].body.servers[0].name;
-  const openIncidents = (stateBody.incidents?.open_critical || 0) + (stateBody.incidents?.open_warning || 0) + (stateBody.incidents?.open_info || 0);
-  const allPerms = recorded["GET /api/me"].body.perms.slice();
-  const restrictedPerms = allPerms.filter((p) => p !== "chat.use" && p !== "incidents.view");
-
-  // M1. Cabecera corta y contenido fijo arriba.
-  await part("M1", async (check) => {
-    await Promise.all(WIDTHS.map(async ([width, height]) => {
-      const p = await open({ width, height, touch: true });
-      try {
-        await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-        const first = await p.page.evaluate((fn) => {
-          const f = new Function(fn + "; return { fixed0: topFixed(), band: visibleTextInTop(), titleTop: (() => { const h = document.querySelector('.view:not([hidden]) h1'); return h ? Math.round(h.getBoundingClientRect().top * 10) / 10 : null; })(), search: boxInTop(document.querySelector('#search-toggle')), inc: boxInTop(document.querySelector('#open-incidents')), incText: document.querySelector('#open-incidents')?.innerText || '', searchText: document.querySelector('#search-toggle')?.getAttribute('aria-label') || '' };")();
-          return f;
-        }, TOP_BAND_FN);
-        check(first.fixed0 <= HEADER_MAX, `${width}×${height}: con scrollY 0 lo fijo de arriba mide ${first.fixed0} px (máximo ${HEADER_MAX})`);
-        check(first.band.includes(serverName), `${width}×${height}: no se lee el servidor elegido (${serverName}) en los ${HEADER_MAX} px de arriba; texto allí: «${first.band}»`);
-        check(/en línea|online|conectado|activo/i.test(first.band), `${width}×${height}: no se lee el estado del servidor en los ${HEADER_MAX} px de arriba; texto allí: «${first.band}»`);
-        check(first.search === true, `${width}×${height}: #search-toggle no está a la vista dentro de los ${HEADER_MAX} px de arriba`);
-        check(first.inc === true, `${width}×${height}: #open-incidents no está a la vista dentro de los ${HEADER_MAX} px de arriba`);
-        check(new RegExp("(^|\\D)" + openIncidents + "(\\D|$)").test(first.incText), `${width}×${height}: #open-incidents no muestra el número de incidencias abiertas (${openIncidents}); texto: «${first.incText.replace(/\s+/g, " ").trim()}»`);
-        check(first.titleTop != null && first.titleTop < TITLE_MAX_TOP, `${width}×${height}: el título de la sección empieza en y=${first.titleTop} (debe empezar antes de ${TITLE_MAX_TOP})`);
-
-        await p.page.evaluate(() => window.scrollTo(0, 600));
-        await frames(p.page);
-        const after = await p.page.evaluate((fn) => {
-          const topFixed = new Function(fn + "; return topFixed;")();
-          return { fixed: topFixed(), y: Math.round(scrollY) };
-        }, TOP_BAND_FN);
-        check(after.fixed <= HEADER_MAX, `${width}×${height}: tras bajar (scrollY ${after.y}) lo fijo de arriba mide ${after.fixed} px (máximo ${HEADER_MAX})`);
-      } finally { await p.close(); }
-    }));
-  });
-
-  // M2. Navegación móvil, hoja «Más» y recorrido de todas las secciones.
-  await part("M2", async (check) => {
-    const scenarios = [
-      { label: "todos los permisos", perms: undefined },
-      { label: "sin chat.use ni incidents.view", perms: restrictedPerms },
-    ];
-    for (const scenario of scenarios) {
-      await Promise.all(WIDTHS.map(async ([width, height]) => {
-        const p = await open({ width, height, touch: true, perms: scenario.perms, answers: { "GET /api/me/sessions": { sessions: [] } } });
-        const tag = `${scenario.label} ${width}×${height}`;
-        try {
-          await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-          const base = await p.page.evaluate(() => {
-            const bar = document.querySelector("#mobile-nav");
-            const rect = bar ? bar.getBoundingClientRect() : null;
-            const style = bar ? getComputedStyle(bar) : null;
-            const views = [...document.querySelectorAll("[role=tab][id^=nav-]")].filter((b) => !b.hidden && !b.closest("[hidden]")).map((b) => b.id.slice(4));
-            const barViews = bar ? [...bar.querySelectorAll("[data-view]")].map((b) => b.dataset.view) : [];
-            return { hasBar: !!bar, rect: rect && { top: rect.top, bottom: rect.bottom, height: rect.height, width: rect.width }, position: style?.position, views, barViews, sheet: !!document.querySelector("#mobile-sections") };
-          });
-          if (!check(base.hasBar, `${tag}: no existe #mobile-nav`)) return;
-          check(base.views.length > 0, `${tag}: la cuenta no muestra ninguna sección en [role=tab][id^=nav-]`);
-          check(base.rect.height > 0 && base.rect.width > 0 && Math.abs(base.rect.bottom - height) <= 2 && ["fixed", "sticky"].includes(base.position), `${tag}: #mobile-nav no está fija abajo (posición ${base.position}, caja ${JSON.stringify(base.rect)}, alto ventana ${height})`);
-          check(base.barViews.length === 4 && new Set(base.barViews).size === 4, `${tag}: #mobile-nav debe tener 4 secciones distintas; tiene ${base.barViews.length}: ${base.barViews.join(", ")}`);
-          check(base.barViews.every((v) => base.views.includes(v)), `${tag}: la barra incluye secciones no permitidas: ${base.barViews.filter((v) => !base.views.includes(v)).join(", ")}`);
-          if (!scenario.perms) {
-            check(["players", "map", "incidents", "chat"].every((v) => base.barViews.includes(v)), `${tag}: con todos los permisos la barra debe llevar Jugadores, Mapa, Incidencias y Chat; lleva: ${base.barViews.join(", ")}`);
-          } else {
-            check(base.barViews.includes("players") && base.barViews.includes("map"), `${tag}: la barra debe incluir Jugadores y Mapa; lleva: ${base.barViews.join(", ")}`);
-            check(!base.barViews.includes("chat") && !base.barViews.includes("incidents"), `${tag}: la barra muestra secciones sin permiso: ${base.barViews.join(", ")}`);
-          }
-          if (!check(base.sheet, `${tag}: no existe #mobile-sections`)) return;
-
-          // Abrir la hoja con «Más».
-          const moreOpen = await tapAt(p.page, "#mobile-more");
-          if (!check(moreOpen, `${tag}: no se puede tocar #mobile-more («Más»)`) ) return;
-          const sheetOpen = await p.until(() => p.page.evaluate(() => { const s = document.querySelector("#mobile-sections"); return !!s && !s.hidden && s.getClientRects().length > 0; }));
-          if (!check(sheetOpen, `${tag}: #mobile-more no abre #mobile-sections`)) return;
-          const sheetInfo = await p.page.evaluate(() => {
-            const sheet = document.querySelector("#mobile-sections");
-            const buttons = [...sheet.querySelectorAll("[data-view]")];
-            const visibleBox = (el) => { if (!el || !el.getClientRects().length) return null; const cs = getComputedStyle(el); if (cs.display === "none" || cs.visibility === "hidden") return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top >= -1 && r.bottom <= innerHeight + 1 && r.left >= -1 && r.right <= innerWidth + 1; };
-            return {
-              views: buttons.map((b) => b.dataset.view),
-              controls: Object.fromEntries(["#open-health", "#refresh", "#logout", "#my-sessions"].map((sel) => {
-                const el = sheet.querySelector(sel);
-                return [sel, { present: !!el, visible: !!visibleBox(el), disabled: !!el?.disabled, inSheet: !!el && sheet.contains(el) }];
-              })),
-              theme: (() => { const t = sheet.querySelector(".theme-switch"); return { present: !!t, visible: !!visibleBox(t), labels: t ? [...t.querySelectorAll("label")].filter((l) => visibleBox(l)).length : 0 }; })(),
-            };
-          });
-          check(base.views.every((v) => sheetInfo.views.includes(v)) && sheetInfo.views.length >= base.views.length, `${tag}: #mobile-sections no trae todas las secciones permitidas (faltan: ${base.views.filter((v) => !sheetInfo.views.includes(v)).join(", ")})`);
-          for (const [sel, info] of Object.entries(sheetInfo.controls)) {
-            check(info.present && info.inSheet, `${tag}: ${sel} no está dentro de #mobile-sections`);
-            check(info.visible, `${tag}: ${sel} no está a la vista en la hoja abierta`);
-            check(!info.disabled, `${tag}: ${sel} está desactivado en la hoja`);
-          }
-          check(sheetInfo.theme.present && sheetInfo.theme.visible && sheetInfo.theme.labels === 3, `${tag}: el selector de tema no está a la vista en la hoja (visible=${sheetInfo.theme.visible}, opciones=${sheetInfo.theme.labels})`);
-
-          // Utilizables: tema, actualizar, salud y mi perfil.
-          const tappedTheme = await tapAt(p.page, '#mobile-sections .theme-switch label:has(input[value="light"])');
-          if (check(tappedTheme, `${tag}: no se puede tocar la opción Claro del tema`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector('#mobile-sections .theme-switch input[value="light"]')?.checked === true)), `${tag}: tocar el tema Claro no cambia el selector`);
-          }
-          const stateRoute = "GET /api/servers/nexo-1/state";
-          const beforeRefresh = p.count(stateRoute);
-          const tappedRefresh = await tapAt(p.page, "#mobile-sections #refresh");
-          if (check(tappedRefresh, `${tag}: no se puede tocar #refresh en la hoja`)) {
-            check(await p.until(() => p.count(stateRoute) > beforeRefresh), `${tag}: #refresh no vuelve a pedir ${stateRoute}`);
-          }
-          const tappedHealth = await tapAt(p.page, "#mobile-sections #open-health");
-          if (check(tappedHealth, `${tag}: no se puede tocar #open-health en la hoja`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open === true)), `${tag}: #open-health no abre #health-dialog`);
-            await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open !== true));
-          }
-          // La hoja sigue abierta tras los diálogos; si se cerró, se vuelve a abrir.
-          if (await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)) {
-            await tapAt(p.page, "#mobile-more");
-            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-          }
-          const tappedMine = await tapAt(p.page, "#mobile-sections #my-sessions");
-          if (check(tappedMine, `${tag}: no se puede tocar #my-sessions en la hoja`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open === true)), `${tag}: #my-sessions no abre #my-sessions-dialog`);
-            await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open !== true));
-          }
-          if (await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)) {
-            await tapAt(p.page, "#mobile-more");
-            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-          }
-          await p.page.keyboard.press("Escape");
-          const closedEsc = await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length));
-          check(closedEsc, `${tag}: Escape no cierra #mobile-sections`);
-          check(await p.page.evaluate(() => document.activeElement?.id === "mobile-more"), `${tag}: al cerrar la hoja con Escape el foco debe volver a #mobile-more (está en ${await p.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName)})`);
-          // Tocar fuera cierra.
-          await tapAt(p.page, "#mobile-more");
-          await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-          await p.page.touchscreen.tap(width / 2, 100);
-          check(await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)), `${tag}: tocar fuera no cierra #mobile-sections`);
-
-          // Recorrer todas las secciones permitidas.
-          for (const view of base.views) {
-            const inBar = base.barViews.includes(view);
-            let tapped;
-            if (inBar) {
-              tapped = await tapAt(p.page, `#mobile-nav [data-view="${view}"]`);
-            } else {
-              await tapAt(p.page, "#mobile-more");
-              const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-              if (!opened) { check(false, `${tag} ${view}: no se pudo abrir «Más»`); continue; }
-              tapped = await tapAt(p.page, `#mobile-sections [data-view="${view}"]`);
-            }
-            if (!check(tapped, `${tag} ${view}: no se pudo tocar su botón ${inBar ? "de la barra" : "de la hoja"}`)) continue;
-            const shown = await p.until(() => p.page.evaluate((name) => {
-              const section = document.getElementById("tab-" + name);
-              return !!section && !section.hidden && section.getClientRects().length > 0;
-            }, view));
-            check(shown, `${tag} ${view}: tocar su botón no abre la sección #tab-${view}`);
-            if (!shown) continue;
-            await p.until(async () => p.page.evaluate((name) => {
-              const section = document.getElementById("tab-" + name);
-              return !section || (!/Cargando/.test(section.innerText) && !section.querySelector('[aria-busy="true"]'));
-            }, view));
-            await sleep(35);
-            check(await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length), `${tag} ${view}: la hoja no se cierra al elegir la sección`);
-            const aria = await p.page.evaluate((name) => {
-              const barButton = document.querySelector(`#mobile-nav [data-view="${name}"]`);
-              const more = document.querySelector("#mobile-more");
-              return { inBar: !!barButton, bar: barButton?.getAttribute("aria-current"), more: more?.getAttribute("aria-current") };
-            }, view);
-            if (aria.inBar) check(aria.bar === "page", `${tag} ${view}: el botón de la barra no lleva aria-current="page"`);
-            else check(aria.more === "page", `${tag} ${view}: «Más» no lleva aria-current="page" cuando la sección actual no está en la barra`);
-
-            // Al final, lo último visible de la sección no queda bajo la barra.
-            await p.page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-            await frames(p.page);
-            const bottom = await p.page.evaluate((name) => {
-              const bar = document.querySelector("#mobile-nav")?.getBoundingClientRect();
-              const section = document.getElementById("tab-" + name);
-              const clipped = (el) => {
-                for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
-                  const cs = getComputedStyle(p);
-                  const oy = /(auto|scroll|hidden|clip)/.test(cs.overflowY), ox = /(auto|scroll|hidden|clip)/.test(cs.overflowX);
-                  if (!oy && !ox) continue;
-                  const pr = p.getBoundingClientRect(), er = el.getBoundingClientRect();
-                  if (oy && (er.bottom > pr.bottom + 1 || er.top < pr.top - 1)) return true;
-                  if (ox && (er.right > pr.right + 1 || er.left < pr.left - 1)) return true;
-                }
-                return false;
-              };
-              let maxBottom = -Infinity, who = null;
-              if (section) {
-                for (const el of section.querySelectorAll("*")) {
-                  if (!el.getClientRects().length || el.closest(".sr-only")) continue;
-                  const cs = getComputedStyle(el);
-                  if (cs.display === "none" || cs.visibility === "hidden") continue;
-                  const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim());
-                  const interactive = el.matches("button, a[href], input, select, textarea, label, summary, .marker, img, canvas, table");
-                  if (!hasText && !interactive) continue;
-                  const r = el.getBoundingClientRect();
-                  if (r.width < 1 || r.height < 1) continue;
-                  if (clipped(el)) continue;
-                  if (r.bottom > maxBottom) { maxBottom = r.bottom; who = el.id || el.className || el.tagName; }
-                }
-              }
-              return { barTop: bar?.top ?? innerHeight, maxBottom, who: String(who).slice(0, 60), y: Math.round(scrollY), docH: document.documentElement.scrollHeight };
-            }, view);
-            check(bottom.maxBottom <= bottom.barTop + 1, `${tag} ${view}: lo último de la vista (${bottom.who}, borde inferior ${Math.round(bottom.maxBottom)}) queda debajo de la barra (empieza en ${Math.round(bottom.barTop)})`);
-          }
-
-          // Contadores de la barra/hoja coherentes con los avisos de cada sección.
-          const counts = await p.page.evaluate(() => {
-            const out = [];
-            for (const source of document.querySelectorAll(".tabs .count[id^=nav-]")) {
-              if (source.hidden || !source.textContent.trim() || source.textContent.trim() === "—") continue;
-              const view = source.id.replace(/^nav-/, "").replace(/-count$/, "");
-              const buttons = [...document.querySelectorAll(`#mobile-nav [data-view="${view}"], #mobile-sections [data-view="${view}"]`)];
-              out.push({ view, text: source.textContent.trim(), buttons: buttons.map((b) => b.textContent.trim()) });
-            }
-            return out;
-          });
-          for (const item of counts) {
-            check(item.buttons.length >= 2 && item.buttons.every((text) => text.includes(item.text)), `${tag}: el contador de ${item.view} (${item.text}) no se ve en sus botones móviles (${item.buttons.join(" / ") || "sin botones"})`);
-          }
-        } finally { await p.close(); }
-      }));
-    }
-
-    // Salir: comprobar en un panel desechable que el botón de la hoja hace la petición.
-    const out = await open({ width: 390, height: 844, touch: true });
-    try {
-      await out.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      const logoutSeen = [];
-      out.page.on("request", (req) => { try { if (req.method() === "POST" && new URL(req.url()).pathname === "/logout") logoutSeen.push(req.method()); } catch { /* Ignorar. */ } });
-      await tapAt(out.page, "#mobile-more");
-      await out.until(() => out.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-      const tapped = await tapAt(out.page, "#mobile-sections #logout");
-      check(tapped, "salir 390×844: no se puede tocar #logout en la hoja");
-      check(await out.until(() => logoutSeen.length > 0), "salir 390×844: #logout no pide POST /logout");
-    } finally { await out.close(); }
-  });
-
-  // M3. Objetivos táctiles, textos y campos.
-  await part("M3", async (check) => {
-    await Promise.all(WIDTHS.map(async ([width, height]) => {
-      const p = await open({ width, height, touch: true });
-      try {
-        await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-        const nav = await viewsOf(p);
-        if (!check(nav.hasBar && nav.hasSheet, `${width}×${height}: falta ${!nav.hasBar ? "#mobile-nav" : "#mobile-sections"} para medir tamaños`)) return;
-        const measure = (selector) => p.page.evaluate(({ fn, sel }) => {
-          const f = new Function(fn + "; return measureScope;")();
-          return f(document.querySelector(sel));
-        }, { fn: M3_FN, sel: selector });
-        const report = (scope, result) => {
-          if (!result) return check(false, `${width}×${height} ${scope}: no se encontró el contenedor para medir`);
-          check(result.count === 0, `${width}×${height} ${scope}: ${result.count} problemas de tamaño o texto; peores: ${result.worst.map((i) => `${i.sel} ${i.desc}`).join("; ")}`);
-        };
-        for (const view of nav.views) {
-          if (!check(await showView(p, view.name, nav.barViews), `${width}×${height} ${view.name}: no se pudo abrir la sección para medir`)) continue;
-          report(`sección ${view.name}`, await measure(`#tab-${view.name}`));
-        }
-        await tapAt(p.page, "#mobile-more");
-        await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
-        report("hoja «Más»", await measure("#mobile-sections"));
-        await p.page.keyboard.press("Escape");
-        await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length));
-
-        if (await showView(p, "players", nav.barViews)) {
-          const opened = await tapLocator(p.page, "#players-body [data-card]");
-          if (check(opened, `${width}×${height} ficha de jugador: no se pudo abrir desde Jugadores`)) {
-            await p.until(() => p.page.evaluate(() => {
-              const d = document.querySelector("#detail");
-              return d?.open === true && /Ficha de jugador/.test(document.querySelector("#detail-kind")?.textContent || "") && (document.querySelector("#detail-overview")?.innerText || "").trim().length > 5;
-            }));
-            await sleep(35);
-            report("ficha de jugador", await measure("#detail"));
-            await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true));
-          }
-        }
-        if (await showView(p, "groups", nav.barViews)) {
-          const opened = await tapLocator(p.page, "#groups-body tr[data-group] button");
-          if (check(opened, `${width}×${height} ficha de grupo: no se pudo abrir desde Grupos`)) {
-            await p.until(() => p.page.evaluate(() => {
-              const d = document.querySelector("#detail");
-              return d?.open === true && /Ficha de grupo/.test(document.querySelector("#detail-kind")?.textContent || "");
-            }));
-            await sleep(35);
-            report("ficha de grupo", await measure("#detail"));
-            await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true));
-          }
-        }
-      } finally { await p.close(); }
-    }));
-  });
-
-  // M4. Sin desbordar a lo ancho, con nombres largos y sin XSS.
-  await part("M4", async (check) => {
-    const long60 = "L".repeat(60), group24 = "G".repeat(24);
-    const xss = '<img src=x onerror="window.__xss=1">';
-    const groupId = stateBody.groups[0].id;
-    const customState = copy(stateBody);
-    customState.players[0].name = long60;
-    customState.players[0].dayz_name = long60;
-    customState.players[0].steam_name = long60;
-    customState.players[0].group_name = group24;
-    customState.players[0].group_id = groupId;
-    customState.players[1].name = xss;
-    customState.players[1].dayz_name = xss;
-    customState.players[1].steam_name = xss;
-    customState.players[1].group_name = group24;
-    customState.players[1].group_id = groupId;
-    customState.groups[0].name = group24;
-    customState.groups[0].leader_name = long60;
-    customState.groups[0].member_count = 2;
-    customState.groups[0].members_online = 1;
-    customState.groups[0].members = [
-      { steam64: "76561190000000001", name: long60, join_uptime_ms: 167104, online: false },
-      { steam64: "76561190000000002", name: xss, join_uptime_ms: 167104, online: true },
-    ];
-    const customMap = copy(recorded["GET /api/servers/nexo-1/map"].body);
-    customMap.players[0].name = long60;
-    customMap.players[1].name = xss;
-    customMap.flags[0].name = group24;
-    const answers = { "GET /api/servers/nexo-1/state": customState, "GET /api/servers/nexo-1/map": customMap };
-
-    await Promise.all(WIDTHS.map(async ([width, height]) => {
-      const p = await open({ width, height, touch: true, answers });
-      try {
-        await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-        const nav = await viewsOf(p);
-        if (!check(nav.hasBar && nav.hasSheet, `${width}×${height}: falta ${!nav.hasBar ? "#mobile-nav" : "#mobile-sections"} para recorrer las secciones`)) return;
-        const measureOverflow = (selector) => p.page.evaluate(({ src, sel }) => {
-          const f = new Function(src + "; return overflowScope;")();
-          return f(document.querySelector(sel));
-        }, { src: M3_FN + M4_FN, sel: selector });
-        for (const view of nav.views) {
-          if (!check(await showView(p, view.name, nav.barViews), `${width}×${height} ${view.name}: no se pudo abrir la sección`)) continue;
-          const result = await measureOverflow(`#tab-${view.name}`);
-          if (!result) { check(false, `${width}×${height} ${view.name}: no se encontró la sección`); continue; }
-          const worst = result.issues.slice(0, 3).map((i) => `${i.sel} ${i.desc}`).join("; ");
-          check(result.docOverflow <= 1 && result.issues.length === 0, `${width}×${height} ${view.name}: ancho del documento ${result.docOverflow} px de más; ${result.issues.length} textos fuera o cortados${worst ? " — " + worst : ""}`);
-          if (view.name === "players") {
-            const xssInfo = await p.page.evaluate((payload) => {
-              const section = document.getElementById("tab-players");
-              const text = section?.innerText || "";
-              return { executed: window.__xss !== undefined, shown: text.includes(payload), longShown: text.includes("L".repeat(60)), img: !!section?.querySelector('img[src="x"]') };
-            }, xss);
-            check(!xssInfo.executed, `${width}×${height}: el nombre con <img onerror> se ha ejecutado (window.__xss existe)`);
-            check(xssInfo.shown && !xssInfo.img, `${width}×${height}: el nombre con <img onerror> no se lee tal cual (mostrado=${xssInfo.shown}, img=${xssInfo.img})`);
-            check(xssInfo.longShown, `${width}×${height}: no se ve el nombre de 60 letras en Jugadores`);
-          }
-        }
-        check(await p.page.evaluate(() => window.__xss === undefined), `${width}×${height}: window.__xss existe tras recorrer las secciones`);
-      } finally { await p.close(); }
-    }));
-  });
-
-  // M5. Gestos del mapa con el dedo.
-  await part("M5", async (check) => {
-    const offsets = [[-300, -300], [0, -300], [300, -300], [-300, 0], [300, 0], [-300, 300], [0, 300], [300, 300]];
-    const mapBody = {
-      ok: true, world_size: 15360, has_image: false, flags: [],
-      players: offsets.map(([dx, dz], i) => ({
-        uid: "map-p" + (i + 1), steam64: "7656119" + String(10000 + i).padStart(10, "0"),
-        name: "Jugador" + (i + 1), x: 7680 + dx, z: 7680 + dz, event: "connected", age_seconds: 5,
-        online: i % 2 === 0, group_id: null,
-      })),
+    return {
+      y: top.y, height: top.height, title: document.querySelector(`#tab-${id} h1`).getBoundingClientRect().top,
+      name: pen.measureText(name).width <= select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) + 1, read,
+      out: ["#server-select", "#server-current .server-status", "#search-toggle", "#open-incidents", "#open-mentions"].filter((s) => {
+        const el = document.querySelector(s);
+        return !el?.checkVisibility({ visibilityProperty: true }) || !inside(el.getBoundingClientRect());
+      }),
     };
-    const names = Object.fromEntries(mapBody.players.map((pl) => ["player:" + pl.uid, pl.name]));
-    const answers = { "GET /api/servers/nexo-1/map": mapBody };
-    for (const pl of mapBody.players) {
-      answers[`GET /api/servers/nexo-1/players/${pl.steam64}/identity`] = { steam64: pl.steam64, name: pl.name, dayz_name: pl.name, steam_name: pl.name, avatar_url: "", notes: {} };
-      answers[`GET /api/servers/nexo-1/players/${pl.steam64}/cftools`] = {};
-      answers[`GET /api/servers/nexo-1/players/${pl.steam64}/inventory`] = {};
+  }, id);
+  check(at.y === 0 && at.height <= 64 && at.title >= at.height && at.title < 90, `${id}: la cabecera va de ${at.y} a ${at.y + at.height} y el título empieza en ${at.title}`);
+  check(!at.out.length, `${id}: no se ve en la cabecera ${at.out.join(", ")}`);
+  check(at.name && /en línea/i.test(at.read), `${id}: en la cabecera no se leen enteros el servidor y su estado («${at.read}»)`);
+}
+// M1 y M2. Al final de la sección se lee todo por encima de la barra, y arriba sigue habiendo como mucho 64 px fijos.
+async function ending(page, check, id) {
+  const at = await page.evaluate((id) => {
+    scrollTo(0, document.documentElement.scrollHeight);
+    const nav = document.getElementById("mobile-nav").getBoundingClientRect(), view = document.getElementById("tab-" + id);
+    let fixed = 0, low = view.getBoundingClientRect().bottom, last = id;
+    for (const el of document.querySelectorAll("body *")) {
+      if (!el.getClientRects().length || !/fixed|sticky/.test(getComputedStyle(el).position)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.top <= .5 && r.width > 1 && r.height > 1 && r.height <= innerHeight / 2) fixed = Math.max(fixed, r.bottom);
     }
+    // Lo que se sale de una caja con su propio desplazamiento no cuenta: se ve al moverla.
+    const hidden = (el) => {
+      const r = el.getBoundingClientRect();
+      for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+        const style = getComputedStyle(box), b = box.getBoundingClientRect();
+        if (style.overflowY !== "visible" && (r.bottom > b.bottom + 1 || r.top < b.top - 1)) return true;
+      }
+      return false;
+    };
+    for (const el of view.querySelectorAll("*")) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom <= low || r.width < 1 || r.height < 1 || el.closest(".sr-only") || !el.checkVisibility({ visibilityProperty: true })) continue;
+      if (!el.matches("button, a[href], input, select, textarea, label, summary, img, canvas, table") && ![...el.childNodes].some((n) => n.nodeType === 3 && n.data.trim())) continue;
+      if (!hidden(el)) { low = r.bottom; last = el.id || el.className || el.tagName; }
+    }
+    return { bar: nav.bottom === innerHeight, top: nav.top, low, last, fixed };
+  }, id);
+  check(at.bar && at.low <= at.top + 1, `${id}: al final, «${at.last}» acaba en ${Math.round(at.low)} y la barra empieza en ${Math.round(at.top)}${at.bar ? "" : ", sin llegar al borde de abajo"}`);
+  check(at.fixed <= 64, `${id}: al bajar, lo fijo de arriba ocupa ${at.fixed} px`);
+}
 
-    await Promise.all(WIDTHS.map(async ([width, height]) => {
-      const p = await open({ width, height, touch: true, answers });
-      const tag = `${width}×${height} M5`;
-      try {
-        await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-        const nav = await viewsOf(p);
-        if (!check(nav.hasBar, `${tag}: no existe #mobile-nav`)) return;
-        if (!check(await showView(p, "map", nav.barViews), `${tag}: no se pudo abrir Mapa`)) return;
-        const loaded = await p.until(() => p.page.evaluate(() => {
-          const ms = [...document.querySelectorAll('#markers [data-marker^="player:"]')];
-          return ms.length >= 8 && ms.every((m) => m.getClientRects().length > 0 && !m.hidden);
-        }));
-        if (!check(loaded, `${tag}: no aparecen los 8 marcadores del mapa`)) return;
-        await frames(p.page);
-        const positions = () => p.page.evaluate(() => {
-          const out = {};
-          for (const el of document.querySelectorAll('#markers [data-marker^="player:"]')) {
-            if (el.hidden || !el.getClientRects().length) continue;
-            const r = el.getBoundingClientRect();
-            out[el.dataset.marker] = { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, label: el.getAttribute("aria-label") || "" };
-          }
-          return out;
-        });
-        const stageBox = () => p.page.evaluate(() => { const r = document.querySelector("#map-stage").getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height, right: r.right, bottom: r.bottom }; });
-        const somethingOpened = () => p.page.evaluate(() => {
-          const d = document.querySelector("#detail"), menu = document.querySelector("#player-menu");
-          return (d?.open === true) || (!!menu && !menu.hidden && menu.getClientRects().length > 0);
-        });
-        const spreadOf = (pos) => {
-          const ks = Object.keys(pos); let best = 0;
-          for (let i = 0; i < ks.length; i++) for (let j = i + 1; j < ks.length; j++) best = Math.max(best, Math.hypot(pos[ks[i]].x - pos[ks[j]].x, pos[ks[i]].y - pos[ks[j]].y));
-          return best;
-        };
+async function dialogs(p, width, check) {
+  const { page } = p;
+  async function popup(trigger, dialog, ready, shot) {
+    const source = page.locator(trigger).first();
+    await source.tap();
+    await page.waitForSelector(dialog + "[open]");
+    if (ready) await page.locator(ready).first().waitFor({ state: "visible" });
+    await audit(page, check, dialog + " desde " + trigger);
+    if (shot && width === 390) await p.shot(shot);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(dialog, { state: "hidden" });
+    check(await p.until(() => source.evaluate(el => el === document.activeElement)), "al cerrar " + dialog + ", el foco no vuelve a " + trigger);
+  }
+  await go(page, "players", check);
+  await popup("#players-body .row-link", "#detail", "#detail-overview .profile-name", "390-ficha");
+  await go(page, "groups", check);
+  await popup("#groups-body .row-link", "#detail", "#detail-title");
+  await go(page, "incidents", check);
+  await popup("#incidents-body [data-focus^='incident:']", "#incident-detail", "#incident-facts dt");
+  await go(page, "chatty", check);
+  await popup("#chatty-matches-body [data-match-incident]", "#incident-detail", "#incident-facts dt");
+  await go(page, "tasks", check);
+  await popup("#task-open-7", "#task-detail", "#task-comments > *");
+  await popup("#task-new", "#task-editor", "#task-description");
+  await page.tap(more);
+  const before = p.count("GET /api/servers/nexo-1/state");
+  await page.tap(sheet + " #refresh");
+  // El panel ya los pide solo cada 15 s: con más margen, valdría esa petición por la del botón.
+  check(await p.until(() => p.count("GET /api/servers/nexo-1/state") > before, 2000), "Actualizar no vuelve a pedir los datos");
+  await popup("#open-health", "#health-dialog", "#health");
+  await popup("#my-sessions", "#my-sessions-dialog", "#mine-list tr, #mine-list .empty");
+  await page.keyboard.press("Escape");
+  await page.click("#search-toggle");
+  await page.fill("#global-search", "Dev");
+  check(!await page.isVisible(bar), "la barra sigue a la vista mientras se escribe en la búsqueda");
+  await page.waitForSelector("#search-results [role=option]");
+  await audit(page, check, "búsqueda");
+  await page.click("#search-close");
+  check(await focused(page, "#search-toggle"), "al cerrar la búsqueda, el foco no vuelve a su botón");
+  await popup("#open-mentions", "#task-mentions", "#task-mentions-title");
+}
 
-        const zooms = await p.page.evaluate(() => ["#zoom-in", "#zoom-out"].map((sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { w: r.width, h: r.height, visible: el.getClientRects().length > 0 && !el.hidden }; }));
-        check(zooms[0] && zooms[1] && zooms.every((z) => z.visible && z.w >= 43.5 && z.h >= 43.5), `${tag}: #zoom-in/#zoom-out deben medir 44×44; miden ${zooms.map((z) => z ? Math.round(z.w) + "×" + Math.round(z.h) : "ausente").join(" y ")}`);
-
-        // Acercar lo suficiente para que haya sitio donde mover.
-        let pos = await positions();
-        for (let i = 0; i < 8 && spreadOf(pos) < 60; i++) {
-          await tapAt(p.page, "#zoom-in");
-          await frames(p.page);
-          await sleep(20);
-          pos = await positions();
-        }
-        check(spreadOf(pos) >= 50, `${tag}: tras pulsar #zoom-in los marcadores apenas se separan (${Math.round(spreadOf(pos))} px)`);
-
-        const checkMoved = async (before, after, expectX, expectY, what) => {
-          const common = Object.keys(before).filter((k) => after[k]);
-          const ok = common.length >= 4 && common.every((k) => Math.abs(after[k].x - before[k].x - expectX) <= 12 && Math.abs(after[k].y - before[k].y - expectY) <= 12);
-          const sample = common.slice(0, 4).map((k) => `${Math.round(after[k].x - before[k].x)},${Math.round(after[k].y - before[k].y)}`).join(" ");
-          check(ok, `${tag}: ${what} debería mover los marcadores ${expectX},${expectY} px (±12); se movieron: ${sample || "ninguno"} (visibles antes ${Object.keys(before).length}, después ${Object.keys(after).length})`);
-        };
-
-        // Arrastrar 80 px desde el terreno.
-        let stage = await stageBox();
-        let before = await positions();
-        await p.drag([stage.x + 24, stage.y + stage.h - 24], [stage.x + 104, stage.y + stage.h - 24], 8);
-        await frames(p.page); await sleep(30);
-        let after = await positions();
-        await checkMoved(before, after, 80, 0, "arrastrar 80 px desde el terreno");
-        check(!(await somethingOpened()), `${tag}: arrastrar desde el terreno no debe abrir nada`);
-
-        // Arrastrar 80 px desde un marcador (hacia el otro lado, para volver al centro).
-        pos = after;
-        stage = await stageBox();
-        const cx = stage.x + stage.w / 2, cy = stage.y + stage.h / 2;
-        const markerKey = Object.keys(pos).sort((a, b) => Math.hypot(pos[a].x - cx, pos[a].y - cy) - Math.hypot(pos[b].x - cx, pos[b].y - cy))[0];
-        before = pos;
-        await p.drag([pos[markerKey].x, pos[markerKey].y], [pos[markerKey].x - 80, pos[markerKey].y], 8);
-        await frames(p.page); await sleep(30);
-        after = await positions();
-        await checkMoved(before, after, -80, 0, "arrastrar 80 px desde un marcador");
-        check(!(await somethingOpened()), `${tag}: arrastrar desde un marcador no debe abrir nada`);
-
-        // Dos dedos: de 80 a 160 px de separación alrededor del punto medio de dos marcadores.
-        pos = after; stage = await stageBox();
-        const keys = Object.keys(pos);
-        let pair = null;
-        for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
-          const a = pos[keys[i]], b = pos[keys[j]], d = Math.hypot(a.x - b.x, a.y - b.y);
-          if (d < 30) continue;
-          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-          if (mx - stage.x < 90 || stage.right - mx < 90 || my - stage.y < 50 || stage.bottom - my < 50) continue;
-          const score = Math.hypot(mx - (stage.x + stage.w / 2), my - (stage.y + stage.h / 2));
-          if (!pair || score < pair.score) pair = { a: keys[i], b: keys[j], mx, my, d, score };
-        }
-        if (!check(!!pair, `${tag}: no hay dos marcadores visibles para hacer pinza`)) return;
-        const beforeDist = pair.d;
-        const beforeMid = { x: pair.mx, y: pair.my };
-        await p.fingers("touchStart", [[pair.mx - 40, pair.my], [pair.mx + 40, pair.my]]);
-        for (const half of [50, 60, 70, 80]) await p.fingers("touchMove", [[pair.mx - half, pair.my], [pair.mx + half, pair.my]]);
-        await frames(p.page); await sleep(40);
-        const pinched = await positions();
-        if (!check(!!pinched[pair.a] && !!pinched[pair.b], `${tag}: los marcadores de la pinza desaparecen`)) { await p.fingers("touchEnd", []); return; }
-        const afterDist = Math.hypot(pinched[pair.a].x - pinched[pair.b].x, pinched[pair.a].y - pinched[pair.b].y);
-        const afterMid = { x: (pinched[pair.a].x + pinched[pair.b].x) / 2, y: (pinched[pair.a].y + pinched[pair.b].y) / 2 };
-        check(afterDist / beforeDist >= 1.6 && afterDist / beforeDist <= 2.4, `${tag}: la pinza de 80 a 160 px debe doblar la distancia entre marcadores; pasó de ${Math.round(beforeDist)} a ${Math.round(afterDist)} px (×${(afterDist / beforeDist).toFixed(2)})`);
-        const midMove = Math.hypot(afterMid.x - beforeMid.x, afterMid.y - beforeMid.y);
-        check(midMove <= 15, `${tag}: la pinza no debe mover el punto medio más de 15 px; se movió ${Math.round(midMove)} px`);
-
-        // Levantar un dedo: no debe haber salto; luego se sigue moviendo con un dedo.
-        const liftBefore = pinched;
-        await p.fingers("touchEnd", [[pair.mx - 80, pair.my, 0]]);
-        await frames(p.page); await sleep(25);
-        const liftAfter = await positions();
-        let jump = 0;
-        for (const k of Object.keys(liftBefore)) if (liftAfter[k]) jump = Math.max(jump, Math.hypot(liftAfter[k].x - liftBefore[k].x, liftAfter[k].y - liftBefore[k].y));
-        check(jump <= 3, `${tag}: al levantar un dedo los marcadores saltan ${Math.round(jump)} px (máximo 3)`);
-        let prev = liftAfter, moved = 0;
-        for (const dx of [-10, -20, -30]) {
-          await p.fingers("touchMove", [[pair.mx + 80 + dx, pair.my, 1]]);
-          await frames(p.page); await sleep(15);
-          const cur = await positions();
-          let step = 0;
-          for (const k of Object.keys(prev)) if (cur[k]) step = Math.max(step, Math.hypot(cur[k].x - prev[k].x, cur[k].y - prev[k].y));
-          check(step <= 15, `${tag}: al seguir con el otro dedo hay un salto de ${Math.round(step)} px (máximo 15)`);
-          moved += step; prev = cur;
-        }
-        await p.fingers("touchEnd", []);
-        await frames(p.page); await sleep(20);
-        check(Math.abs(moved - 30) <= 6, `${tag}: el otro dedo arrastra 30 px y el mapa se mueve ${Math.round(moved)}`);
-
-        // touchCancel a medias y después un arrastre normal.
-        await p.fingers("touchStart", [[pair.mx - 30, pair.my], [pair.mx + 30, pair.my]]);
-        await p.fingers("touchMove", [[pair.mx - 50, pair.my], [pair.mx + 50, pair.my]]);
-        await p.fingers("touchCancel", []);
-        await frames(p.page); await sleep(25);
-        stage = await stageBox();
-        before = await positions();
-        await p.drag([stage.x + 24, stage.y + stage.h - 24], [stage.x + 104, stage.y + stage.h - 24], 8);
-        await frames(p.page); await sleep(30);
-        after = await positions();
-        await checkMoved(before, after, 80, 0, "tras touchCancel el siguiente arrastre");
-
-        // Toque corto en un marcador: abre algo de ese jugador.
-        pos = after;
-        const tapKey = Object.keys(pos).sort((a, b) => Math.hypot(pos[a].x - (stage.x + stage.w / 2), pos[a].y - (stage.y + stage.h / 2)) - Math.hypot(pos[b].x - (stage.x + stage.w / 2), pos[b].y - (stage.y + stage.h / 2)))[0];
-        const wantedName = names[tapKey] || (pos[tapKey].label.split(" · ")[0]);
-        await sleep(200);
-        await p.page.touchscreen.tap(pos[tapKey].x, pos[tapKey].y);
-        const opened = await p.until(() => p.page.evaluate(() => {
-          const d = document.querySelector("#detail"), menu = document.querySelector("#player-menu");
-          return (d?.open === true) || (!!menu && !menu.hidden && menu.getClientRects().length > 0);
-        }));
-        if (check(opened, `${tag}: un toque corto en un marcador no abre #detail ni #player-menu`)) {
-          const openedText = await p.page.evaluate(() => {
-            const d = document.querySelector("#detail"), menu = document.querySelector("#player-menu");
-            if (d?.open) return d.innerText;
-            return menu?.innerText || "";
-          });
-          check(openedText.includes(wantedName), `${tag}: el toque en el marcador de ${wantedName} no abre algo de ese jugador; texto: «${openedText.slice(0, 120).replace(/\s+/g, " ")}»`);
-        }
-      } finally { await p.close(); }
-    }));
-  });
-
-  // M6. Mapa grande y página desplazable desde main.
-  await part("M6", async (check) => {
-    await Promise.all(WIDTHS.map(async ([width, height]) => {
-      const p = await open({ width, height, touch: true });
-      const tag = `${width}×${height} M6`;
-      try {
-        await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-        const nav = await viewsOf(p);
-        if (!check(nav.hasBar, `${tag}: no existe #mobile-nav`)) return;
-        if (!check(await showView(p, "map", nav.barViews), `${tag}: no se pudo abrir Mapa`)) return;
-        await p.until(() => p.page.evaluate(() => document.querySelectorAll("#markers [data-marker]").length > 0));
-        await frames(p.page);
-        const stage = await p.page.evaluate(() => { const el = document.querySelector("#map-stage"); if (!el) return null; const r = el.getBoundingClientRect(); return { h: r.height, innerH: innerHeight, ratio: r.height / innerHeight }; });
-        check(stage && stage.ratio >= 0.6, `${tag}: #map-stage ocupa ${stage ? Math.round(stage.ratio * 100) : 0} % del alto (${stage ? Math.round(stage.h) + " de " + stage.innerH + " px" : "ausente"}); mínimo 60 %`);
-        await p.page.evaluate(() => window.scrollTo(0, 0));
-        await frames(p.page);
-        const point = await p.page.evaluate(() => {
-          const main = document.querySelector("main");
-          if (!main) return null;
-          for (let y = 70; y < innerHeight - 70; y += 8) {
-            for (let x = 8; x < innerWidth - 8; x += 8) {
-              const el = document.elementFromPoint(x, y);
-              if (!el || !main.contains(el)) continue;
-              if (el.closest("#map-stage, #mobile-nav, #mobile-sections, button, a, input, select, textarea, label, summary, [role=button]")) continue;
-              return { x, y, tag: el.tagName, id: el.id };
-            }
-          }
-          return null;
-        });
-        if (!check(!!point, `${tag}: no hay ningún punto de main fuera del mapa y de la barra para arrastrar`)) return;
-        const y0 = await p.page.evaluate(() => Math.round(scrollY));
-        await p.drag([point.x, point.y], [point.x, point.y - 150], 10);
-        await frames(p.page); await sleep(60);
-        const y1 = await p.page.evaluate(() => Math.round(scrollY));
-        check(y1 > y0 + 30, `${tag}: arrastrar hacia arriba desde main (${point.tag}${point.id ? "#" + point.id : ""} en ${point.x},${point.y}) no baja la página (scrollY ${y0} → ${y1})`);
-      } finally { await p.close(); }
-    }));
-  });
-
-  // M7. En escritorio no cambia nada.
-  await part("M7", async (check) => {
-    const p = await open({ width: 1440, height: 1000 });
-    try {
-      await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      await p.tab("players");
-      await frames(p.page);
-      const info = await p.page.evaluate(() => {
-        const shown = (sel) => { const el = document.querySelector(sel); if (!el) return false; return el.getClientRects().length > 0 && getComputedStyle(el).display !== "none" && getComputedStyle(el).visibility !== "hidden"; };
-        const r = (sel) => { const el = document.querySelector(sel); if (!el) return null; const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; };
-        return { nav: shown("#mobile-nav"), sheet: shown("#mobile-sections"), header: r(".topbar"), rail: r(".rail"), title: r("#tab-players h1") };
+async function matrix(p, width, check) {
+  const { page } = p;
+  await page.waitForSelector("#players-body .row-link");
+  await page.waitForSelector("#mobile-nav [data-view=chat] .count");
+  await page.waitForFunction(() => document.getElementById("header-mentions-count").textContent === "5");
+  check(same(await ids(page, bar), quick), "con todos los permisos, la barra no lleva Jugadores, Mapa, Incidencias y Chat");
+  check(await page.innerText("#header-mentions-count") === "5" && (await page.innerText("#header-incidents-count")).startsWith("2"), "la cabecera no cuenta 5 menciones y 2 incidencias");
+  await page.focus(more);
+  await page.keyboard.press("Enter");
+  check(await page.evaluate(() => document.querySelector("#mobile-sections").matches(":modal") && document.activeElement.closest("dialog")?.id === "mobile-sections"), "la hoja «Más» no es modal o no recibe el foco");
+  check(same(await ids(page, sheet), views), "la hoja no trae todas las secciones, en su orden");
+  check(await page.evaluate(() => {
+    const ids = [...document.querySelectorAll("[id]")].map(node => node.id);
+    return new Set(ids).size === ids.length;
+  }), "hay identificadores repetidos en la página");
+  check(await page.evaluate(() => [...document.querySelectorAll("#mobile-views button, #mobile-nav [data-view]")].every(button => {
+    const tab = document.getElementById("nav-" + button.dataset.view);
+    return tab.firstElementChild.isEqualNode(button.firstElementChild) && tab.textContent.trim() === button.textContent.trim();
+  })), "algún botón del móvil no lleva el nombre, el icono y el contador de su pestaña");
+  for (const selector of ["#my-sessions", "#open-health", "#refresh", "#logout"]) {
+    check(await page.isVisible(sheet + " " + selector) && await page.isEnabled(sheet + " " + selector), selector + " no se ve en la hoja o está desactivado");
+  }
+  check(await page.locator(sheet + " .theme-switch label:visible").count() === 3, "en la hoja no se ven los tres temas");
+  check(await page.locator(sheet).evaluate(d => d.scrollHeight <= d.clientHeight + 1), "la hoja no cabe entera");
+  for (const [id, value] of Object.entries({ chat: 4, incidents: 2, tasks: 2, social: 3 })) {
+    for (const where of quick.includes(id) ? [sheet, bar] : [sheet]) {
+      const badge = page.locator(where + " [data-view=" + id + "] .count");
+      check(await badge.isVisible() && await badge.innerText() === String(value), "en " + where + ", el contador de " + id + " no dice " + value);
+    }
+  }
+  await audit(page, check, "hoja");
+  if (width === 390) await p.shot("390-hoja");
+  await page.keyboard.press("Shift+Tab");
+  check(await focused(page, "#logout"), "con la hoja abierta, Mayús+Tab no va del primer botón al último");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(sheet, { state: "hidden" });
+  check(await focused(page, more), "al cerrar la hoja con Escape, el foco no vuelve a «Más»");
+  await page.click(more);
+  await page.touchscreen.tap(10, 10);
+  check(!await page.isVisible(sheet) && await focused(page, more), "tocar fuera no cierra la hoja o no devuelve el foco a «Más»");
+  await page.click(more);
+  await page.locator(sheet + " [data-view=groups]").press("Space");
+  check(await focused(page, "#tab-groups h1"), "la barra espaciadora no elige la sección en la hoja");
+  await page.tap("#server-toggle");
+  await page.waitForSelector("#server-panel");
+  check(await page.locator("#server-list .server-status").count() === 2 && await page.innerText("#server-count") === "2", "el desplegable de servidores no trae los dos, cada uno con su estado");
+  await audit(page, check, "servidores");
+  await page.keyboard.press("Escape");
+  check(await focused(page, "#server-toggle") && !await page.isVisible("#server-panel"), "Escape no cierra los servidores o no devuelve el foco a su botón");
+  await page.click(more);
+  await page.click(sheet + " [data-view=audit]");
+  check(await focused(page, "#tab-audit h1"), "pulsar con el ratón no elige la sección en la hoja");
+  await page.click("#open-incidents");
+  check(await focused(page, "#tab-incidents h1"), "el botón de incidencias de la cabecera no abre su sección");
+  for (const id of views) {
+    await go(page, id, check);
+    await header(page, check, id);
+    await audit(page, check, id);
+    if (width === 390 || (width === 360 && ["players", "incidents"].includes(id))) await p.shot(width + "-" + id);
+    if (id === "events") {
+      await page.click("#events-filters summary");
+      await audit(page, check, "filtros de eventos");
+      await page.click("#events-filters summary");
+    }
+    if (id === "map") {
+      await page.click("#map-side-tab-players");
+      await audit(page, check, "jugadores del mapa");
+    }
+    if (id === "social") {
+      const menu = page.locator(".social-menu").nth(4);
+      await menu.evaluate(node => {
+        const nav = document.getElementById("mobile-nav").getBoundingClientRect();
+        scrollBy(0, node.getBoundingClientRect().bottom - nav.top + 52);
       });
-      check(!info.nav, "1440×1000: #mobile-nav no debe verse en escritorio");
-      check(!info.sheet, "1440×1000: #mobile-sections no debe verse en escritorio");
-      check(info.header && Math.abs(info.header.h - DESKTOP.headerH) <= 0.6, `1440×1000: el alto de la cabecera cambió: ${info.header ? info.header.h.toFixed(2) : "ausente"} px (hoy ${DESKTOP.headerH})`);
-      check(info.rail && Math.abs(info.rail.w - DESKTOP.railW) <= 0.6, `1440×1000: el ancho del lateral cambió: ${info.rail ? info.rail.w.toFixed(2) : "ausente"} px (hoy ${DESKTOP.railW})`);
-      check(info.title && Math.abs(info.title.x - DESKTOP.titleX) <= 1.2 && Math.abs(info.title.y - DESKTOP.titleY) <= 1.2, `1440×1000: la posición del título de la sección cambió: ${info.title ? info.title.x.toFixed(2) + "," + info.title.y.toFixed(2) : "ausente"} (hoy ${DESKTOP.titleX},${DESKTOP.titleY})`);
-    } finally { await p.close(); }
+      await menu.locator("summary").click();
+      await page.waitForSelector(".social-menu[open] > div");
+      check(await p.until(() => menu.evaluate(el => el.querySelector("div").getBoundingClientRect().bottom <=
+        document.getElementById("mobile-nav").getBoundingClientRect().top)), "el menú de una publicación de Nexo queda debajo de la barra");
+      await audit(page, check, "menú de Nexo");
+      await page.keyboard.press("Escape");
+    }
+    if (id === "chatty") {
+      await page.click("#chatty-feed-channel");
+      await page.waitForSelector("#chatty-feed-options label");
+      await audit(page, check, "selector de Chatty");
+      check(await page.evaluate(() => {
+        const options = document.getElementById("chatty-feed-options").getBoundingClientRect();
+        return options.top >= document.querySelector(".topbar").getBoundingClientRect().bottom &&
+          options.bottom <= document.getElementById("mobile-nav").getBoundingClientRect().top;
+      }), "las opciones de canal de Chatty no caben entre la cabecera y la barra");
+      await page.keyboard.press("Escape");
+      await page.locator("#chatty-feed-body").evaluate(el => el.scrollIntoView({ block: "start" }));
+      if (width === 390) await p.shot("390-chatty-lista");
+    }
+    if (id === "chat") {
+      await page.fill("#chat-text", "Lo reviso yo.");
+      check(!await page.isVisible(bar) && await page.evaluate(() => document.querySelector("#chat-text").getBoundingClientRect().bottom <= innerHeight), "al escribir en el chat, la barra no se quita o el campo no se ve");
+      if (width === 390) await p.shot("390-chat-foco");
+      await page.setViewportSize({ width, height: 465 });
+      check(!await page.isVisible(bar) && await page.evaluate(() => {
+        const box = document.activeElement.getBoundingClientRect();
+        return document.activeElement.id === "chat-text" && box.top >= 0 && box.bottom <= innerHeight;
+      }), "con el teclado del móvil abierto, el campo del chat no se ve entero");
+      await page.setViewportSize({ width, height: 844 });
+      await page.keyboard.press("Tab");
+      check(await page.isVisible(bar), "al dejar de escribir en el chat, la barra no vuelve");
+    }
+    await ending(page, check, id);
+  }
+  await dialogs(p, width, check);
+  if (width === 390) {
+    await page.tap(more);
+    await page.tap('.theme-switch label[title="Claro"]');
+    check(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme === "light" && document.querySelector('.theme-switch input[value="light"]').checked), "tocar el tema Claro no lo pone");
+    await p.shot("390-claro-hoja");
+    await page.keyboard.press("Escape");
+    for (const id of ["players", "incidents", "events", "chat"]) {
+      await go(page, id, check);
+      await p.shot("390-claro-" + id);
+    }
+    await page.tap(more);
+    const [request] = await Promise.all([page.waitForRequest((r) => new URL(r.url()).pathname === "/logout"), page.tap(sheet + " #logout")]);
+    check(request.method() === "POST", "Salir no cierra la sesión");
+  }
+}
+
+// Nombres de jugador de 60 letras y de grupo de 24, sin un espacio, y uno que es HTML.
+const LONG = "L".repeat(60), GROUP = "G".repeat(24), HTML = '<img src=x onerror="window.__xss=1">';
+function longNames(recorded) {
+  return {
+    ...fixtures(recorded),
+    "GET /api/servers/nexo-1/state": ({ recorded: state }) => {
+      const group = state.groups[0];
+      [LONG, HTML].forEach((name, i) => Object.assign(state.players[i], { name, dayz_name: name, steam_name: name, group_name: GROUP, group_id: group.id }));
+      Object.assign(group, { name: GROUP, leader_name: LONG, member_count: 2, members_online: 1, members: [
+        { steam64: ANA, name: LONG, join_uptime_ms: 167104, online: false }, { steam64: BERTO, name: HTML, join_uptime_ms: 167104, online: true },
+      ] });
+      return state;
+    },
+    "GET /api/servers/nexo-1/map": ({ recorded: map }) => {
+      [map.players[0].name, map.players[1].name, map.flags[0].name] = [LONG, HTML, GROUP];
+      return map;
+    },
+  };
+}
+async function names(open, recorded, width, check) {
+  const denied = width === 390 ? ["incidents", "chat"] : [], perms = recorded["GET /api/me"].body.perms.filter((perm) => !["incidents.view", "chat.use"].includes(perm));
+  const p = await open({ ...viewport(width), answers: longNames(recorded), perms: denied.length ? perms : undefined }), { page } = p;
+  const allowed = views.filter((id) => !denied.includes(id)), told = (ok, text) => check(ok, width + " · " + text);
+  try {
+    await settle(page, "players");
+    await page.tap(more);
+    told(same(await ids(page, sheet), allowed) && same(await ids(page, bar), denied.length ? ["players", "map", "social", "groups"] : quick), "la barra o la hoja no llevan las secciones de esa cuenta");
+    await page.keyboard.press("Escape");
+    const read = await page.locator("#players-body [data-card]").allInnerTexts();
+    told(read.includes(LONG) && read.includes(HTML), "los nombres no se leen tal cual: " + read.join(" | "));
+    for (const id of allowed) {
+      await go(page, id, told);
+      await audit(page, told, "nombres largos en " + id);
+      await ending(page, told, id);
+    }
+    told(await page.evaluate(() => window.__xss === undefined && !document.querySelector('img[src="x"]')), "se ha usado como HTML el nombre de un jugador");
+  } finally { await p.close(); }
+}
+
+async function accounts(open, recorded, check) {
+  let perms = ["players.view", "map.view"], absent = false;
+  const answers = {
+    "GET /api/me": ({ recorded }) => ({ ...recorded, owner: false, perms }),
+    "GET /api/servers/nexo-1/state": ({ recorded }) => {
+      if (!perms.includes("players.view")) return { me: {}, health: recorded.health };
+      if (absent) recorded.health.groups.status = "absent";
+      return recorded;
+    },
+  };
+  const p = await open({ ...viewport(390), answers });
+  const { page } = p;
+  try {
+    await settle(page, "players");
+    check(same(await ids(page, bar), ["players", "map", "social", "groups"]), "sin chat ni incidencias, la barra no se completa con las dos secciones siguientes");
+    await page.click(more);
+    check(same(await ids(page, sheet), ["social", "players", "groups", "map", "events", "ranking"]), "la hoja no lleva solo las secciones de una cuenta que ve jugadores y mapa");
+    await page.click(sheet + " [data-view=groups]");
+    absent = true;
+    await page.click(more);
+    await page.click("#refresh");
+    await page.waitForSelector("#nav-groups[hidden]", { state: "attached" });
+    check(!await page.locator(sheet + " [data-view=groups]").count() && (await ids(page, bar))[3] === "events", "cuando el servidor deja de tener grupos, su sección no se va o su hueco no se llena");
+    absent = false;
+    await page.click("#refresh");
+    await page.waitForSelector(sheet + " [data-view=groups]");
+    check(!p.calls.some(c => /\/(chat|tasks|incidents|audit|sessions|users|bans-online)(\/|$)/.test(c.path)), "una cuenta que ve jugadores y mapa pide datos de otras secciones");
+    // open() espera siempre #nav-players. Al recargar se vuelve a leer la identidad con los permisos nuevos.
+    perms = [];
+    const start = p.calls.length;
+    await page.reload();
+    await page.waitForSelector("#tab-social:not([hidden])");
+    await page.tap(more);
+    check(same(await ids(page, bar), ["social", "ranking"]) && same(await ids(page, sheet), ["social", "ranking"]), "una cuenta sin permisos no ve solo Nexo y Ranking");
+    check(!await page.isVisible("#open-health") && !await page.isVisible("#open-incidents"), "una cuenta sin permisos ve la salud o las incidencias");
+    await audit(page, check, "sin permisos");
+    await page.tap(sheet + " [data-view=social]");
+    check(await focused(page, "#tab-social h1"), "al abrir Nexo, el foco no va a su título");
+    check(p.calls.slice(start).every(c => /^\/api\/(icons$|me$|servers$|servers\/nexo-1\/(state|cftools\/info)$|social\/|session\/touch$)/.test(c.path)), "una cuenta sin permisos pide datos que no puede ver");
+  } finally { await p.close(); }
+
+  // El nombre de un servidor no tiene tope. Aunque sea una sola palabra que no cabe, no ensancha ninguna sección.
+  const long = "<b>Nombre</b>" + "ServidorLargo".repeat(12);
+  const scope = await open({ ...viewport(360), answers: {
+    ...fixtures(recorded),
+    "GET /api/servers": ({ recorded }) => { recorded.servers[0].name = long; return recorded; },
+    "GET /api/servers/_panel/tasks": recorded["GET /api/servers/nexo-1/tasks"].body,
+  } });
+  try {
+    const { page } = scope;
+    await settle(page, "players");
+    for (const id of views) {
+      await scope.tab(id);
+      await settle(page, id);
+      await audit(page, check, "servidor largo en " + id, false);
+    }
+    await page.tap("#server-toggle");
+    await audit(page, check, "servidor largo");
+    await page.keyboard.press("Escape");
+    await page.selectOption("#server-select", "_panel");
+    await page.waitForSelector("#tab-tasks:not([hidden])");
+    await page.tap(more);
+    check(same(await ids(page, sheet), ["social", "tasks", "sessions", "audit", "access"]), "con el Panel elegido, la hoja no lleva solo sus secciones");
+    check(same(await ids(page, bar), ["social", "tasks", "sessions", "audit"]), "con el Panel elegido, la barra no lleva sus cuatro primeras secciones");
+    await page.keyboard.press("Escape");
+    await page.click("#server-toggle");
+    await page.keyboard.press("Escape");
+    check(!await page.isVisible("#server-panel") && await focused(page, "#server-toggle"), "con el Panel elegido, Escape no cierra los servidores o no devuelve el foco");
+    await page.selectOption("#server-select", "nexo-1");
+    check(same(await ids(page, bar), quick), "al volver a un servidor, la barra no recupera sus secciones");
+  } finally { await scope.close(); }
+}
+
+async function orientations(p, check) {
+  const { page } = p;
+  await settle(page, "players");
+  for (const [width, height] of [[768, 1024], [844, 390], [850, 1024]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForSelector(bar);
+    await audit(page, check, width + " Jugadores");
+    const top = await page.locator(".topbar").boundingBox(), bottom = await page.locator(bar).boundingBox();
+    check(top.height + bottom.height <= height / 3, width + " · la cabecera y la barra se comen más de un tercio del alto");
+    if (width !== 850) await p.shot(width === 844 ? "844-horizontal" : "768-tableta");
+    if (width === 768) {
+      for (const id of views) {
+        await p.tab(id);
+        await settle(page, id);
+        await audit(page, check, width + " " + id);
+      }
+      await p.tab("players");
+    }
+    await page.click("#search-toggle");
+    await page.waitForSelector("#search-dialog[open]");
+    await page.keyboard.press("Escape");
+    await page.click(more);
+    await audit(page, check, width + " hoja");
+    await page.keyboard.press("Escape");
+  }
+  await page.click(more);
+  await page.setViewportSize({ width: 851, height: 900 });
+  await page.waitForSelector(".tabs");
+  check(!await page.isVisible(sheet) && !await page.isVisible(bar) && await page.isVisible(".topbar #refresh"), "al ensanchar la ventana, el panel no vuelve al escritorio");
+}
+
+// M7. A 1440 px nada se mueve sin querer: cada pieza está donde dice escritorio.json y mide lo mismo. Si el cambio es a propósito,
+// ACTUALIZA=1 SOLO=M7 node tests/navegador/movil.cjs lo vuelve a grabar, y el fichero va en la misma PR.
+// Se mide con letras sin ancho: el de un texto cambia de un ordenador a otro con la fuente y el suavizado de Windows, y las cajas no.
+async function desktop(p, check) {
+  const { page } = p, file = path.join(__dirname, "escritorio.json"), now = {};
+  await page.waitForSelector("#players-body .row-link");
+  await page.waitForSelector("#server-bans-body tr");
+  check(!await page.isVisible(bar) && !await page.isVisible(sheet), "la barra y la hoja del móvil se ven en escritorio");
+  await page.evaluate(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('@font-face { font-family: "Sin ancho"; src: local("Arial"), local("Liberation Sans"); size-adjust: 0%; } *, ::before, ::after { font-family: "Sin ancho" !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  });
+  for (const id of views) {
+    await p.tab(id);
+    await settle(page, id);
+    now[id] = await page.evaluate((id) => {
+      const out = {}, times = {};
+      const pieces = `.topbar, .topbar button, #server-select, .rail, .brand, .brand :is(svg, strong, small), .tabs button, .operator, .theme-switch, .statusline, #tab-${id} h1, #tab-${id} > .card`;
+      for (const el of document.querySelectorAll(pieces)) {
+        const name = el.id ? "#" + el.id : el.tagName.toLowerCase() + [...el.classList].map((c) => "." + c).join("");
+        times[name] = (times[name] || 0) + 1;
+        const { x, y, width, height } = el.getBoundingClientRect();
+        out[times[name] > 1 ? `${name} (${times[name]})` : name] = [...[x, y, width, height].map((v) => Math.round(v * 10) / 10), parseFloat(getComputedStyle(el).fontSize)];
+      }
+      return out;
+    }, id);
+  }
+  // Lo que está igual en todas las secciones se guarda una vez.
+  const all = Object.fromEntries(Object.entries(now[views[0]]).filter(([name, box]) => views.every((id) => same(now[id][name], box))));
+  if (process.env.ACTUALIZA) {
+    const own = views.map((id) => [id, Object.fromEntries(Object.entries(now[id]).filter(([name]) => !all[name]))]);
+    const block = (list) => "{\n" + Object.entries(list).map(([name, box]) => `    ${JSON.stringify(name)}: ${JSON.stringify(box)}`).join(",\n") + "\n  }";
+    fs.writeFileSync(file, "{\n" + [["todas", all], ...own].map(([id, list]) => `  ${JSON.stringify(id)}: ${block(list)}`).join(",\n") + "\n}\n");
+    return console.log("grabado " + file);
+  }
+  const saved = JSON.parse(fs.readFileSync(file, "utf8")), what = ["x", "y", "ancho", "alto", "letra"];
+  for (const id of views) {
+    const want = { ...saved.todas, ...saved[id] }, changes = [];
+    for (const name of new Set([...Object.keys(want), ...Object.keys(now[id])])) {
+      const before = want[name], after = now[id][name];
+      if (!before || !after) changes.push(`${name} ${before ? "ya no está" : "es nuevo"}`);
+      else for (let i = 0; i < 5; i++) if (Math.abs(before[i] - after[i]) > 1) changes.push(`${name}: ${what[i]} ${before[i]} → ${after[i]}`);
+    }
+    check(!changes.length, `${id}: ${changes.slice(0, 6).join("; ")}${changes.length > 6 ? ` y ${changes.length - 6} más` : ""}. Si es a propósito, vuelve a grabar escritorio.json`);
+  }
+}
+
+bench("MÓVIL", async ({ open, part, recorded }) => {
+  for (const width of [360, 390, 430]) {
+    await part("M1 a M4 · " + width, async check => {
+      const p = await open({ ...viewport(width), answers: fixtures(recorded) });
+      try { await matrix(p, width, check); } finally { await p.close(); }
+    });
+  }
+  await part("M2 · permisos y servidores", check => accounts(open, recorded, check));
+  await part("M3 · tableta y horizontal", async check => {
+    const p = await open({ ...viewport(768), answers: fixtures(recorded) });
+    try { await orientations(p, check); } finally { await p.close(); }
+  });
+  await part("M4 · nombres largos", check => Promise.all([360, 390, 430].map(width => names(open, recorded, width, check))));
+  await part("M7", async check => {
+    const p = await open({ width: 1440, answers: fixtures(recorded) });
+    try { await desktop(p, check); } finally { await p.close(); }
   });
 });

@@ -107,13 +107,13 @@ async function bench(name, test) {
       seen.set(key, n);
       let body = null;
       try { body = request.postDataJSON(); } catch { /* Sin cuerpo JSON. */ }
-      const call = { method, path: url.pathname, search: url.search, body, done: false };
+      const call = { method, path: url.pathname, search: url.search, body, done: false, at: Date.now() };
       calls.push(call);
       const saved = recorded[key + url.search] || recorded[key] || recorded[Object.keys(recorded).find((k) => k.split("?")[0] === key)];
       let answer = answers[key];
       if (typeof answer === "function") answer = await answer({ n, url, body, recorded: copy(saved?.body ?? null) });
       if (answer === HANG) return;
-      if (answer === DOWN) return route.abort("failed").catch(() => {});
+      if (answer === DOWN) { call.done = true; return route.abort("failed").catch(() => {}); }
       if (answer === undefined && key === "GET /api/me" && perms) answer = { ...saved.body, owner: false, perms };
       if (answer === undefined && !saved) missing.add(key);
       const status = answer?.status && Object.hasOwn(answer, "body") ? answer.status : answer === undefined ? saved?.status || 200 : 200;
@@ -127,8 +127,16 @@ async function bench(name, test) {
     return {
       page, context, calls,
       count: (route) => calls.filter((c) => c.method + " " + c.path === route).length,
-      // Con clock: true, adelanta el reloj segundo a segundo y deja sitio a las respuestas entre uno y otro.
-      advance: async (ms, step = 1000) => { for (let left = ms; left > 0; left -= step) { await page.clock.runFor(Math.min(step, left)); await page.waitForTimeout(12); } },
+      // Con clock: true, adelanta el reloj segundo a segundo. Entre uno y otro espera a que llegue lo que se acaba de pedir, tarde lo que tarde el
+      // ordenador; lo que no contesta nunca solo frena la primera vez.
+      advance: async (ms, step = 1000) => {
+        for (let left = ms; left > 0; left -= step) {
+          await page.clock.runFor(Math.min(step, left));
+          await page.waitForTimeout(12);
+          while (calls.some((c) => !c.done && Date.now() - c.at < 400)) await page.waitForTimeout(8);
+          await page.evaluate("0");
+        }
+      },
       // Deja pasar los fotogramas que haya pendientes, también con el reloj parado: el mapa coloca los marcadores en el siguiente.
       frame: () => clock ? page.clock.runFor(50) : page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))),
       // Espera de verdad (no por el reloj de la página) hasta que `test` sea cierto; devuelve si llegó a serlo.

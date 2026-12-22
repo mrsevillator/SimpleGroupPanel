@@ -38,7 +38,7 @@ def test_valid_config_and_optional_map(tmp_path: Path):
     assert spec.command_wait_seconds == 15.0
     assert spec.command_ttl_seconds == 60.0
     assert spec.agent_stale_seconds == 30.0
-    assert spec.events_retention_days == 14.0
+    assert spec.events_retention_days == 30.0
 
     # `map` es opcional: el servidor sin mapa también es válido.
     cfg = _cfg(

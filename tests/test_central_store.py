@@ -108,6 +108,32 @@ def test_events_are_deduplicated_by_cursor(tmp_path: Path):
         assert client.app.state.central.store.server_events_count("nexo-1") == 2
 
 
+def test_a_restarted_agent_does_not_repeat_its_events(tmp_path: Path):
+    """Al arrancar, el agente relee su registro y lo manda entero con otro sello en el cursor."""
+    cfg = make_central_config(tmp_path)
+    store = Store(cfg.db_path, central_config.load(cfg), clock=lambda: T0 + 60)
+
+    def publish(boot: str, *lines: tuple[float, str], server_id: str = "nexo-1") -> int:
+        body = snapshot_payload(server_id)
+        items = [
+            {"t": t, "category": "other", "cursor": f"{boot}:{seq}", **({"raw": raw} if raw else {})}
+            for seq, (t, raw) in enumerate(lines, 1)
+        ]
+        body["events"] = {"after": None, "items": items, "cursor": items[-1]["cursor"]}
+        # El agente sigue desde lo último que mandó, aunque ya estuviera guardado.
+        assert store.apply_snapshot(body) == items[-1]["cursor"]
+        return store.server_events_count(server_id)
+
+    before = [(T0, "uno"), (T0 + 1, "dos")]
+    assert publish("primero", *before) == 2
+    assert publish("segundo", *before) == 2
+    # Lo nuevo entra: otra línea en el mismo segundo, la misma línea a otra hora y otro servidor.
+    assert publish("tercero", *before, (T0 + 1, "tres"), (T0 + 2, "uno")) == 4
+    assert publish("primero", *before, server_id="nexo-2") == 2
+    # Sin la línea original no hay forma de saber si es el mismo: manda el cursor.
+    assert publish("cuarto", (T0, ""), (T0, "")) == 6
+
+
 def test_events_retention_deletes_old_rows(tmp_path: Path):
     cfg = make_central_config(tmp_path, central={"events_retention_days": 1})
     spec = central_config.load(cfg)

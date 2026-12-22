@@ -53,7 +53,7 @@ owner_steam64 = ["7656119XXXXXXXXXX"]   # tu Steam64
 agent_stale_seconds = 30     # sin foto en 30 s → «Agente sin conexión»
 command_wait_seconds = 15
 command_ttl_seconds = 60     # una orden que ningún agente recoge en 60 s caduca
-events_retention_days = 14
+events_retention_days = 30
 
 [incidents]
 group_online_max = 4     # alerta si más de estos miembros del mismo grupo están conectados (0 apaga la regla)
@@ -71,6 +71,9 @@ id = "maquina-nexo-1"
 token_sha256 = "<sha256 del token del agente>"
 servers = ["nexo-1"]
 ```
+
+`events_retention_days` es también lo que se guarda el recorrido de cada jugador para verlo en el mapa. Un millón de puntos ocupa unos 34 MB: con 60
+jugadores siempre en movimiento, unos 180 MB en 30 días. Si tu `panel.toml` ya trae otro número, manda el tuyo.
 
 ### Fondo del mapa
 

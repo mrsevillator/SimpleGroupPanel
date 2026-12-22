@@ -37,6 +37,7 @@ from .icons import IconStore
 from .inventory import RefreshOrders
 from .nexobot import NexoBot
 from .notes import PlayerNotes
+from .player_history import PlayerHistory
 from .social import SocialStore
 from .store import Store
 from .tasks import TaskStore
@@ -102,6 +103,8 @@ class Central:
         self.store = Store(cfg.db_path, spec, clock=self.clock)
         # Historial de los grupos: la foto anterior y los cambios en tablas propias.
         self.history = HistoryStore(cfg.db_path, clock=self.clock)
+        # Recorrido de los jugadores (posiciones en vivo) y su historia.
+        self.player_history = PlayerHistory(cfg.db_path, spec, clock=self.clock)
         self.commands = CommandQueue(spec, clock=self.clock)
         # BRIEF v2.1 §2: última orden de foto por jugador y límite de 30 s.
         self.inventory = RefreshOrders(clock=self.clock)
@@ -143,9 +146,9 @@ class Central:
 
     # -- ingesta de fotos del agente --------------------------------------
     def ingest_snapshot(self, payload: dict[str, Any]) -> str | None:
-        """Guarda la foto, anota su historial de grupos y devuelve el cursor.
+        """Guarda la foto, anota sus historiales (grupos y recorridos) y devuelve el cursor.
 
-        Un fallo del historial se registra pero nunca rechaza la foto.
+        Un fallo de un historial se registra pero nunca rechaza la foto.
         """
         cursor = self.store.apply_snapshot(payload)
         server_id = str(payload.get("server_id") or "").strip()
@@ -155,6 +158,10 @@ class Central:
             self.history.record(server_id, state, self.clock())
         except Exception:  # noqa: BLE001 - el historial no puede rechazar una foto
             logger.exception("Grupos: falló el registro del historial")
+        try:
+            self.player_history.record(server_id, payload, self.clock())
+        except Exception:  # noqa: BLE001 - el recorrido no puede rechazar una foto
+            logger.exception("Jugadores: falló el registro del recorrido")
         return cursor
 
     # -- lateral ----------------------------------------------------------
@@ -518,6 +525,10 @@ class Central:
                     )
                     break
         self.store.purge_events(moment)
+        try:
+            self.player_history.purge(moment)
+        except Exception:  # noqa: BLE001 - la retención del recorrido no tumba las reglas
+            logger.exception("Jugadores: falló la caducidad del recorrido")
         # Chatty (PLAN-FINAL §4.B): alerta de sniping, nicks DayZ, refresco de
         # perfiles de Steam de los conectados y retención de 30 días.
         try:

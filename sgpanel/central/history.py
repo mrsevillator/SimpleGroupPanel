@@ -534,8 +534,13 @@ class HistoryStore:
             clauses.append("group_id = ?")
             params.append(str(group_id))
         if steam64:
-            clauses.append("(steam64 = ? OR instr(data, ?) > 0)")
-            params.extend([str(steam64), f'"{steam64}"'])
+            # `data` también lleva nombres, y un nombre puede imitar un Steam64: solo cuenta el campo.
+            clauses.append(
+                "(steam64 = ? OR (instr(data, ?) > 0 AND EXISTS (SELECT 1 FROM "
+                "json_tree(CASE WHEN json_valid(data) THEN data ELSE '{}' END) "
+                "WHERE key = 'steam64' AND atom = ?)))"
+            )
+            params.extend([str(steam64), f'"{steam64}"', str(steam64)])
         if before is not None:
             clauses.append("id < ?")
             params.append(int(before))

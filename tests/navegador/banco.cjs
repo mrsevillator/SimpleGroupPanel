@@ -56,6 +56,18 @@ const oldSafari = () => {
   });
 };
 
+// En Playwright, press() y focus() no esperan a que el botón se vea, y en uno oculto la tecla se pierde sin avisar. Aquí esperan.
+function waitToSee(page) {
+  const locator = Object.getPrototypeOf(page.locator("html"));
+  for (const name of ["press", "focus"]) {
+    const onPage = page[name], onLocator = locator[name];
+    page[name] = async (selector, ...rest) => { await page.locator(selector).first().waitFor(); return onPage.call(page, selector, ...rest); };
+    if (onLocator.waits) continue;
+    locator[name] = async function (...args) { await this.waitFor(); return onLocator.apply(this, args); };
+    locator[name].waits = true;
+  }
+}
+
 // Cada prueba recibe { open, check, part, recorded } y puede abrir varios paneles. Sale con 0 si no falla nada, con 1 si falla algo.
 // part("R1", async () => {…}) aísla una parte: si se para, se apunta como fallo de R1 y las demás siguen.
 async function bench(name, test) {
@@ -84,6 +96,7 @@ async function bench(name, test) {
     // Son topes, no pausas: solo se agotan si algo falla, y en el CI todo va más despacio.
     page.setDefaultTimeout(15000);
     page.setDefaultNavigationTimeout(30000);
+    waitToSee(page);
     let cdp;
     page.on("pageerror", (error) => fails.push("error de JavaScript: " + (error.stack || error.message).split("\n").slice(0, 4).map((line) => line.trim()).join(" | ")));
     if (clock) {

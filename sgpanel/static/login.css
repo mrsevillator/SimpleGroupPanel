@@ -42,6 +42,7 @@
   --motion: 120ms ease-out;
   font: 13px/1.45 var(--sans);
   font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%; /* Que el iPhone no agrande el texto al girarlo. */
   background: var(--bg);
   color: var(--text);
 }

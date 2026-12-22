@@ -174,7 +174,8 @@ kbd { background: var(--inset); border: 1px solid var(--line); }
 .shell { margin-left: var(--rail-width); min-width: 0; }
 main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(var(--foot) + 22px); }
 .view-title { justify-content: space-between; flex-wrap: wrap; margin-bottom: var(--s4); min-height: 31px; }
-.view-title h1:focus:not(:focus-visible) { outline: none; }
+/* Safari no da el foco al botón que se toca y trata el del título como si viniera del teclado. */
+.view-title h1:focus:is(.tapped, :not(:focus-visible)) { outline: none; }
 .view-meta { flex-wrap: wrap; justify-content: flex-end; }
 .metrics {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: var(--s4);

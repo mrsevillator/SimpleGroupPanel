@@ -7978,6 +7978,7 @@ function switchTab(name, load = true) {
       $("#server-toggle").setAttribute("aria-expanded", "false");
       const heading = $("#tab-" + name + " h1");
       heading.tabIndex = -1;
+      heading.classList.toggle("tapped", window.event?.detail > 0); // Con el teclado, detail es 0 y el recuadro se queda.
       heading.focus({ preventScroll: true });
     }
   }

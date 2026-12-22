@@ -234,6 +234,9 @@ class IncidentsConfig:
     # Soltar en sitio prohibido pasa jugando normal (el cliente no lo impide): umbral aparte.
     drop_blocked_per_day: int = 60
     flag_expiry_hours: float = 24.0
+    # Alerta «máximo de jugadores por grupo» (0 apaga la regla).
+    group_online_max: int = 4
+    group_online_minutes: float = 5.0
     # Sondeo del motor de reglas (lifespan). Configurable para tests.
     interval_seconds: float = 30.0
 
@@ -498,6 +501,15 @@ class Config:
         if not self.incidents.interval_seconds > 0:
             problems.append(
                 f"incidents.interval_seconds debe ser > 0: {self.incidents.interval_seconds}"
+            )
+        if self.incidents.group_online_max < 0:
+            problems.append(
+                f"incidents.group_online_max debe ser >= 0: {self.incidents.group_online_max}"
+            )
+        if not self.incidents.group_online_minutes > 0:
+            problems.append(
+                "incidents.group_online_minutes debe ser > 0: "
+                f"{self.incidents.group_online_minutes}"
             )
 
         # -- V3 §2: secciones nuevas ------------------------------------------
@@ -794,6 +806,12 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
         ),
         flag_expiry_hours=_as_float(
             incidents.get("flag_expiry_hours"), "incidents.flag_expiry_hours", 24.0
+        ),
+        group_online_max=_as_int(
+            incidents.get("group_online_max"), "incidents.group_online_max", 4
+        ),
+        group_online_minutes=_as_float(
+            incidents.get("group_online_minutes"), "incidents.group_online_minutes", 5.0
         ),
         interval_seconds=_as_float(
             incidents.get("interval_seconds"), "incidents.interval_seconds", 30.0

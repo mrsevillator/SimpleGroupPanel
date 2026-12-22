@@ -291,11 +291,18 @@
 
     <section id="tab-groups" class="view" role="tabpanel" aria-labelledby="nav-groups" hidden>
       <div class="view-title"><h1>Grupos</h1></div>
-      <article class="card"><div class="card-bar"><h2><span data-icon="layers"></span>Grupos registrados <span id="groups-count" class="count">—</span></h2></div>
+      <article class="card"><div class="card-bar"><h2><span data-icon="layers"></span>Grupos registrados <span id="groups-count" class="count" aria-live="polite">—</span></h2>
+          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar grupo o jugador</span><input id="group-query" type="search" placeholder="Buscar grupo o jugador" autocomplete="off" aria-controls="groups-body groups-history"></label>
+        </div>
         <div class="table-wrap" role="region" aria-label="Tabla de grupos" tabindex="0"><table aria-label="Grupos registrados">
           <thead><tr><th>Grupo / Líder</th><th id="storage-column" class="num">Almacenes</th><th class="num">Miembros</th><th class="num">En línea</th><th class="num">Nivel</th><th class="num">Desplegables</th><th class="num">Parcelas</th><th class="num">Vehículos</th><th>Bandera</th></tr></thead>
           <tbody id="groups-body"><tr><td class="empty" colspan="9">Cargando grupos…</td></tr></tbody>
         </table></div>
+      </article>
+      <article id="groups-history" class="card group-log" aria-labelledby="groups-history-title" hidden>
+        <div class="card-bar"><h2 id="groups-history-title" tabindex="-1"><span data-icon="clock"></span>Historial de grupos</h2><span class="meta" data-local-zone></span></div>
+        <div class="group-events"></div>
+        <div class="group-paging" role="status"></div>
       </article>
       <article class="card"><div class="card-bar"><h2><span data-icon="sliders"></span>Configuración del mod</h2></div><dl class="config-grid" id="modconfig"></dl><p id="config-note" class="card-note">Cargando configuración…</p></article>
     </section>
@@ -1012,6 +1019,11 @@
   <div class="dialog-bar"><span id="detail-kind" class="meta"></span><button id="detail-close" class="icon-button" data-close aria-label="Cerrar ficha"><span data-icon="close"></span></button></div>
   <div id="detail-body" class="dialog-pad">
     <div id="detail-overview"></div>
+    <section id="group-history" class="group-log" aria-labelledby="group-history-title" hidden>
+      <h3 id="group-history-title" tabindex="-1"><span data-icon="clock"></span>Historial del grupo</h3>
+      <div class="group-events"></div>
+      <div class="group-paging" role="status"></div>
+    </section>
     <div id="player-sections" hidden>
       <div id="player-tabs" class="detail-tabs" role="tablist" aria-label="Ficha del jugador">
         <button id="player-tab-summary" type="button" role="tab" aria-controls="player-summary" aria-selected="true"><span data-icon="users"></span>Resumen</button>

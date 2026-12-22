@@ -661,6 +661,29 @@ def test_whoever_destroys_a_flag_is_told_so(bench: Bench, author: str, reason: s
         assert told(bench, player) == [(text, None)]
 
 
+def test_a_long_group_history_is_told_whole(bench: Bench) -> None:
+    """El historial de grupos se lee por páginas de 200, y todas llegan a la ficha."""
+    t0 = bench.clock()
+    group = group_row([member(1, "Ana")])
+    seen = [connected(t0, player) for player in (ANA, BERTO)]
+    bench.photo(here(ANA, 1000.0, 2000.0), events=seen, groups=[group])
+    bench.clock.advance(460)
+    # Berto entra y sale entre las dos fotos: solo lo saben los eventos del mod.
+    steps = [("member_added", {}), ("member_removed", {"reason": "left"})]
+    lines = [
+        {
+            "v": 1, "t": iso(t0 + 1 + n), "type": steps[n % 2][0],
+            "group": group["id"], "uid": BERTO, "by": BERTO, **steps[n % 2][1],
+        }
+        for n in range(450)
+    ]
+    batch = {"after": "", "items": lines, "cursor": "events-20270115.jsonl:450"}
+    bench.photo(here(ANA, 1000.0, 2000.0), groups=[group], mod_events=batch)
+    assert [text for text, _ in told(bench, BERTO)] == [
+        'se unió al grupo "Los Lobos"', 'salió del grupo "Los Lobos"'
+    ] * 225
+
+
 def test_a_name_that_looks_like_a_steam_id_does_not_borrow_a_history(bench: Bench) -> None:
     impostor = member(3, ANA)  # Eva se llama como el Steam64 de Ana.
     t0 = bench.clock()

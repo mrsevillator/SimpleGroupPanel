@@ -125,12 +125,28 @@ DISSOLVE = SETUP + """
 def test_dissolving_asks_for_what_it_shows_and_sends_the_stored_name(tmp_path: Path, name: str, shown: str) -> None:
     others = [text for text in (TEMP, NAMELESS, "grupo sin nombre", "") if text != shown]
     out = run(tmp_path, DISSOLVE, {"group": {**GROUP, "name": name}, "ana": ANA, "typed": [shown, *others]})
-    assert f"Se disolverá «{shown}»" in out["read"] and f"<small>{shown}</small>" in out["read"]
+    whose = ", de Ana" if name == TEMP else ""
+    assert f"Se disolverá «{shown}»{whose} (1 miembro)." in out["read"] and f"<small>{shown}</small>" in out["read"]
     assert f"de «{shown}»" in out["remove"]
     assert "#TEMP#" not in out["read"] + out["remove"]
     # Solo vale lo que se lee, y el servidor recibe el nombre guardado, que es con el que compara.
     assert out["accepted"] == [shown] and out["fails"] == len(others)
     assert out["sent"] == [["/api/groups/" + GROUP["id"] + "/dissolve", {"confirm_name": name}]]
+
+
+def test_a_nameless_group_is_told_apart_by_its_leader(tmp_path: Path) -> None:
+    """Todos se leen «Grupo sin nombre» y disolver no tiene vuelta atrás."""
+    who = [("Ana <b>", ANA, ", de Ana <b>"), ("", ANA, ", de " + ANA), ("", "", "")]
+    for leader, uid, whose in who:
+        group = {**GROUP, "leader_name": leader, "leader_uid": uid, "member_count": 3}
+        out = run(tmp_path, DISSOLVE, {"group": group, "ana": ANA, "typed": [NAMELESS]})
+        assert out["read"].startswith(f"Se disolverá «{NAMELESS}»{whose} (3 miembros). ")
+
+
+def test_the_flag_label_counts_one_member(tmp_path: Path) -> None:
+    label = """return [1, 2].map((members) => markerLabel("flag", { name: data, tier: 1, x: 1, z: 2, members, online_members: 1 }));"""
+    one, two = run(tmp_path, label, "Los Águilas")
+    assert "\n1 miembro · " in one and "\n2 miembros · " in two
 
 
 def test_each_history_has_one_live_region_and_the_buttons_are_outside() -> None:
@@ -154,7 +170,8 @@ PAGING = """
     renderGroupPaging({ node, id: "", items: [], before: null, error: null, loading: null, ...log });
     return [$("#groups-history .group-status").innerHTML, $("#groups-history .group-paging").innerHTML];
   };
-  return { loading: say({ loading: "refresh" }), failed: say({ error: { status: 500, before: null } }), missing: say({ error: { status: 404, before: null } }),
+  const failed = { error: { status: 500, before: null } };
+  return { loading: say({ loading: "refresh" }), failed: say(failed), again: say({ ...failed, loading: "refresh" }), missing: say({ error: { status: 404, before: null } }),
     none: say({ started: "2026-12-22T09:00:00Z" }), more: say({ items: [item], before: 1 }), all: say({ items: [item] }) };
 """
 
@@ -163,11 +180,38 @@ def test_status_and_buttons_are_written_apart(tmp_path: Path) -> None:
     out: dict[str, Any] = run(tmp_path, PAGING)
     status = {state: re.sub(r"<[^>]+>", "", texts[0]).strip() for state, texts in out.items()}
     assert not [state for state, (live, _) in out.items() if re.search("<(button|a|input|select|summary)", live)]
-    assert status["loading"] == "Cargando historial…"
+    assert status["loading"] == status["again"] == "Cargando historial…", "al reintentar, el aviso cambia: si vuelve a fallar, se oye"
     assert status["failed"] == "No se pudo cargar el historial."
     assert status["missing"] == "Este servidor no ofrece historial de grupos."
     assert re.fullmatch(r"No hay cambios registrados desde .+\.", status["none"])
     assert status["more"] == status["all"] == ""
     buttons = {state: re.findall(r'id="([^"]+)"', texts[1]) for state, texts in out.items()}
-    assert buttons.pop("failed") == ["groups-history-retry"] and buttons.pop("more") == ["groups-history-more"]
+    assert buttons.pop("failed") == buttons.pop("again") == ["groups-history-retry"] and buttons.pop("more") == ["groups-history-more"]
     assert not any(buttons.values())
+
+
+RETRY = """
+  server = { id: "nexo-1", name: "Nexo" };
+  state.me = { perms: data.perms, session: {} };
+  let asked = 0;
+  request = () => { asked++; return new Promise(() => {}); }; // La respuesta no llega.
+  const node = $("#groups-history"), [status, controls] = [".group-status", ".group-paging"].map((zone) => node.querySelector(zone));
+  node.id = "groups-history";
+  return data.logs.map(([ids, before, failed]) => {
+    const log = node.groupLog = { node, id: "", server: server.id, items: ids.map((id) => ({ id })), before, error: failed ? { status: 500, before } : null, loading: null };
+    renderGroupPaging(log);
+    const [said, had] = [status.innerHTML, controls.innerHTML];
+    loadGroupHistory(log, before);
+    return { said, now: status.innerHTML, same: controls.innerHTML === had, button: controls.innerHTML.match(/id="([^"]+)"/)?.[1] ?? null };
+  }).concat(asked);
+"""
+
+
+def test_asking_again_after_a_failure_is_told(tmp_path: Path) -> None:
+    """Sin esto, un segundo fallo no cambia nada: ni se ve ni lo oye un lector de pantalla."""
+    logs = [([], None, True), ([2, 3], 2, True), ([2, 3], 2, False)]
+    first, more, fine, asked = run(tmp_path, RETRY, {"logs": logs, "perms": ["groups.view", "groups.manage", "players.view"]})
+    assert asked == len(logs)
+    for retry in (first, more):
+        assert retry == {"said": "No se pudo cargar el historial.", "now": "Cargando historial…", "same": True, "button": "groups-history-retry"}
+    assert fine == {"said": "", "now": "", "same": True, "button": "groups-history-more"}, "sin fallo previo, «Ver más cambios» sigue en su sitio mientras llegan"

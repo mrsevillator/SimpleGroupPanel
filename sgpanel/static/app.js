@@ -1217,7 +1217,7 @@ async function loadGroupHistory(log, before = null) {
   if (before != null) params.set("before", before);
   log.loading = before == null ? "refresh" : "more";
   node.setAttribute("aria-busy", "true");
-  if (!log.items.length) renderGroupPaging(log);
+  if (!log.items.length || log.error) renderGroupPaging(log);
   let addedIds = null;
   try {
     const query = String(params); // URLSearchParams.size no existe antes de Safari 17.
@@ -1265,11 +1265,10 @@ function renderGroupPaging(log, addedIds) {
   const focused = controls.contains(document.activeElement);
   let status = "", button = "";
   if (error?.status === 404) status = "Este servidor no ofrece historial de grupos.";
-  else if (error) {
-    status = "No se pudo cargar el historial.";
-    button = `<button class="button" type="button" id="${node.id}-retry">${icon("refresh")}Reintentar</button>`;
-  } else if (log.loading) status = "Cargando historial…";
-  else if (!items.length) status = "No hay cambios registrados" + (started ? " desde " + localTime(started) : "") + ".";
+  else if (error || log.loading) {
+    status = log.loading ? "Cargando historial…" : "No se pudo cargar el historial.";
+    if (error) button = `<button class="button" type="button" id="${node.id}-retry">${icon("refresh")}Reintentar</button>`;
+  } else if (!items.length) status = "No hay cambios registrados" + (started ? " desde " + localTime(started) : "") + ".";
   else if (before != null) button = `<button type="button" class="button" id="${node.id}-more">${icon("chevron")}Ver más cambios</button>`;
   put(node.querySelector(".group-status"), status);
   put(controls, button);
@@ -1285,6 +1284,7 @@ function provisionalGroupName(name) {
 function groupName(name) {
   return provisionalGroupName(name) ? "Grupo sin nombre" : name;
 }
+function groupMemberCount(n) { return `${n} ${n === 1 ? "miembro" : "miembros"}`; }
 function matchesGroupEvent(item, needle) {
   const d = item.data;
   return groupMatches(needle, groupName(item.group_name), item.group_id, item.name, item.steam64, d.by?.name, d.by?.steam64,
@@ -4308,11 +4308,12 @@ function unban(guid, opener) {
 function groupAction(group, member, opener) {
   const dissolve = !member;
   const name = groupName(group.name);
+  const leader = provisionalGroupName(group.name) ? group.leader_name || group.leader_uid : "";
   const label = dissolve ? "Disolver grupo" : "Sacar del grupo";
   const path = "/api/groups/" + encodeURIComponent(group.id);
   openAction({
     title: label, submit: label,
-    description: dissolve ? `Se disolverá «${name}» (${group.member_count} miembros). La bandera quedará abandonada en el mundo.` :
+    description: dissolve ? `Se disolverá «${name}»${leader ? ", de " + leader : ""} (${groupMemberCount(group.member_count)}). La bandera quedará abandonada en el mundo.` :
       `Se sacará a ${member.name || member.steam64} de «${name}». Si es el líder, el cargo pasará al miembro más antiguo.`,
     fields: dissolve ? `<label class="field">Escribe el nombre exacto del grupo<input name="groupName" type="text" autocomplete="off" required><small>${esc(name)}</small></label>` : "",
     validate: dissolve ? (form, values) => values.get("groupName") === name || invalid(form.elements.groupName, "El nombre debe coincidir exactamente.") : null,
@@ -6496,7 +6497,7 @@ function drawGrid(ctx, view, overlays) {
 function playerLayer(p) { return p.online === null ? "unknown" : p.online ? "online" : "offline"; }
 function markerLabel(kind, item) {
   const coordinates = `X ${Math.round(item.x)} · Z ${Math.round(item.z)}`;
-  if (kind === "flag") return `${groupName(item.name) || "Bandera"} · Nivel ${item.tier}\n${item.members} miembros · ${item.online_members == null ? "conexión sin confirmar" : item.online_members + " en línea"}\n${coordinates}`;
+  if (kind === "flag") return `${groupName(item.name) || "Bandera"} · Nivel ${item.tier}\n${groupMemberCount(item.members)} · ${item.online_members == null ? "conexión sin confirmar" : item.online_members + " en línea"}\n${coordinates}`;
   const source = item.live ? "En vivo" : "Último registro hace " + age(item.age_seconds);
   return `${item.name || "Sin nombre"} · ${playerStatus(item)}\n${source}\n${coordinates}`;
 }

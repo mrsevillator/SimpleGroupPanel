@@ -369,15 +369,83 @@ def test_the_story_of_a_group_that_no_photo_ever_saw(bench: ModBench):
     created, renamed, dissolved = bench.changes()
     assert (created["name"], created["group_name"]) == ("Ana", "Los Lobos")
     assert renamed["data"] == {"by": who(1, "Ana"), "from": "", "to": "Los Lobos"}
-    assert dissolved["data"] == {
-        "by": "system", "reason": "flag_deleted", "tier": 1, "leader": {"steam64": "", "name": ""}, "members": [],
-    }
+    assert dissolved["data"] == {"by": "system", "reason": "flag_deleted", "tier": 1}
 
 
 def test_the_end_of_an_unknown_group_keeps_the_name_of_the_event(bench: ModBench):
     bench.see(events=[told("group_dissolved", by="system", reason="orphan", name="Los Lobos", tier=2)])
     (item,) = bench.changes()
     assert (item["group_name"], item["data"]["tier"]) == ("Los Lobos", 2)
+
+
+# -- lo que sabe cada camino ------------------------------------------------------
+
+
+def only(*people: dict[str, Any]) -> list[dict[str, Any]]:
+    """Los jugadores de una foto, cuando el agente no conoce a los demás."""
+    return [player for player in PEOPLE if player["steam64"] in [person["steam64"] for person in people]]
+
+
+def test_the_founder_does_not_take_the_name_of_the_next_leader(bench: ModBench):
+    # Cuando llega la primera foto del grupo, Ana ya se lo ha dejado a Beto.
+    group = group_row([BETO])
+    bench.see(players=only(BETO))
+    bench.see(group, players=only(BETO))
+    founded = told("group_created", by=steam(1), how="placed", tier=1)
+    bench.see(group, events=[founded], players=only(BETO))
+    (created,) = bench.changes()
+    assert (created["steam64"], created["name"]) == (steam(1), "")
+
+
+def test_the_event_keeps_the_names_that_the_photo_knew(bench: ModBench):
+    bench.see(group_row([ANA, BETO]))
+    bench.see(group_row([BETO]), players=only(BETO))
+    bench.see(group_row([BETO]), players=only(BETO))
+    left = told("leader_changed", uid=steam(2), by=steam(1), **{"from": steam(1)}, reason="leader_left")
+    bench.see(group_row([BETO]), events=[left], players=only(BETO))
+    leader = next(item for item in bench.changes() if item["kind"] == "leader")
+    assert leader["data"] == {"by": who(1, "Ana"), "from": who(1, "Ana"), "reason": "leader_left"}
+
+
+def test_the_photo_fills_in_what_the_event_did_not_know(bench: ModBench):
+    bench.see(players=[])
+    bench.see(events=[told("group_created", by=steam(1), how="claimed", tier=1)], players=[])
+    (created,) = bench.changes()
+    assert (created["group_name"], created["name"], created["data"]["flag_expires_at"]) == ("", "", None)
+    # El líder ya es otro y hay un miembro más: eso no pasó al crearlo.
+    bench.see(group_row([ANA, BETO], leader=2, tier=2, expires=T0 + DAY))
+    (created,) = bench.changes()
+    assert (created["group_name"], created["name"]) == ("Los Lobos", "Ana")
+    assert created["data"] == {
+        "by": who(1, "Ana"), "how": "claimed", "tier": 1, "leader": who(1, "Ana"), "members": [who(1, "Ana")],
+        "flag_expires_at": iso(T0 + DAY),
+    }
+
+
+def test_a_raise_does_not_take_the_place_of_the_lower_that_followed(bench: ModBench):
+    for days in (1, 7, 3):
+        bench.see(group_row([ANA], expires=T0 + days * DAY))
+    now = group_row([ANA], expires=T0 + 3 * DAY)
+
+    def moves() -> list[tuple[str, Any]]:
+        return [(item["kind"], item["data"].get("by")) for item in bench.changes()]
+
+    # La bajada todavía está en la memoria del mod: su línea llega después.
+    bench.see(now, events=[raised(T0 + 7)])
+    assert moves() == [("flag_raised", who(1, "Ana")), ("flag_lowered", None)]
+    lowered = told("flag_lowered", T0 + 17, by=steam(2), **{"from": 100, "to": 40}, expires_at=int(T0 + 3 * DAY))
+    bench.see(now, events=[lowered])
+    assert moves() == [("flag_raised", who(1, "Ana")), ("flag_lowered", who(2, "Beto"))]
+
+
+def test_a_change_that_repeats_takes_its_own_author(bench: ModBench):
+    for people in ([ANA], [ANA, BETO], [ANA], [ANA, BETO]):
+        bench.see(group_row(people))
+    first = told("member_added", T0 + 7, uid=steam(2), by=steam(2))
+    bench.see(group_row([ANA, BETO]), events=[first])
+    assert [(item["kind"], "by" in item["data"]) for item in bench.changes()] == [
+        ("joined", True), ("left", False), ("joined", False),
+    ]
 
 
 # -- entrega: reenvíos, reinicios y versiones anteriores -------------------------
@@ -565,6 +633,21 @@ def test_a_late_event_takes_its_place_by_date_in_the_pages(bench: ModBench):
             break
         before = f"&before={page['next_before']}"
     assert seen == [iso(T0 + n * HOUR) for n in (5, 4, 3, 2, 1)]
+
+
+def test_completing_the_last_row_of_a_page_does_not_hide_the_ones_behind(bench: ModBench):
+    everybody = [ANA, BETO, CARLA]
+    for groups in ([ANA], [ANA, BETO], everybody):
+        bench.see(group_row(groups))
+    bench.see(group_row(everybody, leader=2))
+    bench.see(group_row(everybody, leader=2, tier=2))
+    page = bench.client.get(f"{URL}?limit=2").json()
+    assert [item["kind"] for item in page["items"]] == ["tier", "leader"]
+    # El mod tardó en guardar al líder nuevo: lo era desde antes de que entrara Carla.
+    led = told("leader_changed", T0 + 12, uid=steam(2), by=steam(1), **{"from": steam(1)}, reason="transferred")
+    bench.see(group_row(everybody, leader=2, tier=2), events=[led])
+    rest = bench.client.get(f"{URL}?before={page['next_before']}").json()
+    assert [item["kind"] for item in rest["items"]] == ["joined", "leader", "joined", "first_seen"]
 
 
 def test_filter_by_player_finds_what_they_did(bench: ModBench):

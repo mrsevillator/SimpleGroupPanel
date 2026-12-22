@@ -32,6 +32,7 @@ from typing import Any, Callable
 from .. import audit
 from ..config import STEAM64_RE
 from ..sources import events as mod_log
+from .store import decode_before, encode_before
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_events (
@@ -208,6 +209,28 @@ def _player_names(state: Any, groups: list[dict[str, Any]]) -> dict[str, str]:
     return names
 
 
+def _people(data: dict[str, Any]) -> list[dict[str, str]]:
+    """Las personas que salen en los datos de una fila: autor, líder, miembros…"""
+    found: list[Any] = []
+    for value in data.values():
+        found += value if isinstance(value, list) else [value]
+    return [person for person in found if isinstance(person, dict) and person.get("steam64")]
+
+
+def _merge(event: dict[str, Any], photo: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Los dos relatos del mismo cambio en uno: `(name, data)`.
+
+    Cada uno trae `steam64`, `name` y `data`. Manda el evento; lo que no sabe (una
+    clave a None o el nombre de alguien) lo pone la foto, siempre a la misma persona.
+    """
+    told = {key: value for key, value in event["data"].items() if value is not None}
+    data = {**event["data"], **photo["data"], **told}
+    names = {who["steam64"]: who["name"] for who in (photo, *_people(photo["data"])) if who["name"]}
+    for who in _people(data):
+        who["name"] = who["name"] or names.get(who["steam64"], "")
+    return event["name"] or names.get(event["steam64"], ""), data
+
+
 def _mod_change(
     event: mod_log.EventRow, group: dict[str, Any], names: dict[str, str]
 ) -> tuple[str, dict[str, str], dict[str, Any], dict[str, Any]] | None:
@@ -258,11 +281,9 @@ def _mod_change(
             return None
         data.update({"from": "", "to": doc["name"]})
     elif kind == "dissolved":
-        missing = {
-            "tier": group.get("tier", number("tier")),
-            "leader": _leader(group),
-            "members": _member_entries(group),
-        }
+        missing = {"tier": group.get("tier", number("tier"))}
+        if "id" in group:
+            missing.update(leader=_leader(group), members=_member_entries(group))
     elif kind == "tier":
         if number("from") is None or number("to") is None:
             return None
@@ -513,12 +534,11 @@ class HistoryStore:
             group_name = str(group.get("name") or "")
             if not group_name or group_name.startswith(TEMP_NAME):
                 group_name = self._last_group_name(conn, server_id, group_id) or group_name
-        flag = kind in FLAG_KINDS
         found = self._find(
             conn,
             server_id,
             group_id,
-            FLAG_KINDS if flag else (kind,),
+            (kind,),
             steam64=subject["steam64"],
             sources=("photo",),
             start=at,
@@ -539,19 +559,19 @@ class HistoryStore:
                 source="mod",
             )
             return
+        name, data = _merge({**subject, "data": data}, found)
         conn.execute(
-            "UPDATE group_events SET at = ?, not_before = NULL, kind = ?, group_name = ?, "
+            "UPDATE group_events SET at = ?, not_before = NULL, group_name = ?, "
             "steam64 = ?, name = ?, data = ?, source = ? WHERE id = ?",
             (
                 float(at),
-                kind,
-                group_name or str(found["group_name"]),
+                group_name or found["group_name"],
                 subject["steam64"],
-                subject["name"] or str(found["name"]),
-                _dumps({**missing, **_loads(found["data"], {}), **data}),
+                name,
+                _dumps({**missing, **data}),
                 # Una subida puede salir en varias fotos: su evento las explica todas.
-                "mod" if flag else "both",
-                int(found["id"]),
+                "mod" if kind in FLAG_KINDS else "both",
+                found["id"],
             ),
         )
 
@@ -576,20 +596,21 @@ class HistoryStore:
         sources: tuple[str, ...],
         start: float,
         end: float,
-    ) -> Any:
+    ) -> dict[str, Any] | None:
         """La fila del mismo cambio que llegó por el otro camino, o None.
 
-        `start`-`end` es cuándo pasó. Un grupo se crea una vez, así que ahí no se
-        mira la persona: la foto pone al líder que hubiera en ese momento.
+        `start`-`end` es cuándo pasó; si encajan varias, la más cercana. Un grupo se
+        crea una vez, así que ahí no se mira la persona: la foto pone al líder que
+        hubiera en ese momento.
         """
-        return conn.execute(
+        row = conn.execute(
             "SELECT id, group_name, steam64, name, data FROM group_events "
             "WHERE server_id = ? AND group_id = ? "
             f"AND kind IN ({', '.join('?' for _ in kinds)}) "
             f"AND source IN ({', '.join('?' for _ in sources)}) "
             "AND (kind = 'created' OR steam64 = ?) "
             "AND COALESCE(not_before, at) <= ? AND at >= ? "
-            "ORDER BY at DESC, id DESC LIMIT 1",
+            "ORDER BY ABS(at - ?), id DESC LIMIT 1",
             (
                 server_id,
                 group_id,
@@ -598,8 +619,10 @@ class HistoryStore:
                 steam64,
                 end + MATCH_SECONDS,
                 start - MATCH_SECONDS,
+                end,
             ),
         ).fetchone()
+        return None if row is None else {**dict(row), "data": _loads(row["data"], {})}
 
     def _insert_event(
         self,
@@ -669,8 +692,15 @@ class HistoryStore:
                 end=now,
             )
             if told is not None:
+                named = told["group_name"]
+                if not named or named.startswith(TEMP_NAME):
+                    named = group_name or named
+                photo = {"steam64": steam64, "name": name, "data": data or {}}
+                name, merged = _merge(told, photo)
                 conn.execute(
-                    "UPDATE group_events SET source = 'both' WHERE id = ?", (int(told["id"]),)
+                    "UPDATE group_events SET source = 'both', group_name = ?, name = ?, data = ? "
+                    "WHERE id = ?",
+                    (named, name, _dumps(merged), told["id"]),
                 )
                 return
             self._insert_event(
@@ -855,10 +885,14 @@ class HistoryStore:
         *,
         group_id: str | None = None,
         steam64: str | None = None,
-        before: int | None = None,
+        before: str | None = None,
         limit: int = DEFAULT_LIMIT,
     ) -> dict[str, Any]:
-        """JSON de `GET /api/servers/{id}/group-history`."""
+        """JSON de `GET /api/servers/{id}/group-history`.
+
+        `before` es el `next_before` de la página anterior: una posición, no una
+        fila, porque un evento del mod puede cambiar de sitio la última que se leyó.
+        """
         size = max(1, min(int(limit), MAX_LIMIT))
         clauses = ["server_id = ?"]
         params: list[Any] = [str(server_id)]
@@ -874,8 +908,8 @@ class HistoryStore:
             )
             params.extend([str(steam64), f'"{steam64}"', str(steam64)])
         if before is not None:
-            clauses.append("(at, id) < (SELECT at, id FROM group_events WHERE id = ?)")
-            params.append(int(before))
+            clauses.append("(at, id) < (?, ?)")
+            params.extend(decode_before(before))
         with self._lock:
             conn = audit.connect(self.db_path)
             try:
@@ -891,10 +925,10 @@ class HistoryStore:
                 ).fetchall()
             finally:
                 conn.close()
-        next_before: int | None = None
+        next_before: str | None = None
         if len(rows) > size:
             rows = rows[:size]
-            next_before = int(rows[-1]["id"])
+            next_before = encode_before(rows[-1]["at"], rows[-1]["id"])
         items = [
             {
                 "id": int(row["id"]),

@@ -16,6 +16,7 @@ from ..config import STEAM64_RE
 from ..deps import Principal, require_perm
 from .history import DEFAULT_LIMIT, MAX_GROUP_ID_CHARS, MAX_LIMIT
 from .routes import _server_or_404
+from .store import decode_before
 
 router = APIRouter()
 
@@ -44,15 +45,12 @@ async def api_server_group_history(
     if steam64 is not None and not STEAM64_RE.fullmatch(steam64):
         return _bad("steam64 inválido")
 
-    before_raw = params.get("before")
-    before: int | None = None
-    if before_raw is not None:
+    before = params.get("before")
+    if before is not None:
         try:
-            before = int(before_raw)
+            decode_before(before)
         except ValueError:
-            return _bad("before debe ser un entero > 0")
-        if before <= 0:
-            return _bad("before debe ser un entero > 0")
+            return _bad("before no es un cursor válido")
 
     limit_raw = params.get("limit")
     limit = DEFAULT_LIMIT

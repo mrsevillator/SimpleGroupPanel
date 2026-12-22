@@ -280,10 +280,8 @@ class EventsTailer:
         if self.state_db is None:
             return [], after
         name, pos = _split_cursor(after)
-        with self._lock:
-            if name and 0 < self._offset(name) <= pos:
-                pos = -1  # se truncó, o el perfil es otro: no es el fichero de `after`
-        rows, end = audit.events_after(self.state_db, GROUP_TYPES, name, pos, limit=limit)
+        with self._lock:  # nunca con un fichero a medio leer
+            rows, end = audit.events_after(self.state_db, GROUP_TYPES, name, pos, limit=limit)
         items = [json.loads(row["payload"]) for row in rows]
         return items, after if end is None else f"{end[0]}:{end[1]}"
 

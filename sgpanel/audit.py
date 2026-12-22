@@ -1380,6 +1380,10 @@ def events_after(
     marks = ", ".join("?" for _ in kinds)
     conn = _read_conn(db_path)
     try:
+        if conn.execute(
+            "SELECT 1 FROM events WHERE file = ? AND pos = ?", (file, int(pos))
+        ).fetchone() is None:
+            pos = -1  # ese fichero ya no es el que se leyó: todo lo suyo es nuevo
         last = conn.execute(
             "SELECT file, pos FROM events WHERE (file, pos) > (?, ?) "
             "ORDER BY file DESC, pos DESC LIMIT 1",

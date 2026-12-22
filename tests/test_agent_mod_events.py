@@ -154,6 +154,14 @@ def test_a_log_that_starts_again_is_read_from_the_beginning(server: ModLog) -> N
     assert numbers(server.batch(cursor)) == [9]
 
 
+def test_a_log_that_starts_again_and_grows_past_the_last_line_read(server: ModLog) -> None:
+    server.write(line("group_created", 1), line("flag_raised", 2, by="x" * 60))
+    cursor = server.batch()["cursor"]
+    # Más corto que antes, pero ya más largo que el sitio donde empezaba la última línea leída.
+    server.write(line("group_created", 3, by="x" * 9), line("flag_raised", 4), mode="w")
+    assert numbers(server.batch(cursor)) == [3, 4]
+
+
 @pytest.mark.parametrize("cursor", ["x", "central:1", "events-20261210.jsonl", "events-20261210.jsonl:-4", ":3"])
 def test_an_unknown_cursor_starts_from_the_beginning(server: ModLog, cursor: str) -> None:
     server.write(line("group_created", 1))
@@ -271,8 +279,6 @@ def test_every_type_of_the_contract_reaches_the_history(server: ModLog, tmp_path
             "by": ana, "from": None, "to": "2026-12-14T20:00:00Z", "percent_from": 100, "percent_to": 60,
         }),
         ("11:40:00", "left", "Ana", {"by": beto, "reason": "kicked"}),
-        ("11:50:00", "dissolved", "", {
-            "by": beto, "reason": "leader_destroy", "tier": 2, "leader": {"steam64": "", "name": ""}, "members": [],
-        }),
+        ("11:50:00", "dissolved", "", {"by": beto, "reason": "leader_destroy", "tier": 2}),
     ]
     assert {item["group_name"] for item in body["items"]} == {"Los Lobos"}

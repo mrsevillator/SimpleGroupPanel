@@ -240,11 +240,17 @@ function Copy-NewProgram([string]$from, [string]$exe) {
 function Switch-Program([string]$exe, $task) {
     $old = "$exe.old"
     try {
-        if (Test-Path -LiteralPath $exe) {
-            # Windows deja cambiar de nombre un programa en marcha, y se rompería. Abrirlo para escribir, no.
-            [IO.File]::Open($exe, "Open", "ReadWrite", "ReadWrite, Delete").Dispose()
-            Set-ExactAcl "$exe.new" (Get-ExactAcl $exe)
-            Move-Item -LiteralPath $exe -Destination $old -Force
+        # Recién parado, el programa puede tardar unas décimas en soltar su fichero: se insiste 5 segundos.
+        for ($i = 1; Test-Path -LiteralPath $exe; $i++) {
+            try {
+                # Windows deja cambiar de nombre un programa en marcha, y se rompería. Abrirlo para escribir, no.
+                [IO.File]::Open($exe, "Open", "ReadWrite", "ReadWrite, Delete").Dispose()
+                Set-ExactAcl "$exe.new" (Get-ExactAcl $exe)
+                Move-Item -LiteralPath $exe -Destination $old -Force
+            } catch {
+                if ($i -ge 20) { throw }
+                Start-Sleep -Milliseconds 250
+            }
         }
         try { Move-Item -LiteralPath "$exe.new" -Destination $exe }
         catch {

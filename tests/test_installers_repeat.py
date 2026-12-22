@@ -846,6 +846,20 @@ def test_if_the_new_program_cannot_take_its_place_the_old_one_comes_back(tmp_pat
     assert exe.read_bytes() == OLD_EXE and _leftovers(tmp_path) == [new]
 
 
+def test_a_program_just_stopped_gets_a_moment_to_let_go_of_its_file(tmp_path: Path):
+    """Con el ejecutable empaquetado, Windows tarda a veces unas décimas: rendirse a la primera dejaba el de antes."""
+    exe = tmp_path / "sgpanel-server.exe"
+    exe.write_bytes(OLD_EXE)
+    (tmp_path / "sgpanel-server.exe.new").write_bytes(b"el nuevo")
+    call = (
+        f"$busy = [IO.File]::Open('{exe}', 'Open', 'Read', 'Read'); $waits = 0; "
+        "function Start-Sleep { if (++$script:waits -eq 3) { $busy.Dispose() } }; "
+        f"Switch-Program '{exe}' $null; \"esperas: $waits\""
+    )
+    assert _with_fake_scheduler(tmp_path, call, []) == (0, "esperas: 3")
+    assert exe.read_bytes() == b"el nuevo" and not _leftovers(tmp_path)
+
+
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="hace falta PowerShell 7")
 @pytest.mark.parametrize("script", [PANEL, AGENT])
 def test_updating_from_powershell_7_works_too(release: Path, server: DayzServer, tmp_path: Path, script: str):

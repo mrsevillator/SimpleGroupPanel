@@ -67,6 +67,9 @@ viejo; cada elemento: `id, at (ISO), not_before (ISO o null), kind, group_id, gr
 - **G7. Alerta nueva.** La regla `group_online_limit` se llama «Máximo de jugadores por grupo» en la bandeja y en el detalle. Su `evidence` trae `group_id, group_name, limit, minutes, online, peak, since (epoch),
   checked_at, members[{steam64, name}]`: el detalle enseña conectados y máximo permitido, desde cuándo, el pico y los miembros con enlace a su ficha. El grupo de la
   incidencia abre su ficha.
+- **G8. Filtrar por nivel.** `#groups-tier` ofrece los niveles que hay, en orden, y se suma a la búsqueda. Sin resultados: «Ningún grupo coincide con los filtros.». El nivel elegido aguanta aunque la siguiente
+  foto no traiga ningún grupo con él. `#groups-clear` «Limpiar filtros» quita los dos, deja el foco en el buscador y está apagado cuando no hay nada que limpiar. La búsqueda encuentra también al líder que no figura entre los
+  miembros. En la tableta, los tres controles miden 44 px de alto.
 
 ## 3. Historia de un jugador en el mapa (`historia.cjs`)
 
@@ -183,3 +186,68 @@ La parte 3 sigue valiendo, salvo la casilla de H6, que cambia en P26.
 - **L1:** en escritorio y en un móvil ancho apaisado, el logo no parece un enlace: sin subrayar y con el color de la barra lateral.
 - **L2:** se encuentra por su nombre, es la segunda parada del tabulador, enseña su recuadro y al pulsarlo abre el inicio.
 - **L3:** hasta 850 px no se ve.
+
+## 8. Comparar dos jugadores en el mapa (C1 a C25, `comparar.cjs`)
+
+Se monta encima del modo historia: las partes 3 y 6 siguen valiendo con un solo jugador. Va igual de suave que con uno (`historia_peso.cjs`).
+
+- **C1. Marcar dos.** En la lista Jugadores del mapa (`#map-player-list`) cada fila lleva, además del botón de siempre, `button.map-compare` con `aria-pressed` y un nombre accesible
+  que incluye «Comparar» y el del jugador. Marcar al primero no pide nada: sale `#compare-bar`, con su nombre, qué hacer ahora y `#compare-cancel`. Marcar al segundo entra en la
+  comparación. Pulsar otra vez al marcado lo desmarca. Quien no tiene Steam64 conocido lleva el botón `disabled` con el motivo en `title`. El refresco del panel no pierde la marca ni el foco.
+  Localizar a un jugador (`button.map-player`) sigue igual.
+- **C2. Desde el mapa y desde la historia.** Con uno marcado, el menú de otro marcador (`#player-menu`) añade `[data-player-action="compare"]` «Comparar con <nombre>»; sin nadie marcado, el menú no cambia.
+  En el modo historia, `#history-compare` «Comparar» deja marcado a ese jugador y vuelve al mapa con el lateral en Jugadores, para elegir al otro. Escape con uno marcado y sin nada más abierto lo desmarca.
+- **C3. Mismo tramo para los dos.** Primero se pide la historia de cada uno sin tramo, para saber sus sesiones. Después, la de los dos con los mismos `since` y `until`, siempre los dos puestos.
+  De entrada, la sesión más reciente del primero que coincide en el tiempo con alguna del segundo; si no hay, la última del primero que tenga; si no tiene ninguna, la última del segundo.
+  Si la sesión sigue abierta, `until` es el mayor de los que dieron las dos respuestas.
+- **C4. Quién es quién.** `#map-history` lleva `data-comparing` y su nombre accesible nombra a los dos. `#history-players` tiene un elemento por jugador, `[data-compare-player="<steam64>"]`, con la letra A o B,
+  su nombre y su color; dentro, `[data-compare-remove="<steam64>"]`. El primero marcado es A. Colores: A `#6ae7ff`, B `#ffcb6b`. Nada se distingue solo por el color: la letra va también en eventos, marcas y cursores.
+- **C5. Dos recorridos.** Se dibujan los dos en `#history-route`, cada uno entero en su color (las sesiones ya no lo cambian). Se cortan igual que con un jugador (H5 y P19), cada uno con sus sesiones y sus
+  muertes: nunca hay línea de un jugador al otro. El encuadre mete los dos.
+- **C6. Una lista de eventos.** `#history-events` trae los de los dos por orden de hora. Cada `.history-event` lleva `data-player="<steam64>"`, la letra y el nombre. Filtro, anterior y siguiente, páginas, copiar y
+  marcas del mapa trabajan sobre esa lista. «Copiar» dice de quién es el evento.
+- **C7. Si uno mata al otro sale una vez.** Llega en las dos respuestas (`role: "self"` en la víctima, `"killer"` en el autor). Es un solo evento, con `data-player="both"`, los dos nombres y las dos letras, y una sola marca, donde cayó la víctima.
+  Dos muertes distintas entre ellos, aunque sean seguidas, siguen siendo dos.
+- **C8. El tiempo mueve a los dos.** `#history-cursor` es A y `#history-cursor-b` es B, cada uno con su letra. `#history-position` y el `aria-valuetext` de `#history-time` dicen dónde estaba cada uno. En un hueco, solo el cursor
+  del que no tiene datos lleva `is-gap`. Quien aún no tiene posición no enseña cursor.
+- **C9. Sesiones.** `#history-sessions` lista las de los dos, de la más nueva a la más vieja, cada una con `data-player` y su letra. Al elegir una, ese tramo vale para los dos. «Todas» empieza en la más vieja de
+  los dos. Si se eligen dos seguidas, manda la última. Una sesión elegida sigue elegida al actualizar aunque cambie de sitio.
+- **C10. Quitar a uno.** Al quitar a uno queda el modo historia normal del otro, sin rastro de la comparación (ni letras, ni segundo cursor, ni `data-comparing`). `#history-exit` y Escape salen del todo y devuelven la cámara,
+  las capas y el lateral que había antes de comparar. Al cambiar de servidor o de cuenta se olvida también a quien estuviera marcado.
+- **C11. Si falla uno.** Se ve el otro, y `#history-status` dice de quién falta la historia, con «Reintentar» (`#history-retry`). Si fallan los dos, aviso y reintentar. Quien no tiene actividad se dice por su nombre.
+  Los avisos de recorrido vacío y de eventos de más (`truncated`) dicen también de quién son.
+- **C12. Actualizar.** `#refresh` vuelve a pedir a los dos sin mover la cámara, el tiempo ni el evento elegido.
+- **C13. Permisos.** Sin `map.view` no hay nada de esto. Quien no puede abrir fichas puede comparar, sin enlaces a ellas.
+- **C14. Móvil.** A 360 y 390 px: nada se sale a lo ancho, lo que se pulsa mide 40 × 40 px, ningún texto por debajo de 12 px, y el mapa y `#history-clock` se ven a la vez.
+- **C15. La hora del servidor, al día.** Elegir una sesión abierta o «Todas» pregunta antes, sin tramo, hasta cuándo llegan los datos; nunca se pide un `until` anterior a `since` ni uno viejo. Si entretanto la sesión se
+  cerró, vale su final. Una sesión abierta no sale con duración «0 s» por tener una hora vieja.
+- **C16. Uno que no contesta no tumba al otro.** Si en la primera petición uno agota los 45 s, el tramo del otro se pide con su propio plazo y se ve. Si la primera falla para los dos, no se lanza la segunda.
+- **C17. El tiempo no quita el zoom.** Al mover el tiempo, la cámara no se mueve si se ve al menos uno de los dos. Si no se ve ninguno, se desplaza hasta el más cercano, sin cambiar el zoom.
+- **C18. Dónde estaba cada uno al morir.** Al elegir un evento con los dos en el mapa, el encuadre mete la posición del evento y a los dos jugadores, sin pasar de 4 aumentos. En una muerte entre ellos, el cursor y las coordenadas del autor
+  usan la posición que trae su copia del evento.
+- **C19. Recorridos con letra.** Cada tramo dibujado lleva la letra de su dueño junto al inicio, si cabe sin pisar otra. La línea sigue continua: los cortes significan «sin datos».
+- **C20. Nombres.** En escritorio cada nombre tiene al menos 110 px a 1440 y a 1024. Con dos nombres iguales, el final del Steam64 se ve siempre entero.
+- **C21. Marcas juntas.** Una marca con eventos de los dos lleva las dos letras, también si el que se ve es de uno.
+- **C22. Línea de tiempo.** `#history-ticks` va en dos bandas: arriba A y abajo B, cada una en su color; una muerte entre los dos ocupa las dos.
+- **C23. Lector y foco.** Al marcar, desmarcar y cancelar se anuncia en una región `role="status"` que está siempre en la página (`#compare-status`, fuera de `#compare-bar`). Cancelar con el lateral en Eventos no deja el foco en ninguna parte.
+- **C24. No jugó en ese tramo.** Quien tiene sesiones, pero ninguna coincide con el tramo, sale como «Sin actividad en este tramo.», sin hablar de desde cuándo se guarda el recorrido.
+- **C25. El aviso de fallo de los dos** se lee entero, también a 390 px.
+- **Panel local.** Sin central no hay nada de esto: ni los botones «Comparar» ni el de la historia.
+
+Las cuentas las prueba aparte `tests/test_compare_static.py`:
+
+- `mergeHistoryEvents(a, b)` recibe `{ steam, events }` de cada uno y devuelve la lista de C6 y C7: copias de los eventos con `who`, un array de Steam64 (uno, o los dos en el orden víctima, autor). Ordenada por `t`; con la
+  misma hora, primero los de `a`, y cada uno en el orden en que venía. La muerte compartida conserva los datos de la víctima y, en `killerPos`, la posición del autor (`null` si no venía). No cambia lo que recibe.
+- `comparisonSession(a, b)` recibe las dos listas de sesiones (la más nueva primero) y devuelve la de C3, o `null` si no hay ninguna. `end: null` cuenta como abierta. Tocarse solo en un extremo no es coincidir.
+
+## 9. Coordenadas del mapa y zonas de botín (Z1 a Z5, `zonas.cjs`)
+
+- **Z1. Coordenadas.** `#map-coords` dice «X 1234 · Z 5678» del punto que está bajo el puntero, también al arrastrar; al salir del mapa queda el último, y antes de señalar nada, «X — · Z —». `#map-copy-coordinates`, y Ctrl+C con el foco en el mapa,
+  copian «1234, 5678». `#map-coordinate-input` y `#map-coordinate-go` llevan a un punto y lo marcan. Valen «1234, 5678», «1234 5678», «X 1234 · Z 5678» y lo que escribe el ADM, «pos=<1234, 5678, 13.2>»: el tercer número es la altura. Si no se entiende o cae
+  fuera del mapa, lo dice y no mueve nada. `#event-dismiss` quita la marca.
+- **Z2. En el móvil y la tableta.** Tocar el mapa da las coordenadas de ese punto. Nada se sale a lo ancho, lo que se pulsa mide 40 px de alto (44 el buscador, en la tableta) y el campo lleva letra de 16 px.
+- **Z3. Zonas de botín.** Si `/map` trae `loot_tiers`, `#loot-tier-controls` tiene una casilla por zona, `[data-loot-tier="<id>"]`, y `#loot-tier-select-all` «Todas», que queda a medias cuando solo hay algunas. Si no, no sale. Cada imagen se pide al marcarla, nunca
+  antes; un refresco no las apaga ni las vuelve a pedir, y al desmarcarla se suelta de la memoria. Se pintan sobre el terreno, cada una en su sitio y su color. Con una zona a la vista no sale «Sin marcadores en las capas visibles.».
+- **Z4. Si una zona falla.** Se desmarca, un aviso la nombra y se puede volver a pedir. Desmarcar una que aún no ha llegado corta la petición, sin avisos. Con un catálogo de un mapa de otro tamaño no se ofrecen zonas y se dice por qué.
+- **Z5. En la historia y al cambiar de servidor.** En el modo historia no se pintan las zonas, ni salen las capas ni el buscador de coordenadas; las del puntero, sí. Al salir, las zonas vuelven. Al cambiar de servidor se olvidan las zonas, el punto y lo escrito.
+- **Panel local.** Sin central no hay Eventos ni varios servidores, pero el mapa hace lo mismo: ir a unas coordenadas, localizar a un jugador, quitar la marca y las zonas de botín.

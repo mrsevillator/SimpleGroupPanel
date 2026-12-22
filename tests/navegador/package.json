@@ -3,6 +3,7 @@
   "private": true,
   "description": "Pruebas de navegador del panel. Solo hacen falta para desarrollar: el panel no usa Node.",
   "scripts": {
+    "navegador": "playwright-core install --only-shell chromium",
     "puerta": "node puerta.cjs"
   },
   "engines": {

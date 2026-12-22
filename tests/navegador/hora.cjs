@@ -1,4 +1,4 @@
-// Todo a hora local: ni UTC suelto, ni ISO crudo, ni una fecha con hora fuera de <time>, en dos zonas horarias. SOLO=Europe/Madrid limita a una.
+// Todo a hora local: ni UTC suelto, ni ISO crudo, ni una fecha con hora fuera de <time>, en dos zonas horarias. Con «Europe/Madrid» como argumento, solo esa.
 "use strict";
 const { bench, ANA } = require("./banco.cjs");
 const W = "2026-12-20T23:30:47Z", S = "2026-07-20T22:30:47Z"; // Invierno y verano; en Madrid ya es el día siguiente.

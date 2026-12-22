@@ -1,9 +1,16 @@
-// Toca con el dedo cada botón de cada sección, y lo que se abre dentro, y apunta qué cambia. Se corre dos veces, normal y con VIEJO=1, y se comparan:
-// lo que solo funciona en una de las dos es un fallo de iPhone. SALIDA=<fichero.json>, VISTAS=map,social limita, SOLO_CLAVES=<fichero.json> repite solo esas.
+// Toca con el dedo cada botón de cada sección, y lo que se abre dentro, y apunta qué cambia. Se pasa normal e imitando a Safari 16.4, y se comparan:
+// lo que solo funciona en una de las dos es un fallo de iPhone. No va en la puerta: tarda unos minutos.
+//   node tests/navegador/toques.cjs
+//   node tests/navegador/toques.cjs --viejo
+//   python tests/navegador/compara-toques.py
+// Con --distintos repite solo lo que ha salido distinto, para descartar casualidades. Variables de entorno: SALIDA=<carpeta> donde se guarda (por
+// defecto, una temporal), VISTAS=map,social limita las secciones, DENTRO=7 cuántos botones prueba de lo que se abre y A_LA_VEZ=6 cuántas páginas usa.
 "use strict";
-const { bench } = require("./banco.cjs"), fs = require("node:fs");
-const only = process.env.SOLO_CLAVES && new Set(JSON.parse(fs.readFileSync(process.env.SOLO_CLAVES, "utf8")));
-const LIMIT = Date.now() + 1000 * Number(process.env.SEGUNDOS || 170), save = (result) => fs.writeFileSync(process.env.SALIDA, JSON.stringify(result, null, 1));
+const fs = require("node:fs"), os = require("node:os"), path = require("node:path"), { bench } = require("./banco.cjs");
+const FOLDER = process.env.SALIDA || path.join(os.tmpdir(), "sgpanel-toques"), old = process.argv.includes("--viejo") || process.env.VIEJO;
+const only = process.argv.includes("--distintos") && new Set(JSON.parse(fs.readFileSync(path.join(FOLDER, "distintos.json"), "utf8")));
+const save = (result) => { fs.mkdirSync(FOLDER, { recursive: true }); fs.writeFileSync(path.join(FOLDER, old ? "viejo.json" : "hoy.json"), JSON.stringify(result, null, 1)); };
+process.env.PANEL_API ||= path.join(__dirname, "api-lleno.json"); // Con datos en todas las secciones.
 const PERIODIC = /^GET \/api\/(me|servers|servers\/[^/]+\/(state|map)|chat\/unread|chat\/messages|tasks\/mentions|social\/alerts\/count|servers\/[^/]+\/incidents)$|^POST \/api\/(session\/touch|chat\/read)$/;
 const helpers = () => {
   const shown = (n) => n.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && n.getClientRects().length > 0;
@@ -39,7 +46,7 @@ bench("TOQUES", async ({ open }) => {
   const pick = (list) => { const seen = {}; return list.filter((n) => { const same = n.kind + (/\[.+\]$/.test(n.kind) ? "" : n.name); seen[same] = (seen[same] || 0) + 1; return seen[same] <= (/\[.+\]$/.test(n.kind) ? 2 : 1); }); };
   const work = async () => {
     let p = null, view = "", base = "", past = [];
-    for (let job; Date.now() < LIMIT && (job = queue.shift());) {
+    for (let job; (job = queue.shift());) {
       if (p && view !== job.view) { await p.close(); p = null; }
       if (!p) { p = await start(job.view); view = job.view; past = []; base = JSON.stringify(await p.page.evaluate(() => T.sign())); }
       try {
@@ -63,6 +70,6 @@ bench("TOQUES", async ({ open }) => {
   if (only) for (const key of only) { const [view, ...steps] = key.split(" › "); queue.push({ view, steps: steps.map((s) => ({ name: s.slice(0, s.lastIndexOf(" {#")), at: s.slice(s.lastIndexOf(" {") + 2, -1) })) }); }
   else for (const view of views) { const p = await start(view); for (const n of pick(await p.page.evaluate(() => T.list()))) queue.push({ view, steps: [n] }); await p.close(); }
   console.log(queue.length + " botones de primer nivel"); let idle = 0; const hands = Number(process.env.A_LA_VEZ || 6);
-  await Promise.all(Array.from({ length: hands }, async () => { for (;;) { await work(); idle++; await new Promise((r) => setTimeout(r, 1500)); if ((!queue.length && idle >= hands) || Date.now() > LIMIT) return; idle--; } }));
-  save(result); console.log(Object.keys(result).length + " toques apuntados, " + queue.length + " sin hacer" + (errors.length ? "; errores: " + [...new Set(errors)].slice(0, 5).join(" | ") : ""));
+  await Promise.all(Array.from({ length: hands }, async () => { for (;;) { await work(); idle++; await new Promise((r) => setTimeout(r, 1500)); if (!queue.length && idle >= hands) return; idle--; } }));
+  save(result); console.log(Object.keys(result).length + " toques apuntados" + (errors.length ? "; errores: " + [...new Set(errors)].slice(0, 5).join(" | ") : ""));
 });

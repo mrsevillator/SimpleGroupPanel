@@ -1,12 +1,14 @@
 // Banco común de las pruebas de navegador del panel. Abre los estáticos reales con la CSP del servidor y contesta /api/* con lo grabado
 // en api.json o con lo que defina cada prueba. Nada sale a la red.
-//   node tests/navegador/<prueba>.cjs
-//   SOLO=R1,R2 corre solo esas partes, y TROZO=2/3 el segundo tercio. VIEJO=1 imita a Safari 16.4. UI_SHOTS=<carpeta> guarda capturas.
-//   PANEL_STATIC=<carpeta sgpanel/static> prueba otra copia del panel. PANEL_API=<fichero> contesta con otras respuestas grabadas.
-//   CHROMIUM_PATH=<ejecutable> usa otro Chromium en vez del que instala Playwright.
+//   node tests/navegador/<prueba>.cjs                   todas sus partes
+//   node tests/navegador/<prueba>.cjs R1 "R2 · móvil"   solo esas
+//   node tests/navegador/<prueba>.cjs --viejo           imitando a Safari 16.4 (lo mismo que VIEJO=1)
+// Variables de entorno: UI_SHOTS=<carpeta> guarda capturas. PANEL_STATIC=<carpeta sgpanel/static> prueba otra copia del panel. PANEL_API=<fichero>
+// contesta con otras respuestas grabadas. CHROMIUM_PATH=<ejecutable> usa otro Chromium en vez del que instala Playwright. TROZO=2/3 hace el segundo tercio.
 "use strict";
 const fs = require("node:fs"), path = require("node:path");
 const { chromium } = require("playwright-core");
+const args = process.argv.slice(2), only = args.filter((a) => !a.startsWith("--")), old = args.includes("--viejo") || Boolean(process.env.VIEJO);
 const STATIC = path.resolve(process.env.PANEL_STATIC || path.join(__dirname, "../../sgpanel/static"));
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".webp": "image/webp", ".png": "image/png", ".woff2": "font/woff2" };
 const ANA = "76561190000000001", BERTO = "76561190000000002", CARLA = "76561190000000003";
@@ -14,7 +16,7 @@ const HANG = Symbol("no contesta nunca"), DOWN = Symbol("sin red");
 // Una respuesta que se suelta cuando la prueba quiera: answers: { ruta: () => late.promise }, y luego late.resolve(cuerpo).
 function deferred() { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; }
 const copy = (value) => JSON.parse(JSON.stringify(value));
-// VIEJO=1 quita del navegador lo que Safari 16.4 (el suelo del panel) no tiene. Las pruebas tienen que salir igual.
+// --viejo quita del navegador lo que Safari 16.4 (el suelo del panel) no tiene. Las pruebas tienen que salir igual.
 // checkVisibility y requestIdleCallback se quedan porque los usan las pruebas; viejos.cjs (V7) vigila que el panel no los use.
 const oldSafari = () => {
   const drop = (object, ...names) => { for (const name of names) if (object) delete object[name]; };
@@ -66,8 +68,8 @@ async function bench(name, test) {
   let asked = 0, done = 0;
   const part = async (label, run) => {
     if (asked++ % turns !== turn - 1) return;
-    // SOLO=P2 vale también para «P2 · en el móvil», pero no para P25.
-    if (process.env.SOLO && !process.env.SOLO.split(",").some((name) => label === name || (label.startsWith(name) && !/[\p{L}\p{N}]/u.test(label[name.length])))) return;
+    // P2 vale también para «P2 · en el móvil», pero no para P25.
+    if (only.length && !only.some((name) => label === name || (label.startsWith(name) && !/[\p{L}\p{N}]/u.test(label[name.length])))) return;
     done++;
     try { await run((ok, text) => check(ok, label + ": " + text)); }
     catch (error) { fails.push(label + ": se ha parado: " + String(error.message).split("\n").slice(0, 3).join(" ")); }
@@ -93,7 +95,7 @@ async function bench(name, test) {
         AbortSignal.timeout = (ms) => { const c = new AbortController(); setTimeout(() => c.abort(new DOMException("signal timed out", "TimeoutError")), ms); return c.signal; };
       });
     }
-    if (process.env.VIEJO) await page.addInitScript(oldSafari);
+    if (old) await page.addInitScript(oldSafari);
     if (init) await page.addInitScript(init); // Para quitar o cambiar algo del navegador antes de que cargue el panel.
     await page.route("**/*", async (route) => {
       const request = route.request(), url = new URL(request.url()), method = request.method();
@@ -164,7 +166,7 @@ async function bench(name, test) {
   try { await test({ open, check, part, recorded: copy(recorded) }); }
   catch (error) { fails.push("la prueba se ha parado: " + String(error.message).split("\n").slice(0, 3).join(" ")); }
   await browser.close();
-  if (!done && (asked || process.env.SOLO)) fails.push(`no se ha hecho ninguna parte (SOLO=${process.env.SOLO || ""}, TROZO=${turn}/${turns})`);
+  if (!done && (asked || only.length)) fails.push(`no se ha hecho ninguna parte (${only.join(", ") || "todas"}, trozo ${turn} de ${turns})`);
   if (missing.size) console.log("Rutas sin grabar (se contestan vacías): " + [...missing].join(", "));
   for (const text of new Set(fails)) console.log("FALLO " + text);
   console.log(fails.length ? `${name}: ${new Set(fails).size} fallos` : `${name} OK`);

@@ -59,10 +59,9 @@ jobs:
       - name: Instalar el navegador
         # package-lock.json fija la versión de Playwright, y Playwright la de Chromium.
         shell: bash
-        working-directory: tests/navegador
         run: |
-          npm ci --ignore-scripts
-          npx playwright-core install --only-shell chromium
+          npm ci --prefix tests/navegador --ignore-scripts
+          npm run --prefix tests/navegador navegador
       - name: Puerta
         run: node tests/navegador/puerta.cjs
         env:

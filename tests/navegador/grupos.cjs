@@ -1,4 +1,4 @@
-// Prueba de navegador de la parte 2 del contrato (Grupos): G1 a G7.
+// Prueba de navegador de la parte 2 del contrato (Grupos): G1 a G8.
 // Comprueba lo que ve y hace una persona: textos, foco, peticiones a la API y posiciones en pantalla.
 "use strict";
 const { bench, copy, deferred, ANA, BERTO } = require("./banco.cjs");
@@ -855,6 +855,60 @@ bench("GRUPOS", async ({ open, part, recorded }) => {
     await p.close();
   });
 
+  // ---------------------------------------------------------------------------------------------
+  for (const [width, height] of [[1440, 1000], [768, 1024], [390, 844]]) await part("G8 · " + width, async (check) => {
+    // Un segundo Hugo en otro nivel, y un líder que no figura entre los miembros: pasa mientras el mod no ha escrito su ficha.
+    const grupos = copy(GRUPOS), touch = width < 1000;
+    grupos[1].members.push(miembro("76561191000000207", "Hugo Norte"));
+    grupos[3].members.shift();
+    const p = await open({ width, height, touch, answers: { "GET /api/servers/nexo-1/state": () => snapshot({ groups: grupos }), "GET /api/servers/nexo-1/group-history": historiador() } }), { page } = p;
+    await p.tab("groups");
+    await page.waitForSelector("#groups-body tr[data-group]");
+    await page.waitForSelector("#groups-history time");
+    const leer = () => ev(p, () => ({
+      filas: [...document.querySelectorAll("#groups-body tr[data-group]")].map((n) => n.dataset.group), cuenta: document.querySelector("#groups-count").textContent.trim(), tabla: document.querySelector("#groups-body").innerText,
+      nivel: document.querySelector("#groups-tier").value, limpiar: !document.querySelector("#groups-clear").disabled, foco: document.activeElement.id, historial: document.querySelector("#groups-history").innerText,
+    }));
+    const pide = async (texto, nivel) => { await page.locator("#group-query").fill(texto); await page.locator("#groups-tier").selectOption(nivel); return leer(); };
+    let e = await leer();
+    check(e.filas.length === 6 && e.cuenta === "6" && !e.limpiar, `sin filtros debían salir los 6 grupos y «Limpiar filtros» apagado; hay ${e.filas.length}, cuenta ${e.cuenta}`);
+    const niveles = await page.$$eval("#groups-tier option", (all) => all.map((n) => n.value));
+    check(niveles.join() === ",1,2,3", "el desplegable debía ofrecer los niveles que hay, en orden: " + niveles);
+    e = await pide("", "2");
+    check(e.filas.join() === [GRP.norte, GRP.sur].join() && e.cuenta === "2 de 6" && e.limpiar, `con el nivel 2 debían quedar Norte y Sur; hay ${e.filas}, cuenta ${e.cuenta}`);
+    e = await pide("hugo", "2");
+    check(e.filas.join() === GRP.norte && e.cuenta === "1 de 6", `con «hugo» y el nivel 2 debía quedar Norte; hay ${e.filas}, cuenta ${e.cuenta}`);
+    check(e.tabla.includes("Coincide con Hugo Norte"), "con el nivel puesto debía seguir diciendo quién coincide: " + e.tabla.slice(0, 120));
+    e = await pide("hugo", "1");
+    check(!e.filas.length && e.cuenta === "0 de 6" && e.tabla.includes("Ningún grupo coincide con los filtros."), `con «hugo» y el nivel 1 no debía quedar ninguno, y decirlo; hay ${e.filas}, cuenta ${e.cuenta}: ${e.tabla.slice(0, 120)}`);
+    e = await pide("faro", "");
+    check(e.filas.join() === GRP.fuego && !e.tabla.includes("Coincide con"), `«faro» debía encontrar al líder que no figura entre los miembros, sin presentarlo como coincidencia; hay ${e.filas}: ${e.tabla.slice(0, 120)}`);
+    e = await pide(STEAM.faro, "");
+    check(e.filas.join() === GRP.fuego, "el Steam64 del líder debía encontrar su grupo; hay " + e.filas);
+    e = await pide("aguilas", "3");
+    check(e.historial.includes("Los Águilas") && !e.historial.includes("Los del Norte"), "la búsqueda debía filtrar también la actividad: " + e.historial.slice(0, 200));
+    if (touch) await page.locator("#groups-clear").tap(); else await page.locator("#groups-clear").click();
+    e = await leer();
+    check(e.filas.length === 6 && !e.nivel && !e.limpiar && e.historial.includes("Los del Norte"), `«Limpiar filtros» debía dejarlo todo como al principio; hay ${e.filas.length} filas, nivel «${e.nivel}»`);
+    check(e.foco === "group-query", "«Limpiar filtros» debía dejar el foco en el buscador; está en " + e.foco);
+    // Llega una foto en la que ya nadie tiene el nivel elegido.
+    await pide("", "3");
+    grupos[0].tier = 2;
+    await page.evaluate(() => document.querySelector("#refresh").click());
+    check(await p.until(async () => !(await leer()).filas.length), "el refresco no llega a la tabla");
+    e = await leer();
+    check(e.nivel === "3" && e.cuenta === "0 de 6", `el nivel elegido debía aguantar aunque deje de haber grupos con él; nivel «${e.nivel}», cuenta ${e.cuenta}`);
+    check(!await page.locator('img[src="x"]').count(), "el nombre malicioso se ha usado como HTML");
+    if (touch) {
+      const alto = width === 390 ? 40 : 44;
+      const chicos = await page.$$eval("#groups-tools :is(input, select, button)", (all, min) => all.map((n) => ({ id: n.id, alto: Math.round(n.getBoundingClientRect().height), letra: parseFloat(getComputedStyle(n).fontSize) })).filter((m) => m.alto < min || (m.letra < 16 && m.id !== "groups-clear")), alto);
+      check(!chicos.length, `los filtros debían medir ${alto} px de alto y llevar letra de 16: ` + JSON.stringify(chicos));
+      check(await ev(p, () => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), "la página se desborda a lo ancho");
+    }
+    await p.shot("grupos-nivel-" + width);
+    await p.close();
+  });
+
   // --- Con grupos-ejemplo.json --------------------------------------------------------------------
   await part("G3 · solape, refresco y cambio de nivel", async (check) => {
     let tier = 2;
@@ -987,6 +1041,12 @@ bench("GRUPOS", async ({ open, part, recorded }) => {
     await p.tab("groups");
     await page.fill("#group-query", "Dani");
     check(await text(page, "#groups-count") === "1 de 5" && !await page.locator(feed).isVisible() && !p.calls.some((c) => c.path.includes("group-history")), "búsqueda sin historial en local");
+    await page.fill("#group-query", "");
+    const nivel = String(s.groups[0].tier), suyos = s.groups.filter((g) => String(g.tier) === nivel).length;
+    await page.selectOption("#groups-tier", nivel);
+    check(suyos < 5 && await page.locator("#groups-body tr[data-group]").count() === suyos, `filtrar por nivel en local debía dejar ${suyos} grupos; hay ${await page.locator("#groups-body tr[data-group]").count()}`);
+    await page.click("#groups-clear");
+    check(await page.locator("#groups-body tr[data-group]").count() === 5, "limpiar los filtros en local debía dejar los 5 grupos");
     await p.tab("self");
     const ownButton = "#self-mount " + groupButton(live.id);
     await page.press(ownButton, "Enter");

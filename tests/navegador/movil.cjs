@@ -488,7 +488,7 @@ async function orientations(p, check) {
 }
 
 // M7. A 1440 px nada se mueve sin querer: cada pieza está donde dice escritorio.json y mide lo mismo. Si el cambio es a propósito,
-// ACTUALIZA=1 SOLO=M7 node tests/navegador/movil.cjs lo vuelve a grabar, y el fichero va en la misma PR.
+// node tests/navegador/movil.cjs M7 --actualiza lo vuelve a grabar, y el fichero va en la misma PR.
 // Se mide con letras sin ancho: el de un texto cambia de un ordenador a otro con la fuente y el suavizado de Windows, y las cajas no.
 async function desktop(p, check) {
   const { page } = p, file = path.join(__dirname, "escritorio.json"), now = {};
@@ -517,7 +517,7 @@ async function desktop(p, check) {
   }
   // Lo que está igual en todas las secciones se guarda una vez.
   const all = Object.fromEntries(Object.entries(now[views[0]]).filter(([name, box]) => views.every((id) => same(now[id][name], box))));
-  if (process.env.ACTUALIZA) {
+  if (process.argv.includes("--actualiza")) {
     const own = views.map((id) => [id, Object.fromEntries(Object.entries(now[id]).filter(([name]) => !all[name]))]);
     const block = (list) => "{\n" + Object.entries(list).map(([name, box]) => `    ${JSON.stringify(name)}: ${JSON.stringify(box)}`).join(",\n") + "\n  }";
     fs.writeFileSync(file, "{\n" + [["todas", all], ...own].map(([id, list]) => `  ${JSON.stringify(id)}: ${block(list)}`).join(",\n") + "\n}\n");

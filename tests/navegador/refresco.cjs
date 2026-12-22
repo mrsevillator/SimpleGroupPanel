@@ -415,7 +415,7 @@ bench("REFRESCO", async ({ open, part, recorded }) => {
       const places = [await marker.getAttribute("aria-label"), await text(p, "#map-tip"), await text(p, '#map-player-list [data-marker="player:' + id + '"]')];
       check(places.every(s => s.includes(name) && (age ? s.includes("hace " + age) && !/En vivo/.test(s) : /En vivo/.test(s) && !/hace|Último registro/.test(s))), "marcador, etiqueta o lista de " + id + ": " + places.join(" | "));
     }
-    check(await p.page.evaluate(() => !("__xss" in window)), "el nombre con HTML se ha ejecutado en el mapa");
+    check(!await p.page.locator('img[src="x"]').count(), "el nombre malicioso se ha usado como HTML en el mapa");
     check(!/última posición ADM/i.test(await text(p, "#tab-map")), "nota antigua de las capas");
     await p.close();
   });

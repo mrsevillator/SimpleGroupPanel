@@ -1,14 +1,22 @@
 """Historial de los grupos del mod (regla del central, solo backend).
 
-El mod solo escribe el estado actual de los grupos, así que el historial sale
-de comparar cada foto buena con la anterior. Se guardan:
+Los cambios llegan por dos caminos:
+
+- Las fotos: cada foto buena se compara con la anterior. Dice qué cambió, pero no
+  quién lo hizo, y no ve lo que pasa entre dos fotos.
+- El registro de eventos del mod (`mod_events`): cada cambio con su autor y su
+  hora. Solo lo escriben los servidores con una versión del mod que lo tenga y
+  `m_EventsEnabled` encendido; en los demás todo sale de las fotos.
+
+El mismo cambio puede llegar por los dos y en cualquier orden, así que cada uno
+busca la fila del otro antes de añadir la suya (`_find`). Se guardan:
 
 - `group_events`: un evento por cambio (alta, baja, miembro, líder, nombre,
   nivel y bandera).
 - `group_baselines`: la última foto buena de los grupos de cada servidor.
 
-Las tablas son aditivas: una versión anterior del panel arranca con ellas en la
-BD y las ignora. El historial no caduca (ocupa muy poco).
+Las tablas y la columna `source` son aditivas: una versión anterior del panel
+arranca con ellas en la BD y las ignora. El historial no caduca (ocupa muy poco).
 """
 
 from __future__ import annotations
@@ -22,6 +30,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import audit
+from ..config import STEAM64_RE
+from ..sources import events as mod_log
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_events (
@@ -34,7 +44,8 @@ CREATE TABLE IF NOT EXISTS group_events (
     group_name  TEXT NOT NULL DEFAULT '',
     steam64     TEXT NOT NULL DEFAULT '',
     name        TEXT NOT NULL DEFAULT '',
-    data        TEXT NOT NULL DEFAULT '{}'
+    data        TEXT NOT NULL DEFAULT '{}',
+    source      TEXT NOT NULL DEFAULT 'photo'
 );
 CREATE INDEX IF NOT EXISTS idx_group_events_server
     ON group_events(server_id, id);
@@ -58,6 +69,27 @@ FLAG_MARGIN_SECONDS = 600.0
 #: Si no cambia nada, como mucho se refresca `at` en disco cada este tiempo.
 BASELINE_DISK_SECONDS = 60.0
 
+#: Tipo del registro del mod -> `kind` del historial (`docs/SPEC-V2.md` §3).
+MOD_KINDS = {
+    "group_created": "created",
+    "group_renamed": "renamed",
+    "group_dissolved": "dissolved",
+    "member_added": "joined",
+    "member_removed": "left",
+    "leader_changed": "leader",
+    "flag_upgraded": "tier",
+    "flag_raised": "flag_raised",
+    "flag_lowered": "flag_lowered",
+}
+FLAG_KINDS = ("flag_raised", "flag_lowered")
+#: Lo que puede separar un evento del mod de la foto que enseña lo mismo: el mod
+#: tarda hasta 10 min en guardar los grupos, y entre dos fotos caben otros 2.
+MATCH_SECONDS = 720.0
+#: Desfase con el reloj del servidor del juego a partir del cual se corrige la hora.
+CLOCK_SKEW_SECONDS = 60.0
+#: Nombre provisional del mod hasta que el líder le pone uno al grupo, y ya no lo cambia.
+TEMP_NAME = "#TEMP#"
+
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 MAX_GROUP_ID_CHARS = 200
@@ -69,6 +101,9 @@ def init_db(db_path: str | Path) -> None:
     conn = audit.connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(group_events)")}
+        if "source" not in columns:
+            conn.execute("ALTER TABLE group_events ADD COLUMN source TEXT NOT NULL DEFAULT 'photo'")
         conn.commit()
     finally:
         conn.close()
@@ -81,6 +116,13 @@ def _iso(stamp: float | None) -> str | None:
     return dt.datetime.fromtimestamp(float(stamp), dt.timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+
+
+def _iso_exact(stamp: float) -> str:
+    """Como `_iso`, con milésimas si las hay: ordenar por `at` da el orden de la base."""
+    moment = dt.datetime.fromtimestamp(float(stamp), dt.timezone.utc)
+    text = moment.isoformat(timespec="milliseconds" if moment.microsecond >= 1000 else "seconds")
+    return text.replace("+00:00", "Z")
 
 
 def _dumps(value: Any) -> str:
@@ -146,6 +188,95 @@ def _group_snapshot(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _group_rows(state: Any) -> list[dict[str, Any]]:
+    rows = state.get("groups") if isinstance(state, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and str(row.get("id") or "")]
+
+
+def _player_names(state: Any, groups: list[dict[str, Any]]) -> dict[str, str]:
+    """Nombre de cada Steam64: el de su grupo y, si no tiene, el de la foto."""
+    names: dict[str, str] = {}
+    players = state.get("players") if isinstance(state, dict) else None
+    for player in players if isinstance(players, list) else []:
+        if isinstance(player, dict) and player.get("steam64"):
+            name = str(player.get("dayz_name") or player.get("name") or "")
+            names[str(player["steam64"])] = name
+    for group in groups:
+        names.update({steam64: name for steam64, name in _member_map(group).items() if name})
+    return names
+
+
+def _mod_change(
+    event: mod_log.EventRow, group: dict[str, Any], names: dict[str, str]
+) -> tuple[str, dict[str, str], dict[str, Any], dict[str, Any]] | None:
+    """Evento del mod -> `(kind, a quién le pasa, data, data que falta sin foto)`.
+
+    `group` es lo último que se sabe del grupo. None si al evento le falta algo
+    imprescindible: ese cambio se queda con lo que deduzcan las fotos.
+    """
+    doc = event.payload
+    kind = MOD_KINDS.get(event.kind)
+
+    def person(value: Any) -> dict[str, str]:
+        steam64 = value if isinstance(value, str) and STEAM64_RE.fullmatch(value) else ""
+        return {"steam64": steam64, "name": names.get(steam64, "")}
+
+    def number(key: str) -> int | None:
+        value = doc.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    subject = {"steam64": "", "name": ""}
+    data: dict[str, Any] = {}
+    missing: dict[str, Any] = {}
+    # Lo que el evento no traiga se queda como lo dedujo la foto.
+    author = person(doc.get("by"))
+    if author["steam64"]:
+        data["by"] = author
+    elif doc.get("by") in ("admin", "system"):
+        data["by"] = doc["by"]
+    for key in ("reason", "how"):
+        if isinstance(doc.get(key), str):
+            data[key] = doc[key]
+
+    if kind in ("joined", "left", "leader"):
+        subject = person(event.uid)
+        if not subject["steam64"]:
+            return None
+        if kind == "leader":
+            data["from"] = person(doc.get("from"))
+    elif kind == "created":
+        # Solo quien lo fundó: los demás tienen su propio `member_added`.
+        if not author["steam64"]:
+            return None
+        subject = author
+        data.update(tier=number("tier"), leader=author, members=[author])
+        missing = {"tier": None, "flag_expires_at": _flag_iso(group)}
+    elif kind == "renamed":
+        if not isinstance(doc.get("name"), str) or not doc["name"]:
+            return None
+        data.update({"from": "", "to": doc["name"]})
+    elif kind == "dissolved":
+        missing = {
+            "tier": group.get("tier", number("tier")),
+            "leader": _leader(group),
+            "members": _member_entries(group),
+        }
+    elif kind == "tier":
+        if number("from") is None or number("to") is None:
+            return None
+        data.update({"from": number("from"), "to": number("to")})
+    elif kind in FLAG_KINDS:
+        expires = _flag_iso({"flag_expires_at": number("expires_at")})
+        data.update(to=expires, percent_from=number("from"), percent_to=number("to"))
+        missing = {"from": None, "to": None}
+    else:
+        return None
+    data = {key: value for key, value in data.items() if value is not None}
+    return str(kind), subject, data, missing
+
+
 def _content_signature(groups: list[dict[str, Any]]) -> str:
     """Contenido de `groups` sin lo que cambia sin guardar el fichero.
 
@@ -185,6 +316,7 @@ class HistoryStore:
         self._lock = threading.Lock()
         init_db(self.db_path)
         self._baselines: dict[str, dict[str, Any]] = self._load_baselines()
+        self._revisions: dict[str, int] = {}
 
     # -- carga y persistencia de la última foto ---------------------------
     def _load_baselines(self) -> dict[str, dict[str, Any]]:
@@ -228,12 +360,7 @@ class HistoryStore:
         groups_health = health.get("groups")
         if not isinstance(groups_health, dict) or groups_health.get("status") != "ok":
             return
-        raw_groups = state.get("groups")
-        current: list[dict[str, Any]] = []
-        if isinstance(raw_groups, list):
-            for row in raw_groups:
-                if isinstance(row, dict) and str(row.get("id") or ""):
-                    current.append(copy.deepcopy(row))
+        current = copy.deepcopy(_group_rows(state))
 
         server = str(server_id)
         with self._lock:
@@ -300,6 +427,180 @@ class HistoryStore:
                 finally:
                     conn.close()
 
+    # -- eventos del mod --------------------------------------------------
+    def revision(self, server_id: str) -> int:
+        """Cambia cuando los eventos del mod tocan el historial, aunque la foto sea igual."""
+        return self._revisions.get(str(server_id), 0)
+
+    def record_mod_events(self, server_id: str, payload: dict[str, Any], now: float) -> str:
+        """Anota los eventos del mod que trae la foto y devuelve hasta dónde se tienen.
+
+        Solo se acepta el lote que sigue justo donde se quedó el anterior, y el
+        cursor se guarda en la misma transacción que las filas: un reenvío no
+        repite nada y un fallo a medias no pierde nada. "" = ninguno todavía.
+        """
+        server = str(server_id)
+        moment = float(now)
+        cursor_key = f"group_events_cursor:{server}"
+        batch = payload.get("mod_events")
+        batch = batch if isinstance(batch, dict) else {}
+        cursor, items = batch.get("cursor"), batch.get("items")
+        sent_at = mod_log.parse_time(payload.get("sent_at"))
+        skew = moment - sent_at if sent_at is not None else 0.0
+        if abs(skew) <= CLOCK_SKEW_SECONDS:
+            skew = 0.0
+        state = payload.get("state")
+        with self._lock:
+            stored = audit.get_state(self.db_path, cursor_key)
+            if batch.get("after") != stored or cursor == stored:
+                return stored
+            if not isinstance(cursor, str) or not isinstance(items, list):
+                return stored
+            groups = [*self._baselines.get(server, {}).get("groups", []), *_group_rows(state)]
+            names = _player_names(state, groups)
+            known = {str(group["id"]): group for group in groups}
+            conn = audit.connect(self.db_path)
+            try:
+                second, step = -1.0, 0
+                for item in items:
+                    event = mod_log.parse_event(item)
+                    if event is None or not event.grp:
+                        continue
+                    name = event.payload.get("name")
+                    group = known.get(event.grp, {"name": name if isinstance(name, str) else ""})
+                    change = _mod_change(event, group, names)
+                    if change is not None:
+                        # Dentro del mismo segundo manda el orden del registro.
+                        at = min(event.at + skew, moment)
+                        step = step + 1 if at == second else 0
+                        second = at
+                        at += step / 1000
+                        self._apply_mod_change(conn, server, event.grp, at, group, *change)
+                conn.execute(
+                    "INSERT INTO kv (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (cursor_key, cursor),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            if items:
+                self._revisions[server] = self.revision(server) + 1
+            return cursor
+
+    def _apply_mod_change(
+        self,
+        conn: Any,
+        server_id: str,
+        group_id: str,
+        at: float,
+        group: dict[str, Any],
+        kind: str,
+        subject: dict[str, str],
+        data: dict[str, Any],
+        missing: dict[str, Any],
+    ) -> None:
+        """Completa la fila que ya dedujo una foto o, si no la hay, añade la suya."""
+        if kind == "renamed":
+            group_name = str(data["to"])
+            # El nombre definitivo vale para lo que pasó antes de ponerlo.
+            conn.execute(
+                "UPDATE group_events SET group_name = ? WHERE server_id = ? AND group_id = ? "
+                "AND (group_name = '' OR substr(group_name, 1, ?) = ?)",
+                (group_name, server_id, group_id, len(TEMP_NAME), TEMP_NAME),
+            )
+        else:
+            group_name = str(group.get("name") or "")
+            if not group_name or group_name.startswith(TEMP_NAME):
+                group_name = self._last_group_name(conn, server_id, group_id) or group_name
+        flag = kind in FLAG_KINDS
+        found = self._find(
+            conn,
+            server_id,
+            group_id,
+            FLAG_KINDS if flag else (kind,),
+            steam64=subject["steam64"],
+            sources=("photo",),
+            start=at,
+            end=at,
+        )
+        if found is None:
+            self._insert_event(
+                conn,
+                server_id,
+                group_id=group_id,
+                at=at,
+                not_before=None,
+                kind=kind,
+                group_name=group_name,
+                steam64=subject["steam64"],
+                name=subject["name"],
+                data={**missing, **data},
+                source="mod",
+            )
+            return
+        conn.execute(
+            "UPDATE group_events SET at = ?, not_before = NULL, kind = ?, group_name = ?, "
+            "steam64 = ?, name = ?, data = ?, source = ? WHERE id = ?",
+            (
+                float(at),
+                kind,
+                group_name or str(found["group_name"]),
+                subject["steam64"],
+                subject["name"] or str(found["name"]),
+                _dumps({**missing, **_loads(found["data"], {}), **data}),
+                # Una subida puede salir en varias fotos: su evento las explica todas.
+                "mod" if flag else "both",
+                int(found["id"]),
+            ),
+        )
+
+    def _last_group_name(self, conn: Any, server_id: str, group_id: str) -> str:
+        """El nombre del grupo según su historial, si la última foto no lo tiene."""
+        row = conn.execute(
+            "SELECT group_name FROM group_events WHERE server_id = ? AND group_id = ? "
+            "AND group_name <> '' AND substr(group_name, 1, ?) <> ? "
+            "ORDER BY at DESC, id DESC LIMIT 1",
+            (server_id, group_id, len(TEMP_NAME), TEMP_NAME),
+        ).fetchone()
+        return "" if row is None else str(row["group_name"])
+
+    def _find(
+        self,
+        conn: Any,
+        server_id: str,
+        group_id: str,
+        kinds: tuple[str, ...],
+        *,
+        steam64: str,
+        sources: tuple[str, ...],
+        start: float,
+        end: float,
+    ) -> Any:
+        """La fila del mismo cambio que llegó por el otro camino, o None.
+
+        `start`-`end` es cuándo pasó. Un grupo se crea una vez, así que ahí no se
+        mira la persona: la foto pone al líder que hubiera en ese momento.
+        """
+        return conn.execute(
+            "SELECT id, group_name, steam64, name, data FROM group_events "
+            "WHERE server_id = ? AND group_id = ? "
+            f"AND kind IN ({', '.join('?' for _ in kinds)}) "
+            f"AND source IN ({', '.join('?' for _ in sources)}) "
+            "AND (kind = 'created' OR steam64 = ?) "
+            "AND COALESCE(not_before, at) <= ? AND at >= ? "
+            "ORDER BY at DESC, id DESC LIMIT 1",
+            (
+                server_id,
+                group_id,
+                *kinds,
+                *sources,
+                steam64,
+                end + MATCH_SECONDS,
+                start - MATCH_SECONDS,
+            ),
+        ).fetchone()
+
     def _insert_event(
         self,
         conn: Any,
@@ -313,11 +614,12 @@ class HistoryStore:
         steam64: str,
         name: str,
         data: dict[str, Any],
+        source: str = "photo",
     ) -> None:
         conn.execute(
             "INSERT INTO group_events "
-            "(server_id, group_id, at, not_before, kind, group_name, steam64, name, data) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(server_id, group_id, at, not_before, kind, group_name, steam64, name, data, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 server_id,
                 group_id,
@@ -328,6 +630,7 @@ class HistoryStore:
                 steam64,
                 name,
                 _dumps(data),
+                source,
             ),
         )
 
@@ -354,6 +657,22 @@ class HistoryStore:
             name: str = "",
             data: dict[str, Any] | None = None,
         ) -> None:
+            """Añade el cambio, si no lo ha contado ya un evento del mod."""
+            told = self._find(
+                conn,
+                server_id,
+                group_id,
+                (kind,),
+                steam64=steam64,
+                sources=("mod",),
+                start=now if not_before is None else not_before,
+                end=now,
+            )
+            if told is not None:
+                conn.execute(
+                    "UPDATE group_events SET source = 'both' WHERE id = ?", (int(told["id"]),)
+                )
+                return
             self._insert_event(
                 conn,
                 server_id,
@@ -491,6 +810,19 @@ class HistoryStore:
             kind = "flag_lowered"
         else:
             return
+        # El mod ya contó lo que le pasó a la bandera. Mejorarla también la sube.
+        told = self._find(
+            conn,
+            server_id,
+            group_id,
+            (*FLAG_KINDS, "tier"),
+            steam64="",
+            sources=("mod", "both"),
+            start=now if not_before is None else not_before,
+            end=now,
+        )
+        if told is not None:
+            return
         new_iso = _iso(new_flag)
         last = conn.execute(
             "SELECT id, kind, at, data FROM group_events "
@@ -542,7 +874,7 @@ class HistoryStore:
             )
             params.extend([str(steam64), f'"{steam64}"', str(steam64)])
         if before is not None:
-            clauses.append("id < ?")
+            clauses.append("(at, id) < (SELECT at, id FROM group_events WHERE id = ?)")
             params.append(int(before))
         with self._lock:
             conn = audit.connect(self.db_path)
@@ -554,7 +886,7 @@ class HistoryStore:
                 rows = conn.execute(
                     "SELECT id, at, not_before, kind, group_id, group_name, steam64, name, data "
                     f"FROM group_events WHERE {' AND '.join(clauses)} "
-                    "ORDER BY id DESC LIMIT ?",
+                    "ORDER BY at DESC, id DESC LIMIT ?",
                     (*params, size + 1),
                 ).fetchall()
             finally:
@@ -566,7 +898,7 @@ class HistoryStore:
         items = [
             {
                 "id": int(row["id"]),
-                "at": _iso(row["at"]),
+                "at": _iso_exact(row["at"]),
                 "not_before": _iso(row["not_before"]) if row["not_before"] is not None else None,
                 "kind": str(row["kind"]),
                 "group_id": str(row["group_id"]),

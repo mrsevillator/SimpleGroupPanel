@@ -7,8 +7,9 @@ Contrato de `GET /api/servers/{id}/group-history` (permiso `players.view`):
 - `next_before`: el `id` que hay que mandar en `before` para la página siguiente.
 - `started_at`: desde cuándo se guarda el historial de ese servidor.
 
-El mod solo escribe el estado actual de cada grupo, así que «quién echó a quién»
-o «quién subió la bandera» no salen de aquí.
+Una foto solo tiene el estado de cada grupo, así que «quién echó a quién» o «quién
+subió la bandera» no salen de aquí: los cuenta el registro del mod
+(`test_group_history_mod.py`).
 """
 
 from __future__ import annotations

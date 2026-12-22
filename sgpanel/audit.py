@@ -1369,6 +1369,36 @@ def events_of_type(
     return [dict(row) for row in rows]
 
 
+def events_after(
+    db_path: str | Path, kinds: tuple[str, ...], file: str, pos: int, *, limit: int
+) -> tuple[list[dict[str, Any]], tuple[str, int] | None]:
+    """Eventos de esos tipos escritos después de `(file, pos)`, en el orden del mod.
+
+    El segundo valor es la posición hasta la que se ha mirado, también cuando lo
+    nuevo era de otros tipos; None si no hay nada posterior.
+    """
+    marks = ", ".join("?" for _ in kinds)
+    conn = _read_conn(db_path)
+    try:
+        last = conn.execute(
+            "SELECT file, pos FROM events WHERE (file, pos) > (?, ?) "
+            "ORDER BY file DESC, pos DESC LIMIT 1",
+            (file, int(pos)),
+        ).fetchone()
+        if last is None:
+            return [], None
+        rows = conn.execute(
+            "SELECT file, pos, payload FROM events "
+            f"WHERE (file, pos) > (?, ?) AND (file, pos) <= (?, ?) AND type IN ({marks}) "
+            "ORDER BY file, pos LIMIT ?",
+            (file, int(pos), last["file"], last["pos"], *kinds, int(limit)),
+        ).fetchall()
+    finally:
+        conn.close()
+    end = rows[-1] if len(rows) == limit else last
+    return [dict(row) for row in rows], (str(end["file"]), int(end["pos"]))
+
+
 # -- bandeja de incidencias (V2c, SPEC-V2 §4) --------------------------------
 
 INCIDENT_COLUMNS = (

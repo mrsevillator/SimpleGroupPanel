@@ -169,7 +169,7 @@ def test_fixture_all_types_yields_expected_incidents(tmp_path: Path, profile_cop
     summary = engine.evaluate(NOW)
     assert summary["ingest"]["status"] == "ok"
     assert summary["opened"] == 3
-    assert audit.event_stats(cfg.db_path)["count"] == 7
+    assert audit.event_stats(cfg.db_path)["count"] == len(ALL_TYPES)
 
     by_rule = {item["rule"]: item for item in _incidents(cfg)}
     assert set(by_rule) == {"mod_read_only", "save_failed", "build_blocked_daily"}
@@ -325,11 +325,11 @@ def test_offsets_survive_a_new_tailer(tmp_path: Path, profile_copy: Path):
     copy_fixture(profile_copy)
     cfg = make_config(tmp_path, profile_dir=profile_copy)
     events_source.EventsTailer(cfg.dayz.profile_dir, cfg.db_path).poll(NOW)
-    assert audit.event_stats(cfg.db_path)["count"] == 7
+    assert audit.event_stats(cfg.db_path)["count"] == len(ALL_TYPES)
 
     fresh = events_source.EventsTailer(cfg.dayz.profile_dir, cfg.db_path)
     state = fresh.poll(NOW)
-    assert audit.event_stats(cfg.db_path)["count"] == 7  # sin duplicados
+    assert audit.event_stats(cfg.db_path)["count"] == len(ALL_TYPES)  # sin duplicados
     assert state.files[0]["offset"] > 0
 
 
@@ -776,7 +776,7 @@ def test_get_incidents_lists_rules_and_ingest_state(tmp_path: Path, profile_copy
     assert body["ingest"]["status"] == "ok"
     assert body["ingest"]["files"][0]["file"] == f"events-{DAY}.jsonl"
     assert body["ingest"]["skipped"] == 0
-    assert body["ingest"]["last_event"] == "2026-12-10T10:10:00+00:00"
+    assert body["ingest"]["last_event"] == "2026-12-10T11:50:00+00:00"
     assert [item["rule"] for item in body["rules"]][0] == "mod_read_only"
     assert len(body["rules"]) == 5
     assert body["count"] == 3

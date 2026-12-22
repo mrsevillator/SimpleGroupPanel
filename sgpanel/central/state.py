@@ -145,8 +145,8 @@ class Central:
         self.fingerprint = _fingerprint(cfg)
 
     # -- ingesta de fotos del agente --------------------------------------
-    def ingest_snapshot(self, payload: dict[str, Any]) -> str | None:
-        """Guarda la foto, anota sus historiales (grupos y recorridos) y devuelve el cursor.
+    def ingest_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Guarda la foto, anota sus historiales (grupos y recorridos) y devuelve los cursores.
 
         Un fallo de un historial se registra pero nunca rechaza la foto.
         """
@@ -154,6 +154,12 @@ class Central:
         server_id = str(payload.get("server_id") or "").strip()
         raw_state = payload.get("state")
         state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        # None = ahora no se pueden guardar: el agente no los manda hasta que se le pidan.
+        mod_cursor: str | None = None
+        try:
+            mod_cursor = self.history.record_mod_events(server_id, payload, self.clock())
+        except Exception:  # noqa: BLE001 - los eventos del mod no pueden rechazar una foto
+            logger.exception("Grupos: falló el registro de los eventos del mod")
         try:
             self.history.record(server_id, state, self.clock())
         except Exception:  # noqa: BLE001 - el historial no puede rechazar una foto
@@ -162,7 +168,7 @@ class Central:
             self.player_history.record(server_id, payload, self.clock())
         except Exception:  # noqa: BLE001 - el recorrido no puede rechazar una foto
             logger.exception("Jugadores: falló el registro del recorrido")
-        return cursor
+        return {"events_cursor": cursor, "mod_events_cursor": mod_cursor}
 
     # -- lateral ----------------------------------------------------------
     def server_status(self, server_id: str, now: float | None = None) -> dict[str, Any]:

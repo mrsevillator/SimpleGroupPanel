@@ -23,7 +23,7 @@ from sgpanel import audit, incidents
 from sgpanel.identity import steam64_to_uid
 from sgpanel.sources import serverlog
 
-from .central_helpers import central_client, make_central_config, principal
+from .central_helpers import central_client, iso, make_central_config, principal
 from .chatty_helpers import Clock
 from .groups_helpers import SnapshotBench, group_row, member, steam
 
@@ -606,6 +606,41 @@ def test_who_leads_or_creates_a_group_is_told_from_each_side(bench: Bench) -> No
         ('se unió al grupo "Los Lobos", recién creado', None),
         ('es ahora el líder del grupo "Los Lobos"', None),
     ]
+
+
+def test_an_expulsion_is_told_from_each_side(bench: Bench) -> None:
+    """Con el registro del mod se sabe quién expulsó a quién (`docs/SPEC-V2.md` §3)."""
+    ana, berto, eva = member(1, "Ana"), member(2, "Berto"), member(3, "Eva")
+    t0 = bench.clock()
+    group = group_row([ana, berto, eva])
+    seen = [connected(t0, player) for player in (ANA, BERTO, EVA)]
+    bench.photo(here(ANA, 1000.0, 2000.0), events=seen, groups=[group])
+    bench.clock.advance(30)
+    removed = {"v": 1, "t": iso(t0 + 20), "type": "member_removed", "group": group["id"]}
+    lines = [
+        {**removed, "uid": BERTO, "by": ANA, "reason": "kicked"},
+        {**removed, "uid": EVA, "by": "admin", "reason": "admin"},
+        {**removed, "uid": ANA, "by": ANA, "reason": "last_member"},
+        {**removed, "type": "group_dissolved", "by": ANA, "reason": "last_member", "name": "Los Lobos"},
+    ]
+    batch = {"after": "", "items": lines, "cursor": "events-20270115.jsonl:4"}
+    bench.photo(here(ANA, 1000.0, 2000.0), mod_events=batch)
+
+    def told(steam64: str) -> list[tuple[str, dict[str, str] | None]]:
+        events = bench.history(steam64)["events"]
+        return [(e["text"], e.get("other")) for e in events if e["category"] == "group"]
+
+    dissolved = ('se disolvió el grupo "Los Lobos"', None)
+    assert told(ANA) == [
+        ('expulsó a "Berto" del grupo "Los Lobos"', {"steam64": BERTO, "name": "Berto"}),
+        ('salió del grupo "Los Lobos"', None),
+        dissolved,
+    ]
+    assert told(BERTO) == [
+        ('fue expulsado del grupo "Los Lobos" por "Ana"', {"steam64": ANA, "name": "Ana"}),
+        dissolved,
+    ]
+    assert told(EVA) == [('fue expulsado del grupo "Los Lobos" por un administrador', None), dissolved]
 
 
 def test_a_name_that_looks_like_a_steam_id_does_not_borrow_a_history(bench: Bench) -> None:

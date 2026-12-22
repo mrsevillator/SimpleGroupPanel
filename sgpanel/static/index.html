@@ -309,6 +309,7 @@
 
     <section id="tab-map" class="view" role="tabpanel" aria-labelledby="nav-map" hidden>
       <div class="view-title"><h1>Mapa</h1><span id="world-size" class="meta"></span></div>
+      <div id="compare-status" class="sr-only" role="status"></div>
       <div class="map-layout">
         <article class="card map-card">
           <div class="card-bar"><h2><span data-icon="map"></span>Terreno del servidor</h2><span id="map-source" class="meta">Cargando…</span></div>
@@ -318,6 +319,7 @@
             <canvas id="history-active" aria-hidden="true" hidden></canvas>
             <div id="history-marks" hidden></div>
             <div id="history-cursor" aria-hidden="true" hidden></div>
+            <div id="history-cursor-b" aria-hidden="true" hidden></div>
             <div id="markers"></div>
             <div id="event-pin" aria-hidden="true" hidden><span class="pin-halo"></span><svg class="pin-mark" viewBox="0 0 24 32"><path d="M12 1C6.2 1 1.5 5.6 1.5 11.4 1.5 19.2 12 31 12 31s10.5-11.8 10.5-19.6C22.5 5.6 17.8 1 12 1Z"/><circle cx="12" cy="11.2" r="4"/></svg><span class="pin-dot"></span><span class="pin-label"></span></div>
             <span class="compass" aria-label="Norte arriba"><b>N</b><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1 18 21 10 16Z"/><path d="M10 1 2 21 10 16Z" fill="currentColor"/></svg></span>
@@ -359,6 +361,8 @@
         <aside id="map-history" class="card" aria-labelledby="history-title" hidden>
           <div class="card-bar">
             <h2 id="history-title"><span data-icon="clock"></span>Historia de <span id="history-name"></span></h2>
+            <div id="history-players" hidden></div>
+            <button type="button" class="button" id="history-compare" hidden><span data-icon="users"></span>Comparar</button>
             <button type="button" class="button" id="history-exit"><span data-icon="close"></span>Salir</button>
           </div>
           <div id="history-status" role="status" hidden></div>
@@ -386,6 +390,10 @@
           </div>
           <div id="map-side-players" class="map-side-panel" role="tabpanel" aria-labelledby="map-side-tab-players" hidden>
             <div class="map-player-search"><label class="search"><span data-icon="search"></span><span class="sr-only">Buscar jugador o grupo en el mapa</span><input id="map-player-query" type="search" placeholder="Buscar jugador o grupo" autocomplete="off" aria-describedby="map-players-hint"></label><label class="preset"><input id="map-players-online" type="checkbox" class="sr-only" aria-controls="map-player-list"><span>Solo en línea</span></label><span id="map-players-hint" class="sr-only">Busca por jugador o grupo. Intro localiza el primer jugador de la lista; Escape vacía la búsqueda.</span></div>
+            <div id="compare-bar" hidden>
+              <div><strong></strong> Elige otro jugador para comparar</div>
+              <button type="button" class="button" id="compare-cancel">Cancelar</button>
+            </div>
             <p id="map-players-status" class="card-note" role="status">Cargando posiciones…</p>
             <ol id="map-player-list" aria-label="Jugadores con posición, en línea primero" hidden></ol>
           </div>

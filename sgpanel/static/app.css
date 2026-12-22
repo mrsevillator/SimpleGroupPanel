@@ -740,7 +740,14 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .zoom-tools { display: flex; align-items: center; border: 1px solid var(--edge); border-radius: var(--small-radius); background: var(--inset); }
 .zoom-tools .icon-button { border: 0; background: transparent; min-height: 32px; width: 32px; }
 .zoom-tools output { font: 12px var(--mono); min-width: 46px; text-align: center; }
-.coords { margin-left: auto; color: var(--muted); font-size: 12px; }
+#map-coordinate-form, .map-coordinate-readout { display: flex; align-items: center; gap: 6px; }
+#map-coordinate-form { flex: 1 1 230px; }
+#map-coordinate-input {
+  width: 100%; min-width: 0; min-height: 31px; border: 1px solid var(--edge); padding: 5px 8px; background: var(--inset);
+}
+#map-coordinate-go { flex: none; }
+.map-coordinate-readout { margin-inline-start: auto; }
+.coords { color: var(--muted); font-size: 12px; }
 .server-events { display: flex; flex-direction: column; min-height: 0; }
 .map-side-tabs { margin: 0; padding-inline: var(--s3); gap: 0; }
 .map-side-tabs button { flex: 1 1 0; justify-content: center; min-height: 38px; }
@@ -1560,7 +1567,6 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .diagnostics, .map-layout { grid-template-columns: minmax(0, 1fr); }
   #event-list { height: auto; flex: 0 1 auto; max-height: clamp(220px, 50vh, 480px); }
   #map-stage { height: clamp(320px, 55vh, 480px); }
-  .coords { margin-left: 0; }
   .toast:not(:empty) { bottom: var(--s4); }
 }
 @media (max-width: 700px) {

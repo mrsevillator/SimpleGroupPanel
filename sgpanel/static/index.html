@@ -305,7 +305,7 @@
       <div class="map-layout">
         <article class="card map-card">
           <div class="card-bar"><h2><span data-icon="map"></span>Terreno del servidor</h2><span id="map-source" class="meta">Cargando…</span></div>
-          <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" tabindex="0">
+          <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" aria-keyshortcuts="Control+C Meta+C" tabindex="0">
             <canvas id="terrain" aria-hidden="true"></canvas>
             <div id="markers"></div>
             <div id="event-pin" aria-hidden="true" hidden><span class="pin-halo"></span><svg class="pin-mark" viewBox="0 0 24 32"><path d="M12 1C6.2 1 1.5 5.6 1.5 11.4 1.5 19.2 12 31 12 31s10.5-11.8 10.5-19.6C22.5 5.6 17.8 1 12 1Z"/><circle cx="12" cy="11.2" r="4"/></svg><span class="pin-dot"></span><span class="pin-label"></span></div>
@@ -325,9 +325,17 @@
               <button id="zoom-in" class="icon-button" aria-label="Acercar" title="Acercar"><span data-icon="plus"></span></button>
             </div>
             <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
-            <span id="map-coords" class="coords mono">X — · Z —</span>
+            <form id="map-coordinate-form">
+              <label class="sr-only" for="map-coordinate-input">Coordenadas X, Z</label>
+              <input id="map-coordinate-input" class="mono" type="text" placeholder="Ej. 1234, 5678" maxlength="80" autocomplete="off" required disabled>
+              <button id="map-coordinate-go" class="button" type="submit" aria-controls="map-stage" disabled>Ir a coordenadas</button>
+            </form>
+            <div class="map-coordinate-readout">
+              <span id="map-coords" class="coords">X — · Z —</span>
+              <button id="map-copy-coordinates" class="icon-button" type="button" aria-label="Copiar coordenadas" title="Copiar coordenadas" disabled><span data-icon="copy"></span></button>
+            </div>
           </div>
-          <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
+          <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el mapa enfocado, usa las flechas, +, − o Inicio. Pulsa Ctrl+C (⌘C en Mac) para copiar el punto bajo el cursor.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
           <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta">Hora local</span></div>

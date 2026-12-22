@@ -66,3 +66,71 @@ jobs:
         run: node tests/navegador/puerta.cjs
         env:
           VIEJO: ${{ matrix.viejo }}
+
+  # Los instaladores con el ejecutable empaquetado, el del zip. `pytest` los prueba con el código, y así no se ve todo:
+  # empaquetado son dos procesos y tarda más en soltar su fichero.
+  instaladores:
+    name: instaladores (${{ matrix.parte }} de ${{ strategy.job-total }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Las pruebas se reparten entre las partes que haya aquí. Cada una va en su máquina porque todas usan C:\SGPanel,
+        # las tareas programadas y el firewall.
+        parte: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # La versión con la que se empaqueta lo que se publica.
+          python-version: "3.14"
+      - name: Empaquetar
+        shell: powershell
+        run: ./build/build.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Instalar
+        run: python -m pip install -e ".[test]"
+      - name: Tests
+        # Falla también si se salta alguna prueba, si no hay ninguna o si no han usado este ejecutable.
+        shell: python
+        env:
+          SGPANEL_TEST_EXE: build/work/stage/SGPanel-Server/sgpanel-server.exe
+        run: |
+          import os, sys, tempfile
+          from filecmp import cmp
+          from glob import glob
+
+          import pytest
+
+          exe, tmp = os.environ["SGPANEL_TEST_EXE"], os.path.join(tempfile.gettempdir(), "instaladores")
+          print(exe, os.path.getsize(exe), "bytes")
+
+          class Part:
+              skipped = 0
+
+              def pytest_collection_modifyitems(self, config, items):
+                  # Por nombre: si la lista saliera en otro orden en cada máquina, unas pruebas se repetirían y otras faltarían.
+                  mine = sorted(items, key=lambda item: item.nodeid)[${{ strategy.job-index }}::${{ strategy.job-total }}]
+                  config.hook.pytest_deselected(items=[item for item in items if item not in mine])
+                  items[:] = [item for item in items if item in mine]
+
+              def pytest_runtest_logreport(self, report):
+                  self.skipped += report.skipped
+
+              pytest_collectreport = pytest_runtest_logreport  # un fichero entero también se puede saltar
+
+          part = Part()
+          options = ["-q", "-rs", "-o", "addopts=", "-p", "no:cacheprovider", "--basetemp", tmp]
+          code = pytest.main([*options, *glob("tests/test_*install*.py")], plugins=[part])
+          if code:
+              sys.exit(code)
+          if part.skipped:
+              sys.exit("::error::Se ha saltado alguna prueba")
+          copies = glob(f"{tmp}/*/SGPanel-Server/sgpanel-server.exe")
+          if not copies or not all(cmp(exe, copy, shallow=False) for copy in copies):
+              sys.exit("::error::Las pruebas no han usado el ejecutable empaquetado")

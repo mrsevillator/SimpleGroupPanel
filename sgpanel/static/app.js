@@ -5,6 +5,7 @@ const CF_POLL_MS = 60000;
 const CHAT_POLL_MS = 3000;
 const TASK_POLL_MS = 20000;
 const SERVER_POLL_MS = 5000;
+const STALE_MS = 60000;
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const state = { me: null, data: null, health: null, error: "", tab: "", filter: "", selected: null, bans: null, bansRcon: null, map: null };
@@ -83,6 +84,7 @@ async function loadServers(me = state.me) {
     location.reload();
     throw new Error("El servidor seleccionado ya no está disponible.");
   }
+  const changed = server && selected && server.last_snapshot_at !== selected.last_snapshot_at;
   server = selected || servers[0];
   for (const s of servers) {
     if (s.status !== "online" || !me.perms.includes("players.view")) fpsHistory.delete(s.id);
@@ -90,6 +92,7 @@ async function loadServers(me = state.me) {
   }
   renderServers(me);
   globalSearch.refresh();
+  if (changed) refresh();
 }
 let pollingServers = false;
 async function pollServers() {
@@ -148,6 +151,7 @@ function selectServer(id, loadTasks = true) {
   if (!selected || server.id === id) return;
   globalSearch.close();
   const scopeChanged = server === panelBoard || selected === panelBoard;
+  serverVersion++;
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
@@ -468,15 +472,21 @@ function reloadAccount(me) {
 }
 async function request(path, body, method = body === undefined ? "GET" : "POST", signal) {
   const options = { credentials: "same-origin", headers: { Accept: "application/json" }, signal };
+  if (method === "GET" && !signal) {
+    const frequent = /^\/api\/(?:me|servers|(?:servers\/[^/]+\/)?(?:state|map))(?:\?|$)/.test(path);
+    options.signal = globalThis.AbortSignal?.timeout(frequent ? 20000 : 45000);
+  }
   if (method !== "GET") {
     options.method = method;
     options.headers["Content-Type"] = "application/json";
     options.headers["X-CSRF-Token"] = csrfToken();
     if (body !== undefined) options.body = JSON.stringify(body);
   }
+  const networkError = () => new Error(options.signal?.reason?.name === "TimeoutError" ?
+    "El panel tardó demasiado en responder." : "No se pudo contactar con el panel.");
   let response;
   try { response = await fetch(path, options); }
-  catch { throw new Error("No se pudo contactar con el panel."); }
+  catch { throw networkError(); }
   if (response.status === 401) {
     expiredSession();
     throw Object.assign(new Error("La sesión ha caducado."), { status: 401 });
@@ -486,7 +496,11 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
     (method === "POST" && /^\/api\/servers\/[^/]+\/(?:whitelist|priority)$/.test(path)) ||
     (method === "DELETE" && /^\/api\/(?:servers\/[^/]+\/(?:whitelist|priority)|cftools\/bans)\/[^/]+$/.test(path))
   )) return;
-  const payload = await response.json().catch(() => null);
+  const payload = await response.json().catch(error => {
+    // Un corte durante la descarga puede llegar después de las cabeceras HTTP 200.
+    if (response.ok && (options.signal?.aborted || error instanceof TypeError)) throw networkError();
+    return null;
+  });
   const optionalProfile = method === "GET" && /^\/api\/servers\/[^/]+\/players\/\d+\/(?:cftools|identity)$/.test(path);
   const centralInventory = server && /^\/api\/servers\/[^/]+\/players\/\d+\/inventory(?:\/snapshot)?$/.test(path);
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
@@ -619,6 +633,7 @@ function onlineBadge(online, since) {
 // Cada sondeo retira los contadores de quienes ya no están en línea.
 function updateOnlineTimes() {
   for (const node of document.querySelectorAll("[data-online-since]")) {
+    if (state.tab !== "players" && node.closest("#players-body")) continue;
     const text = onlineLabel(node.dataset.onlineSince);
     if (text && node.textContent !== text) node.textContent = text;
   }
@@ -848,8 +863,7 @@ function invalidateServerBans() {
   cancelServerBans();
   serverBanChecks.clear();
   $("#server-bans").hidden = true;
-  if (allowedView("players")) renderPlayers();
-  if (state.tab === "players") loadServerBans();
+  if (state.tab === "players") { renderPlayers(); loadServerBans(); }
 }
 async function loadServerBans() {
   if (state.tab !== "players" || !server || server.status === "unknown" || !allowedView("players") || !has("players.ban")) return;
@@ -907,7 +921,7 @@ function renderPlayers() {
       ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
       <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + localTime(event.at) + "</span>" : ""}</td>
-      <td class="mono" data-label="Posición">${esc(position(event?.position))}</td></tr>`;
+      <td class="mono" data-label="Posición">${esc(position(p.live_position ?? event?.position))}${p.live_position ? " " + badge("En vivo", "good") : ""}</td></tr>`;
   });
   const body = $("#players-body");
   if (rows?.length) { putPlayerRows(body, rows, needle); return; }
@@ -915,7 +929,7 @@ function renderPlayers() {
   playerRows.observer?.disconnect();
   const direct = !server && canOpenCard(needle) ?
     `<tr><td class="empty" colspan="${columns}">` + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
-  put(body, direct || empty(columns, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
+  put(body, direct || empty(columns, !data ? state.error ? "No se pudo cargar el directorio." : "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !data && !!state.error));
 }
 // El directorio se pinta por tandas. Con miles de jugadores, maquetar todas las filas en cada
 // tecla del buscador bloqueaba la página (3000 filas: ~0,7-1 s por pulsación, casi todo estilo y
@@ -937,7 +951,7 @@ function putPlayerRows(body, rows, needle) {
 }
 function watchPlayerRows(body) {
   playerRows.observer ??= new IntersectionObserver((entries) => {
-    if (!entries.some((entry) => entry.isIntersecting)) return;
+    if (state.tab !== "players" || !entries.some((entry) => entry.isIntersecting)) return;
     const { rows, shown } = playerRows, more = rows.slice(shown, shown + PLAYER_BATCH).join("");
     playerRows.shown = Math.min(rows.length, shown + PLAYER_BATCH);
     body.insertAdjacentHTML("beforeend", more);
@@ -974,7 +988,8 @@ function renderGroups() {
   }).join("");
   const groupState = state.data?.health.groups;
   const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
-  put($("#groups-body"), rows || empty(server ? 8 : 9, state.error || unreadable ? "No se pudieron leer los grupos." : groups ? "Sin grupos registrados." : "Cargando grupos…", !!state.error || unreadable));
+  const failed = (!groups && !!state.error) || unreadable;
+  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : groups ? "Sin grupos registrados." : "Cargando grupos…", failed));
   const cfg = state.data?.config;
   put($("#modconfig"), cfg?.available ? Object.entries(configLabels).filter(([key]) => key in cfg).map(([key, label]) =>
     `<div><dt>${label}</dt><dd>${esc(Array.isArray(cfg[key]) ? cfg[key].join(" / ") : cfg[key])}</dd></div>`).join("") : "");
@@ -1549,12 +1564,15 @@ function cardActions(card) {
 }
 function characterSummary(card) {
   const g = card.group, s = card.stats;
+  const player = snapshotPlayers.get(card.steam64);
+  const point = player && Object.hasOwn(player, "live_position") ?
+    cardBlock(positionLabel(player), "map", positionText(player)) : "";
   const group = g ? facts([["Nombre", g.name || unavailable], ["Rol", roleNames[g.role] || g.role || unavailable], ["Nivel", g.tier ?? unavailable], ["ID", g.id || unavailable, true]]) : missingBlock;
   const stats = s ? facts([["Conexiones en 30 días", s.connections_30d ?? unavailable], ["Tiempo en 30 días", s.played_seconds_30d == null ? unavailable : age(s.played_seconds_30d)],
     ["Tiempo total", s.played_seconds_total == null ? unavailable : age(s.played_seconds_total)], ["Primer registro", s.first_seen || unavailable, false, localTime], ["Última actividad", s.last_seen || unavailable, false, localTime],
     ["Nombres registrados", s.names?.join(", ") || unavailable]]) +
     '<p class="coverage">' + (s.coverage_since != null ? "Sin datos antes de " + localTime(s.coverage_since) : "Inicio de cobertura no disponible.") + "</p>" : missingBlock;
-  return '<div class="character-grid">' + cardBlock("Última desconexión", "map", disconnectBlock(card)) + cardBlock("Grupo", "layers", group) +
+  return '<div class="character-grid">' + point + cardBlock("Última desconexión", "map", disconnectBlock(card)) + cardBlock("Grupo", "layers", group) +
     (Object.hasOwn(card, "equipment") ? cardBlock("Equipo guardado", "backpack", savedEquipment(card.equipment)) : "") +
     cardBlock("Estadísticas", "pulse", stats) + (card.admin ? cardAdmin(card.admin) : "") + "</div>" + cardActions(card);
 }
@@ -2061,6 +2079,18 @@ function editTeamNotes(opener, { steam64, notes }) {
   };
   showDialog(dialog, opener);
 }
+function positionLabel(player) {
+  if (!Object.hasOwn(player, "live_position")) return "Posición del evento";
+  return player.live_position ? "Posición · En vivo" : "Posición del último evento";
+}
+function positionText(player) {
+  const coords = player.live_position ?? player.last_event?.position;
+  const [x, z, altitude] = Array.isArray(coords) ? coords : [];
+  return Number.isFinite(x) && Number.isFinite(z) ?
+    `<h3 class="profile-xy mono"><span>X ${number.format(x)}</span><span>Z ${number.format(z)}</span></h3>` +
+      (Number.isFinite(altitude) ? `<p>Altura · ${number.format(altitude)} m</p>` : "") :
+    "<h3>No disponible</h3>" + (player.steam64 !== state.me.steam64 && !has("map.view") ? "<p>Se necesita permiso para ver el mapa.</p>" : "");
+}
 function snapshotProfile(player, account) {
   const steam = account?.steam64 || player.steam64;
   const focus = (account ? "account:" : "player:") + steam;
@@ -2074,11 +2104,6 @@ function snapshotProfile(player, account) {
     <p>RCon no ha podido confirmar si ${account && !account.alt ? "estás" : "el jugador está"} en línea.</p>` :
     `<h3>${online ? "En línea" : "Desconectado"}</h3>`;
   const event = player.last_event, activity = snapshotEvent(event);
-  const [x, z, altitude] = Array.isArray(event?.position) ? event.position : [];
-  const positionText = Number.isFinite(x) && Number.isFinite(z) ?
-    `<h3 class="profile-xy mono"><span>X ${number.format(x)}</span><span>Z ${number.format(z)}</span></h3>` +
-      (Number.isFinite(altitude) ? `<p>Altura · ${number.format(altitude)} m</p>` : "") :
-    "<h3>No disponible</h3>" + (steam !== state.me.steam64 && !has("map.view") ? "<p>Se necesita permiso para ver el mapa.</p>" : "");
   const shortcut = cftoolsButton(steam);
   const actions = account ? "" : entryShortcuts(steam) + actionButton("ban", "Banear", steam) + actionButton("kick", "Echar del servidor", steam);
   return `<div class="profile-card">
@@ -2095,7 +2120,7 @@ function snapshotProfile(player, account) {
       <section><span class="profile-label">${icon("pulse")}Conexión actual</span>${connectionText}</section>
       <section><span class="profile-label">${icon("clock")}Último evento</span><h3>${esc(activity.label)}</h3>
         ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at != null ? `<p>${snapshotTime(event.at)}</p>` : ""}</section>
-      <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
+      <section><span class="profile-label">${icon("map")}${positionLabel(player)}</span>${positionText(player)}</section>
     </div>
     <div class="cf-status" role="status"></div>
     ${teamNotes(player, focus)}
@@ -3881,7 +3906,7 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
-let mapFrame = 0, mapError = "", activeTip = null, drag = null;
+let mapFrame = 0, mapError = null, activeTip = null, drag = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
@@ -4109,7 +4134,7 @@ function renderMapPlayers() {
     const layer = playerLayer(p), button = row.firstElementChild;
     button.querySelector("i").className = "key " + layer;
     button.querySelector(".map-player-name").textContent = p.name || "Sin nombre";
-    button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · hace ${age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
+    button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · ${p.live ? "En vivo" : "hace " + age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
     const located = eventPin?.player === key;
     row.classList.toggle("located", located);
     if (located) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
@@ -4124,7 +4149,7 @@ function renderMapPlayers() {
     if (focused) mapPlayerRows.get(focused)?.firstElementChild.focus({ preventScroll: true });
   }
   list.hidden = !rows.length;
-  notice($("#map-players-status"), !state.map ? (mapError || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
+  notice($("#map-players-status"), !state.map ? (mapMessage() || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
     !rows.length ? "Ningún jugador coincide con la búsqueda." :
     query || onlineOnly ? `${number.format(rows.length)} de ${number.format(players.length)} jugadores` : "");
 }
@@ -4657,7 +4682,7 @@ function renderImageStatus() {
   notice($("#map-image-note"), note);
 }
 async function readBitmap(path) {
-  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default" });
+  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default", signal: AbortSignal.timeout(45000) });
   if (server !== panelBoard && path === serverPath("map/image")) {
     if (response.status === 401) expiredSession();
     if (response.status === 403) toast(permissionMessage("Imagen del mapa."), true);
@@ -4772,8 +4797,8 @@ function playerLayer(p) { return p.online === null ? "unknown" : p.online ? "onl
 function markerLabel(kind, item) {
   const coordinates = `X ${Math.round(item.x)} · Z ${Math.round(item.z)}`;
   if (kind === "flag") return `${item.name || "Bandera"} · Nivel ${item.tier}\n${item.members} miembros · ${item.online_members == null ? "conexión sin confirmar" : item.online_members + " en línea"}\n${coordinates}`;
-  const status = item.online == null ? "Sin confirmar" : item.online ? "En línea" : "Desconectado";
-  return `${item.name || "Sin nombre"} · ${status}\nÚltimo registro hace ${age(item.age_seconds)}\n${coordinates}`;
+  const source = item.live ? "En vivo" : "Último registro hace " + age(item.age_seconds);
+  return `${item.name || "Sin nombre"} · ${playerStatus(item)}\n${source}\n${coordinates}`;
 }
 function syncMarkers(data) {
   const seen = new Set();
@@ -4810,12 +4835,31 @@ function renderTierLayers() {
     `<label class="layer"><input type="checkbox" data-tier="${esc(tier)}" data-focus="tier:${esc(tier)}"${hiddenTiers.has(tier) ? "" : " checked"}${layers.flags ? "" : " disabled"}><span>Nivel ${esc(tier)}</span><span class="tier-color">${icon("flag")}</span></label>`).join(""));
   $$(".tier-color").forEach((node, i) => { node.style.color = tierColor(tiers[i]); });
 }
+function mapMessage() {
+  if (!mapError) return "";
+  return state.map ? staleMessage(mapAt, "las posiciones") : "No se pudo cargar el mapa. " + mapError.message;
+}
 function updateMap(data, error, retryImage) {
+  const recovering = !!mapError;
+  mapError = error;
+  const stale = error && state.map && canKeep(error, mapAt);
+  $("#map-status").classList.toggle("warn", !!stale);
+  if (stale) {
+    notice($("#map-status"), mapMessage());
+    return;
+  }
+  if (data) {
+    mapAt = performance.now();
+    if (!pendingEventPin && JSON.stringify(data) === JSON.stringify(state.map)) {
+      if (state.tab === "map") prepareImage(data.has_image, retryImage);
+      if (recovering) scheduleMap();
+      return;
+    }
+  }
   if (Boolean(data) !== Boolean(state.map)) {
     for (const button of $$("#event-list .event-locate")) button.disabled = !data;
   }
   state.map = data;
-  mapError = error ? "No se pudo cargar el mapa. " + error.message : "";
   $("#world-size").textContent = data ? "Mundo de " + number.format(data.world_size / 1000) + " km por lado" : "";
   if (data) {
     if (camera.size !== data.world_size) { camera.size = data.world_size; fitMap(); }
@@ -4826,6 +4870,7 @@ function updateMap(data, error, retryImage) {
     syncMarkers(data);
     if (state.tab === "map") prepareImage(data.has_image, retryImage);
   } else {
+    if (eventPin?.player) clearEventPin();
     syncMarkers({ flags: [], players: [] });
   }
   renderImageStatus();
@@ -4879,7 +4924,7 @@ function drawMap() {
       if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
     }
   }
-  const status = mapError || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  const status = mapMessage() || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !state.map || camera.zoom <= 1;
@@ -6303,7 +6348,7 @@ async function loadView(name, force = false) {
   }
   const sequence = ++viewRequests[name];
   panel.setAttribute("aria-busy", "true");
-  const eventsLoad = name === "map" ? loadServerEvents(sequence) : null;
+  if (name === "map") loadServerEvents(sequence);
   try {
     if (name === "tasks") return await taskBoard.load(sequence);
     if (name === "ranking") return await loadRanking(sequence, poll.controller.signal);
@@ -6376,12 +6421,50 @@ async function loadView(name, force = false) {
       } else if (inbox.detail) renderIncidentDetail(inbox.detail, "Detalle sin actualizar. " + error.message);
     }
   } finally {
-    if (eventsLoad) await eventsLoad;
     if (sequence === viewRequests[name]) {
       panel.removeAttribute("aria-busy");
       if (name === "tasks") globalSearch.refresh();
       if (poll?.dirty && state.tab === name) loadView(name);
     }
+  }
+}
+let stateAt = 0, mapAt = 0, serverVersion = 0, refreshTimer;
+function canKeep(error, at) {
+  return (!error.status || error.status >= 500) && performance.now() - at < STALE_MS;
+}
+function staleMessage(at, what = "los datos") {
+  return "No se pudieron actualizar " + what + ". Datos de hace " + age((performance.now() - at) / 1000) + ".";
+}
+function renderStateError() {
+  const stale = state.error && state.health;
+  const node = $("#state-error");
+  node.classList.toggle("warn", !!stale);
+  notice(node, stale ? staleMessage(stateAt) : state.error);
+}
+function renderDirectory() {
+  if (state.tab === "players") renderPlayers();
+  if (state.tab === "groups") renderGroups();
+}
+function publishState() {
+  if (allowedView("players")) indexPlayers();
+  syncGroupsTab();
+  renderDirectory();
+  renderHealth();
+  globalSearch.refresh();
+  renderIncidentCounts();
+  renderDetail();
+}
+function updateStaleData() {
+  if (state.error && state.health) {
+    if (performance.now() - stateAt >= STALE_MS) {
+      state.data = state.health = null;
+      publishState();
+    }
+    renderStateError();
+  }
+  if (mapError && state.map) {
+    if (canKeep(mapError, mapAt)) notice($("#map-status"), mapMessage());
+    else updateMap(null, mapError, false);
   }
 }
 let refreshing = false, refreshAgain = false, retryBackground = false;
@@ -6395,11 +6478,14 @@ async function refresh(retryImage = false) {
   try {
     do {
       refreshAgain = false;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(refresh, POLL_MS);
       const retryMissingImage = retryBackground;
       retryBackground = false;
-      let requestedId;
+      const version = serverVersion, previous = state.data;
       try {
         const me = await request("/api/me");
+        if (version !== serverVersion) continue;
         if (state.me && accountAccess(me) !== accountAccess(state.me)) {
           // Descarta también las fichas y los diálogos abiertos con los permisos anteriores.
           reloadAccount(me);
@@ -6412,37 +6498,37 @@ async function refresh(retryImage = false) {
           state.me = me;
           renderAccountIdentity(me);
         }
-        requestedId = server?.id;
         if (server === panelBoard || server?.status === "unknown") {
           state.data = state.health = null;
         } else {
           const snapshot = await request(serverPath("state"));
-          if (requestedId !== server?.id) continue;
+          if (version !== serverVersion) continue;
           const fullState = !Object.hasOwn(snapshot, "me");
           if (fullState !== has("players.view")) { reloadAccount(); return; }
-          state.data = fullState ? snapshot : null;
-          state.health = snapshot.health;
+          stateAt = performance.now();
+          if (!fullState || JSON.stringify(snapshot) !== JSON.stringify(state.data)) {
+            state.data = fullState ? snapshot : null;
+            state.health = snapshot.health;
+          }
         }
         state.error = "";
       } catch (error) {
-        if (requestedId && requestedId !== server?.id) continue;
-        state.data = null; state.health = null; state.error = error.message;
+        if (version !== serverVersion) continue;
+        if (!canKeep(error, stateAt)) state.data = state.health = null;
+        state.error = error.message;
       }
-      notice($("#state-error"), state.error);
-      if (!state.me) { $("#startup-status").hidden = true; return; }
+      renderStateError();
+      if (!state.me) { $("#startup-status").hidden = true; continue; }
       // Panel local y centrales anteriores: el latido solo mide el servidor seleccionado.
       if (server !== panelBoard && (!server || !Object.hasOwn(server, "fps"))) {
         const heartbeat = state.health?.server;
         const live = has("players.view") && (!server || server.status === "online") && heartbeat?.status === "online";
         sampleFps(server?.id ?? null, live ? heartbeat.fps_avg : null, POLL_MS);
       }
-      syncGroupsTab();
       if (server && server !== panelBoard) loadGameClock(retryMissingImage);
-      renderHealth();
-      if (allowedView("players")) { indexPlayers(); renderPlayers(); renderGroups(); }
+      if (!state.data || state.data !== previous) publishState();
+      else renderDetail();
       loadServerBans();
-      globalSearch.refresh();
-      renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
       // Tareas tiene su propio intervalo de 20 s.
       const loading = state.tab === "tasks" && !retryMissingImage ? null : loadView(state.tab, retryMissingImage);
@@ -6476,6 +6562,7 @@ function switchTab(name, load = true) {
     $("#detail").append($("#detail-body"));
   }
   state.tab = name;
+  renderDirectory();
   taskBoard.schedule();
   syncEventLink();
   const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : name === "tasks" ? TASK_POLL_MS : POLL_MS;
@@ -7140,7 +7227,9 @@ function setup() {
   }
   setupMap();
   refresh();
-  setInterval(refresh, POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  window.addEventListener("online", () => refresh());
+  setInterval(updateStaleData, 1000);
   setInterval(updateInventoryAge, 1000);
   setInterval(updateOnlineTimes, 20000);
 }

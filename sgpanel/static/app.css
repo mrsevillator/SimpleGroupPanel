@@ -877,6 +877,116 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .tier-layers .icon { width: 14px; height: 14px; }
 .layers .card-note { padding: var(--s3) var(--s4); }
 
+/* La ficha compacta deja el terreno accesible para cerrar o cambiar de jugador. */
+body:has(#detail.compact-player[open]) { overflow: auto; }
+#detail.compact-player {
+  position: fixed; inset: auto; z-index: 6; margin: 0; padding: 0; width: min(270px, 94vw); height: auto;
+  border: 1px solid var(--edge); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+#detail.compact-player #detail-body { display: none; }
+#detail.compact-player .dialog-bar { padding: 4px 8px 0 14px; border: 0; }
+#player-menu { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 12px; }
+#menu-name { width: 100%; font-size: 15px; overflow-wrap: anywhere; max-height: 4.35em; overflow-y: auto; }
+#player-menu .button { flex: 1 1 auto; min-height: 40px; }
+.in-history :is(.server-events, .layers, #event-context, #map-help) { display: none; }
+.in-history #map-stage { height: clamp(370px, 100dvh - 370px, 900px); }
+#history-route, #history-active, #history-marks, #history-cursor { position: absolute; top: 0; left: 0; pointer-events: none; }
+#history-marks { width: 100%; height: 100%; }
+#history-cursor {
+  width: 16px; height: 16px; margin: -8px; border-radius: 50%; z-index: 2;
+  background: #1677ed; border: 3px solid white; box-shadow: 0 0 0 2px #122639, 0 0 0 7px #4498ff4d;
+}
+.history-mark {
+  display: grid; place-items: center; position: absolute; pointer-events: auto;
+  width: 40px; height: 40px; margin: -20px; touch-action: none; cursor: pointer;
+}
+.history-mark .icon {
+  width: 26px; height: 26px; padding: 4px; background: var(--surface); color: var(--symbol, var(--text));
+  box-shadow: 0 0 0 1px currentColor, 0 2px 6px #0006; border-radius: 50%; stroke-width: 2;
+}
+.history-mark:is(:focus-visible, :hover, [aria-current]) { z-index: 1; }
+.history-mark:is(:focus-visible, :hover, [aria-current]) .icon { box-shadow: 0 0 0 2px currentColor, 0 0 0 5px var(--surface); }
+.history-mark:is(.mark-above, [aria-current]) { --offset: -27px; }
+.history-mark.mark-below { --offset: 27px; }
+.history-mark:is(.mark-above, .mark-below, [aria-current]) .icon { transform: translateY(var(--offset)); }
+.history-mark:is(.mark-above, .mark-below)::before {
+  content: ""; position: absolute; width: 2px; height: 14px; background: var(--symbol, var(--text));
+  transform: translateY(calc(var(--offset) / 4)); box-shadow: 0 0 1px var(--bg);
+}
+.history-mark:is(.mark-above, .mark-below)::after {
+  content: ""; position: absolute; inset: 0; transform: translateY(var(--offset));
+}
+.history-mark[data-cluster]::after {
+  content: attr(data-cluster); position: absolute; right: -1px; top: 0; font: bold 12px/16px var(--mono);
+  min-width: 16px; padding-inline: 2px; background: var(--text); color: var(--bg); border-radius: 9px;
+}
+.symbol-login { --symbol: var(--green); }
+.symbol-kill, .symbol-death { --symbol: var(--danger); }
+.symbol-pulse, .symbol-alert { --symbol: var(--amber); }
+.symbol-users { --symbol: var(--blue); }
+.in-history :is(#history-route, #history-active, #history-marks, #history-cursor) { will-change: transform; }
+#history-clock { contain: layout paint; }
+#map-history { display: flex; flex-direction: column; min-height: 0; overflow-wrap: anywhere; }
+#map-history .card-bar { justify-content: space-between; gap: 8px; padding: 8px 12px; }
+#map-history h2 { min-width: 0; white-space: nowrap; gap: 5px; }
+#history-name { overflow: hidden; text-overflow: ellipsis; }
+#history-exit { flex: none; }
+#history-status { padding: 12px 14px; background: var(--inset); color: var(--muted); }
+#history-status .button { margin: 4px; }
+#history-sessions, #history-events {
+  overflow-y: auto; scrollbar-color: var(--edge) var(--inset); scrollbar-width: thin; font-size: 12px;
+}
+#history-sessions { max-height: clamp(150px, 28vh, 360px); }
+#history-sessions button, .history-event {
+  display: block; width: 100%; text-align: left; padding: 9px 14px; border-radius: 0; border-bottom: 1px solid var(--soft-line);
+}
+#history-sessions button > span:not(.count) { display: block; }
+#history-sessions [data-session=all] { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }
+#map-history :is([data-session], .history-event):hover { background: var(--raised); }
+#map-history :is([data-session], .history-event)[aria-current] { background: var(--blue-bg); box-shadow: inset 3px 0 var(--blue); }
+#map-history button:focus-visible { outline-offset: -3px; }
+#history-filters, #history-filters label, #history-key, #history-selection { display: flex; align-items: center; gap: 6px; }
+#history-filters { border-block: 1px solid var(--line); padding: 6px 12px; justify-content: space-between; flex-wrap: wrap; }
+#history-filters label { cursor: pointer; font-size: 12px; min-height: 32px; }
+#history-events { flex: 1 1 0; min-height: 0; margin: 0; padding: 0; list-style: none; }
+#history-events li { border-bottom: 1px solid var(--soft-line); }
+#history-events .button { margin: 8px 12px; }
+.history-event { display: grid; gap: 3px 10px; grid-template-columns: auto minmax(0, 1fr); font-size: 13px; border: 0; }
+.history-event .icon { grid-row: span 2; color: var(--symbol, var(--muted)); margin-top: 2px; }
+.history-event span:first-of-type { font: 12px/1.5 var(--mono); color: var(--muted); }
+.history-links { margin: -3px 14px 8px 40px; }
+.history-links .row-link { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
+#history-clock { border-top: 1px solid var(--line); padding: 10px 15px 0; background: var(--inset); }
+.history-readout { display: flex; justify-content: space-between; gap: 4px; font: 12px/1.5 var(--mono); flex-wrap: wrap; }
+#history-position { color: var(--muted); }
+.history-slider { position: relative; }
+#history-time { display: block; width: 100%; height: 44px; margin: 0; padding: 0; accent-color: var(--blue); cursor: ew-resize; }
+#history-ticks { position: absolute; left: 8px; top: 5px; width: calc(100% - 16px); height: 10px; pointer-events: none; }
+#history-selection { padding: 0 0 10px; color: var(--blue); overflow-wrap: anywhere; }
+#history-selection span { max-height: 4.35em; overflow-y: auto; }
+#history-key { flex-wrap: wrap; gap: 6px 14px; padding: 8px 14px; }
+#history-key span { color: var(--text); }
+
+@media (max-width: 850px) {
+  .in-history .map-layout { position: relative; padding-top: 56px; gap: 8px; }
+  .in-history > .view-title, .in-history .map-card > .card-bar { display: none; }
+  .in-history #map-stage { height: 60dvh; }
+  .in-history #map-stage, .in-history .zoom-tools { grid-area: 1 / 1; }
+  .in-history .map-actions { grid-area: 1 / 1; place-self: end start; margin: 12px; padding: 0; border: 0; z-index: 1; }
+  .in-history #map-coords { display: none; }
+  .in-history #fit-map { min-height: 46px; background: var(--surface); }
+  #map-history > .card-bar { position: absolute; inset: 0 0 auto; padding: 4px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+  #history-sessions { display: flex; overflow-x: auto; scroll-snap-type: x proximity; }
+  #history-sessions button { width: auto; min-width: 94px; flex: none; border-right: 1px solid var(--line); scroll-snap-align: start; padding: 8px 10px; }
+  #history-sessions [data-session=all] { flex-direction: column; justify-content: center; min-width: 66px; gap: 2px; }
+  #history-sessions [data-session=all] .icon { display: none; }
+  #history-events { flex: none; max-height: 60dvh; }
+  #history-filters { padding-block: 3px; }
+  #history-filters label { min-height: 40px; }
+  #history-key { padding-block: 6px; }
+  #history-clock { padding: 6px 10px 0; }
+}
+
 /* Incidencias */
 .count.critical-count { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-edge); }
 .incident-filters { gap: var(--s3) var(--s5); }

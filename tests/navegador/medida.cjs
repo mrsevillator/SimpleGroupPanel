@@ -2,7 +2,9 @@
 // lo que el equipo dedica a otras cosas. Lo comparten mapa_peso.cjs e historia_peso.cjs.
 "use strict";
 // Un móvil corriente tarda cinco veces más que el equipo donde se fijaron los límites, y ese equipo hacía la faena de abajo en REFERENCIA ms.
-const MOVIL = 5, REFERENCIA = 170;
+// De una máquina a otra, la faena cambia más que el panel: donde tarda la mitad, el panel tarda 0,64 veces lo que tardaba. Es la mediana de las once medidas en
+// 18 máquinas del CI (faenas de 120 a 284 ms). En proporción, la más rápida se pasaba del límite con el panel bien.
+const MOVIL = 5, REFERENCIA = 170, PENDIENTE = .64;
 
 // Tareas del hilo principal mientras corre `run`, en ms de este equipo.
 async function crudas(page, run) {
@@ -45,12 +47,12 @@ async function medidor(context) {
   await page.evaluate(faena, 30); // La primera vez el navegador todavía está compilando.
   for (let i = 0; i < 7; i++) times.push(suma(await crudas(page, () => page.evaluate(faena, 30))));
   await page.close();
-  const factor = MOVIL * REFERENCIA / Math.min(...times);
+  const factor = MOVIL * (REFERENCIA / Math.min(...times)) ** PENDIENTE;
   console.log(`la faena tarda ${Math.min(...times).toFixed(0)} ms en este equipo (${REFERENCIA} en el de referencia): cada ms cuenta como ${factor.toFixed(2)} de un móvil`);
   return async (page, run) => (await crudas(page, run)).map((ms) => ms * factor);
 }
 // Lo que estorba el equipo solo puede sumar: si algo se pasa de su límite se mide otra vez, cinco como mucho, y de cada cosa vale la mejor. En el CI, con el
-// panel bien, elegir «Todas» comparando se pasa una de cada ocho veces. Cada intento empieza con la página recién abierta: la segunda vez en la misma, el
+// panel bien, elegir «Todas» comparando se pasa una de cada siete veces. Cada intento empieza con la página recién abierta: la segunda vez en la misma, el
 // navegador ya tiene el código compilado y tarda menos que en el móvil de quien acaba de entrar.
 // A cambio, lo que se pase del límite por menos de un 20 % puede colarse alguna vez.
 async function mejorDe(limites, medida) {

@@ -75,6 +75,14 @@ servers = ["nexo-1"]
 `events_retention_days` es también lo que se guarda el recorrido de cada jugador para verlo en el mapa. Un millón de puntos ocupa unos 34 MB: con 60
 jugadores siempre en movimiento, unos 180 MB en 30 días. Si tu `panel.toml` ya trae otro número, manda el tuyo.
 
+### Actualizar el central
+
+Detenlo, guarda una copia de su `panel.toml` y de su carpeta de datos entera, cambia `sgpanel-server.exe` por el del
+zip nuevo y vuelve a arrancarlo.
+
+**No pases `install.cmd` sobre un central.** Es el instalador del panel local: escribe `panel.toml` desde cero, solo
+conserva la contraseña y borraría tus servidores y agentes.
+
 ### Fondo del mapa
 
 El central no tiene DayZ, así que la imagen del terreno sale de uno de estos dos sitios:
@@ -99,7 +107,8 @@ sgpanel-server.exe map-from-game --out chernarus.png --max-size 4096
 ### Zonas de botín en el mapa (opcional)
 
 El mapa puede pintar encima los niveles de botín de la misión. Las de Chernarus van en el zip, en
-`maps\chernarus-loot`: deja esa carpeta junto a `panel.toml` (`install.cmd` ya lo hace) y asóciala al mapa:
+`maps\chernarus-loot`. Copia a mano la carpeta `maps` junto al `panel.toml` del central y asóciala al nombre de mapa
+de `[[servers]]`; si el nombre no coincide, las zonas no salen:
 
 ```toml
 [central.loot_tiers]

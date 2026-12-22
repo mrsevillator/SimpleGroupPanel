@@ -5066,7 +5066,6 @@ function setupEventHistory() {
       $("#map-stage").focus();
     }
   };
-  $("#event-dismiss").onclick = () => { clearEventPin(); $("#map-stage").focus(); };
   $("#event-return").onclick = () => {
     const row = eventPin.row;
     switchTab("events");
@@ -6802,6 +6801,7 @@ function setupMap() {
     locateMapPoint({ entry: { pos: position }, label: "Coordenadas" });
     stage.focus({ preventScroll: true });
   });
+  $("#event-dismiss").onclick = () => { clearEventPin(); stage.focus(); };
   $("#map-copy-coordinates").addEventListener("click", () => {
     if (lastMapCoordinates) copyText(lastMapCoordinates.join(", "));
   });

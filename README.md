@@ -133,7 +133,7 @@ Requiere `m_EventsEnabled = true` en la config del mod (por defecto está apagad
 
 ## Mapa
 
-El repositorio **no** incluye ninguna imagen del juego (las texturas son de Bohemia Interactive). El mapa puede llegar por dos vías:
+El repositorio **no** incluye ninguna textura del juego (son de Bohemia Interactive). La imagen del terreno puede llegar por dos vías:
 
 1. **Generada en el equipo del admin desde su DayZ.** El cliente portable sirve `GET /__client/map.png` en su proxy local: la primera vez monta el mapa desde `<DayZ>/addons/worlds_chernarusplus_data.pbo` (las 1024 teselas satélite `layers/S_<i>_<j>_lco.paa`, rejilla 32×32 de 512 px) en segundo plano y lo cachea en la carpeta de datos del cliente. Mientras se genera responde `503` con `Retry-After`; si no hay DayZ, o solo está el PBO del servidor dedicado (teselas stub de 8×8), responde `404`. La imagen nunca se pide ni se envía al servidor.
 2. **Imagen propia servida por el servidor.** El backend del panel permite configurar una imagen propia del mundo en la sección `[map]` de `panel.toml`.

@@ -65,3 +65,14 @@ def test_the_readout_follows_the_pointer_and_keeps_the_last_point(tmp_path: Path
         [None, empty, True],
         [None, "X 250 · Z 600", False, [250, 600]],
     ]
+
+
+def test_the_marker_can_be_removed_without_the_events_view(tmp_path: Path) -> None:
+    """El panel local no tiene Eventos, pero sí «Ir a coordenadas»: el botón de quitar la marca es del mapa."""
+    body = """
+      setupMap();
+      $("#event-context").hidden = false;
+      $("#event-dismiss").onclick();
+      return $("#event-context").hidden;
+    """
+    assert run(tmp_path, body) is True

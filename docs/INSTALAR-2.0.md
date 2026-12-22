@@ -106,6 +106,9 @@ El mapa puede pintar encima los niveles de botín de la misión. Las de Chernaru
 chernarusplus = "maps/chernarus-loot/loot-tiers.json"   # la ruta es relativa a panel.toml
 ```
 
+Salen de los ficheros de economía que publica Bohemia y conservan su licencia, ADPL-SA, que no permite el uso
+comercial. El detalle está en el `NOTICE.md` de esa carpeta.
+
 Para otro mapa, o si tu misión reparte el botín de otra forma, genera las tuyas desde el proyecto de CE Tool
 con `sgpanel-server.exe map-loot-tiers`. Los pasos están en el README, en «Zonas de botín».
 

@@ -164,7 +164,7 @@ function selectServer(id, loadTasks = true) {
     $("#tab-" + name).removeAttribute("aria-busy");
   }
   state.data = state.health = state.bans = state.bansRcon = state.selected = null;
-  $("#group-query").value = "";
+  $("#group-query").value = $("#groups-tier").value = "";
   clearGroupHistory($("#groups-history"));
   clearGroupHistory($("#group-history"));
   clearProfiles(document);
@@ -194,7 +194,9 @@ function selectServer(id, loadTasks = true) {
   background.bitmap?.close();
   background.bitmap = background.configured = activeTip = null;
   camera.size = 0;
-  $("#map-coords").textContent = "X — · Z —";
+  mapPointer = lastMapCoordinates = null;
+  $("#map-coordinate-form").reset();
+  $("#map-coordinate-input").setCustomValidity("");
   clearServerEvents();
   if (eventHistory) resetEventHistory();
   indexPlayers();
@@ -1122,30 +1124,44 @@ function groupMatches(needle, ...values) {
 function groupMapButton(id, name) {
   return id && allowedView("map") ? `<button type="button" class="button" data-map-group="${esc(id)}" data-group-name="${esc(name || id)}" data-focus="map-group:${esc(id)}">${icon("map")}Ver en el mapa</button>` : "";
 }
-function renderGroups() {
-  const groups = state.data?.groups, needle = searchText($("#group-query").value).trim();
+function renderGroupRows() {
+  const groups = state.data?.groups, query = $("#group-query").value, tier = $("#groups-tier").value;
+  const needle = searchText(query).trim(), onlineKnown = onlineListKnown();
   let visible = 0;
+  $("#groups-clear").disabled = !query && !tier;
   const rows = groups?.map((g) => {
+    if (tier && String(g.tier) !== tier) return "";
     let match = "";
     if (needle && !groupMatches(needle, g.name, g.id)) {
       const members = g.members.filter((m) => groupMatches(needle, m.name, m.steam64));
-      if (!members.length) return "";
-      match = '<span class="group-match">Coincide con ' + members.map((m) => esc(m.name || m.steam64)).join(", ") + "</span>";
+      // El líder ya se lee en la fila, y puede no figurar entre los miembros.
+      if (!members.length && !groupMatches(needle, g.leader_name, g.leader_uid)) return "";
+      if (members.length) match = '<span class="group-match">Coincide con ' + members.map((m) => esc(m.name || m.steam64)).join(", ") + "</span>";
     }
     visible++;
     const storage = groupStorage(g);
     return `<tr data-group="${esc(g.id)}">
     <td>${groupLink(g.id, g.name, "group:" + g.id)}<span class="secondary">${g.leader_uid || g.leader_name ? '<span class="leader-label">Líder · </span>' : ""}${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span>${match}</td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
-    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
+    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineKnown ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
     <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(flagPosition(g.flag_position || []) || "—")}</td></tr>`;
   }).join("");
-  put($("#groups-count"), groups ? (needle ? number.format(visible) + " de " : "") + number.format(groups.length) : "—");
+  put($("#groups-count"), groups ? (needle || tier ? number.format(visible) + " de " : "") + number.format(groups.length) : "—");
   const groupState = state.data?.health.groups;
   const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
   const failed = (!groups && !!state.error) || unreadable;
-  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" : needle ? "Ningún grupo coincide con la búsqueda." : "Sin grupos registrados.", failed));
+  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" : !groups.length ? "Sin grupos registrados." : `Ningún grupo coincide con ${tier ? "los filtros" : "la búsqueda"}.`, failed));
+}
+function renderGroups() {
+  const select = $("#groups-tier"), tier = select.value;
+  const tiers = new Set((state.data?.groups || []).map((group) => group.tier).filter(Number.isInteger));
+  // Mantener el nivel elegido si desaparece de la siguiente foto.
+  if (tier) tiers.add(Number(tier));
+  put(select, '<option value="">Todos</option>' + [...tiers].sort((a, b) => a - b).map((level) =>
+    `<option value="${level}">${number.format(level)}</option>`).join(""));
+  select.value = tier;
+  renderGroupRows();
   const cfg = state.data?.config;
   put($("#modconfig"), cfg?.available ? Object.entries(configLabels).filter(([key]) => key in cfg).map(([key, label]) =>
     `<div><dt>${label}</dt><dd>${esc(Array.isArray(cfg[key]) ? cfg[key].join(" / ") : cfg[key])}</dd></div>`).join("") : "");
@@ -4304,7 +4320,11 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
+const lootTierLayers = new Map();
+let lootTierCatalog = "";
 let mapFrame = 0, mapError = null, activeTip = null;
+// El punto se guarda respecto al mapa: medir su caja en cada fotograma frenaría el arrastre.
+let mapPointer = null, lastMapCoordinates = null;
 let eventPin = null, pendingEventPin = null;
 let mapGroup = null;
 const eventCategories = {
@@ -4436,7 +4456,7 @@ function setupServerEvents() {
     const locate = event.target.closest("button.event-locate:enabled");
     if (!state.map || !locate) return;
     const item = locate.closest("li");
-    locateEvent({ entry: item.eventEntry, item });
+    locateMapPoint({ entry: item.eventEntry, item });
   });
 }
 function markLocatedItem(item) {
@@ -4456,7 +4476,7 @@ function clearEventPin() {
   $("#event-context span").textContent = "";
   scheduleMap();
 }
-function locateEvent(pin) {
+function locateMapPoint(pin) {
   const { entry, row, item } = pin;
   if (pin.player) entry.pos = pinPosition(pin);
   [camera.x, camera.z] = entry.pos;
@@ -4477,7 +4497,7 @@ function locateEvent(pin) {
   halo.style.animation = "none";
   void halo.offsetWidth; // Reinicia el pulso al localizar otro evento.
   halo.style.animation = "";
-  $("#event-context span").textContent = [pin.player ? "" : eventDate(entry.t), entry.name || entry.steam64, entry.text,
+  $("#event-context span").textContent = [entry.t == null ? "" : eventDate(entry.t), entry.name || entry.steam64, entry.text,
     `X ${Math.round(camera.x)}, Z ${Math.round(camera.z)}`].filter(Boolean).join(" · ");
   $("#event-return").hidden = !row;
   $("#event-context").hidden = false;
@@ -4537,6 +4557,13 @@ function renderMapPlayers() {
       row = document.createElement("li");
       row.dataset.marker = key;
       row.innerHTML = `<button type="button" class="map-player" aria-controls="map-stage"><span class="sr-only">Localizar en el mapa a </span><i aria-hidden="true"></i><span class="map-player-name"></span>${icon("map")}<span class="map-player-meta"></span></button>`;
+      if (server && allowedView("map")) {
+        const compare = document.createElement("button");
+        compare.type = "button";
+        compare.className = "map-compare";
+        put(compare, icon("users") + "Comparar");
+        row.append(compare);
+      }
       mapPlayerRows.set(key, row);
     }
     row.player = p;
@@ -4544,6 +4571,13 @@ function renderMapPlayers() {
     button.querySelector("i").className = "key " + layer;
     button.querySelector(".map-player-name").textContent = p.name || "Sin nombre";
     button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · ${p.live ? "En vivo" : "hace " + age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
+    const compare = row.querySelector(".map-compare");
+    if (compare) {
+      compare.disabled = !canSeeHistory(p.steam64);
+      compare.title = compare.disabled ? "Sin Steam64 conocido" : "Comparar rutas y eventos";
+      compare.setAttribute("aria-label", "Comparar a " + (p.name || p.steam64 || "Sin nombre"));
+      compare.setAttribute("aria-pressed", String(!!compareFirst && compareFirst.steam === p.steam64));
+    }
     const located = eventPin?.player === key;
     row.classList.toggle("located", located);
     if (located) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
@@ -4553,9 +4587,9 @@ function renderMapPlayers() {
   // Reordenar solo si cambia el orden: mover un nodo le quita el foco.
   const current = Array.from(list.children);
   if (current.length !== rows.length || rows.some((row, i) => current[i] !== row)) {
-    const focused = list.contains(document.activeElement) ? document.activeElement.closest("li")?.dataset.marker : null;
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
     list.replaceChildren(...rows);
-    if (focused) mapPlayerRows.get(focused)?.firstElementChild.focus({ preventScroll: true });
+    recoverFocus(focused);
   }
   list.hidden = !rows.length;
   notice($("#map-players-status"), !state.map ? (mapMessage() || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
@@ -4609,7 +4643,7 @@ function locatePlayer(row) {
   const p = row.player, key = row.dataset.marker;
   showMapLayer(playerLayer(p));
   const { label, name, text } = playerPinText(p);
-  locateEvent({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
+  locateMapPoint({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
 }
 function switchMapSide(tab) {
   for (const button of $$("#map-side-tabs [role=tab]")) {
@@ -4645,8 +4679,11 @@ function setupMapPlayers() {
     }
   });
   $("#map-player-list").addEventListener("click", (event) => {
-    const button = event.target.closest("button.map-player");
-    if (state.map && button) locatePlayer(button.closest("li"));
+    const button = event.target.closest("button");
+    if (!state.map || !button) return;
+    const row = button.closest("li");
+    if (button.matches(".map-compare")) comparePlayer(row.player, button);
+    else locatePlayer(row);
   });
 }
 // El historial conserva sus filtros y su cursor al cambiar de pestaña, nunca de servidor.
@@ -4950,7 +4987,7 @@ async function loadEventHistory(more = false, retry = false) {
     }
   }
 }
-async function copyEventText(text) {
+async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
     toast("Copiado al portapapeles.");
@@ -5006,7 +5043,7 @@ function setupEventHistory() {
     apply();
   };
   $("#events-clear").onclick = () => { resetEventFilters(); apply(); search.focus(); };
-  $("#events-share").onclick = () => { syncEventLink(); copyEventText(location.href); };
+  $("#events-share").onclick = () => { syncEventLink(); copyText(location.href); };
   player.onclick = () => { player.hidden = true; apply(); search.focus(); };
   $("#detail-overview").addEventListener("click", ({ target }) => {
     if (!target.closest("#events-only") || !allowedView("events")) return;
@@ -5021,7 +5058,7 @@ function setupEventHistory() {
     if (button.dataset.steam) filterPlayer(button.dataset.steam, entry.name);
     if (button.matches(".event-copy")) {
       const fields = [eventDate(entry.t), ...Array.from(row.cells).slice(1, 5).map((cell) => cell.textContent.trim())];
-      copyEventText(fields.filter(Boolean).join(" · "));
+      copyText(fields.filter(Boolean).join(" · "));
     }
     if (button.matches(".event-point")) {
       pendingEventPin = { entry, row };
@@ -5029,7 +5066,6 @@ function setupEventHistory() {
       $("#map-stage").focus();
     }
   };
-  $("#event-dismiss").onclick = () => { clearEventPin(); $("#map-stage").focus(); };
   $("#event-return").onclick = () => {
     const row = eventPin.row;
     switchTab("events");
@@ -5081,7 +5117,54 @@ function tierColor(tier) {
   const palette = ["var(--text)", "var(--blue)", "var(--amber)", "var(--green)", "var(--danger)"];
   return palette[Math.abs(Math.trunc(Number(tier) || 1) - 1) % palette.length];
 }
-let playerHistory = null, menuMarker = null;
+let playerHistory = null, menuMarker = null, compareFirst = null;
+
+function markForComparison(player, announcement = "") {
+  compareFirst = player;
+  $("#compare-status").textContent = player ? (player.name || player.steam) + ". Elige otro jugador para comparar." : announcement;
+  const bar = $("#compare-bar");
+  bar.hidden = !player;
+  bar.querySelector("strong").textContent = player ? player.name || player.steam : "";
+  for (const row of mapPlayerRows.values()) {
+    row.querySelector(".map-compare")?.setAttribute("aria-pressed", String(!!player && row.player.steam64 === player.steam));
+  }
+}
+function comparePlayer({ steam64, name }, opener) {
+  if (!canSeeHistory(steam64)) return;
+  if (!compareFirst) return markForComparison({ steam: steam64, name });
+  if (compareFirst.steam === steam64) return markForComparison(null, "Se ha desmarcado a " + (name || steam64) + ".");
+  enterHistory(compareFirst.steam, compareFirst.name, opener, { steam: steam64, name });
+}
+function historyHeading(h) {
+  const panel = $("#map-history"), chips = $("#history-players"), comparing = h.players.length === 2;
+  panel.toggleAttribute("data-comparing", comparing);
+  $("#history-name").textContent = h.players.map(p => p.name).join(" y ");
+  $("#history-compare").hidden = comparing;
+  chips.hidden = !comparing;
+  const same = comparing && h.players[0].name === h.players[1].name;
+  put(chips, comparing ? h.players.map(p => `<div data-compare-player="${p.steam}">
+    ${historyLetter(p)}<strong title="${esc(p.name)} · ${p.steam}">${esc(p.name)}${same ? "<small>…" + p.steam.slice(-5) + "</small>" : ""}</strong>
+    <button type="button" class="icon-button" data-compare-remove="${p.steam}" aria-label="Quitar ${p.letter} · ${esc(p.name)}" title="Quitar de la comparación">${icon("close")}</button></div>`).join("") : "");
+}
+function historyLetter(player) {
+  return `<b class="history-letter" data-letter="${player.letter}">${player.letter}</b>`;
+}
+function historyOwners(h, event) {
+  return event.who?.map(steam => h.players.find(p => p.steam === steam)) || h.players;
+}
+function historyNames(h, event) {
+  const owners = historyOwners(h, event);
+  return owners.map((p, i) => {
+    const role = owners.length === 2 ? (i ? "Autor " : "Víctima ") : "";
+    return role + p.letter + " · " + p.name;
+  }).join(" / ");
+}
+function historyByline(h, event) {
+  if (!event.who) return "";
+  const [owner, killer] = historyOwners(h, event).map(p => historyLetter(p) + " " + esc(p.name));
+  if (killer) return `<strong class="history-byline shared">Víctima ${owner} · Autor ${killer}</strong>`;
+  return `<strong class="history-byline">${owner}</strong> `;
+}
 
 function canSeeHistory(steam) {
   return server && validSteam(steam) && allowedView("map");
@@ -5134,7 +5217,8 @@ function openPlayerMenu(marker) {
   dialog.classList.add("compact-player");
   put(menu, `<strong id="menu-name">${esc(name || steam64)}</strong>
     ${canOpenCard(steam64) ? '<button type="button" class="button" data-player-action="card">' + icon("user") + 'Ver ficha</button>' : ""}
-    <button type="button" class="button accent" data-player-action="history">${icon("clock")}Ver historia</button>`);
+    <button type="button" class="button accent" data-player-action="history">${icon("clock")}Ver historia</button>
+    ${compareFirst && compareFirst.steam !== steam64 ? '<button type="button" class="button" data-player-action="compare">Comparar con ' + esc(compareFirst.name || compareFirst.steam) + '</button>' : ""}`);
   menu.hidden = false;
   dialog.show();
   positionPlayerMenu();
@@ -5144,11 +5228,16 @@ function openPlayerMenu(marker) {
 function clearHistoryWindow() {
   const h = playerHistory;
   h.controller?.abort();
-  h.data = h.bounds = h.route = h.scale = h.selected = h.view = h.position = null;
+  h.data = h.bounds = h.route = h.scale = h.selected = h.view = null;
+  for (const p of h.players) {
+    p.data = p.position = null;
+    p.cursor.hidden = true;
+    p.cursor.classList.remove("is-gap", "paired");
+  }
   h.exploring = false;
   h.fit = false;
   $("#history-clock").hidden = $("#history-filters").hidden = $("#history-selection").hidden = $("#history-key").hidden = true;
-  $("#history-cursor").hidden = $("#history-route").hidden = $("#history-marks").hidden = true;
+  $("#history-route").hidden = $("#history-marks").hidden = true;
   $("#history-marks").replaceChildren();
   for (const id of ["events", "moment", "selection", "status"]) put($("#history-" + id), "");
   $("#history-route").width = 0;
@@ -5172,6 +5261,13 @@ function exitHistory(focus = true) {
   $("#tab-map").classList.remove("in-history");
   $("#map-history").hidden = $("#history-key").hidden = true;
   $("#markers").hidden = false;
+  $("#map-history").removeAttribute("data-comparing");
+  $("#history-players").hidden = $("#history-compare").hidden = true;
+  put($("#history-players"), "");
+  for (const cursor of [$("#history-cursor"), $("#history-cursor-b")]) {
+    cursor.removeAttribute("data-letter");
+    cursor.textContent = "";
+  }
   $("#history-name").textContent = "";
   put($("#history-sessions"), "");
   if (previous.size === camera.size) Object.assign(camera, previous);
@@ -5184,11 +5280,23 @@ function exitHistory(focus = true) {
     $("#map-stage").scrollIntoView({ block: "nearest" });
   }
 }
-function enterHistory(steam, name, opener) {
-  if (!canSeeHistory(steam)) return;
+function enterHistory(steam, name, opener, second) {
+  if (!canSeeHistory(steam) || (second && (!canSeeHistory(second.steam) || second.steam === steam))) return;
   exitHistory(false);
+  if (compareFirst) markForComparison(null);
   if (state.tab !== "map") switchTab("map");
-  playerHistory = { steam, previous: { ...camera }, opener, sessions: [] };
+  const players = [{ steam, name: name || steam, cursor: $("#history-cursor") }];
+  if (second) {
+    players[0].letter = "A";
+    players.push({ steam: second.steam, name: second.name || second.steam, cursor: $("#history-cursor-b"), letter: "B" });
+    for (const p of players) {
+      p.cursor.dataset.letter = p.letter;
+      const label = document.createElement("b");
+      label.textContent = p.letter;
+      p.cursor.replaceChildren(label);
+    }
+  }
+  playerHistory = { players, previous: { ...camera }, opener, sessions: [] };
   if (!state.map && server.world_size > 0) {
     camera.size = server.world_size;
     renderImageStatus();
@@ -5198,7 +5306,7 @@ function enterHistory(steam, name, opener) {
   $("#tab-map").classList.add("in-history");
   $("#map-history").hidden = false;
   $("#markers").hidden = true;
-  $("#history-name").textContent = name || steam;
+  historyHeading(playerHistory);
   $("#history-filter").value = "important";
   $("#fit-map").lastChild.data = "Encuadrar recorrido";
   $("#history-exit").focus({ preventScroll: true });
@@ -5207,117 +5315,248 @@ function enterHistory(steam, name, opener) {
   loadHistory();
 }
 const historyMinute = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" });
-function historySessions(h, data) {
-  h.sessions = data.sessions;
+function comparisonSession(a, b) {
+  return a.find(s => b.some(other => Math.max(s.start, other.start) < Math.min(s.end ?? Infinity, other.end ?? Infinity)))
+    ?? a[0] ?? b[0] ?? null;
+}
+function mergeHistoryEvents(a, b) {
+  const events = [], pairs = new Map();
+  for (const [player, other] of [[a, b], [b, a]]) {
+    for (const event of player.events) {
+      if (event.kind === "killed" && event.other?.steam64 === other.steam) {
+        const victim = event.role === "self" ? player.steam : other.steam;
+        const key = event.t + ":" + victim;
+        // Cada copia del autor consume una sola copia de la víctima, incluso en el mismo segundo.
+        if (player === a) {
+          if (!pairs.has(key)) pairs.set(key, []);
+          pairs.get(key).push(events.length);
+        } else if (pairs.get(key)?.length) {
+          const index = pairs.get(key).shift();
+          const [death, kill] = victim === a.steam ? [events[index], event] : [event, events[index]];
+          events[index] = { ...death, killerPos: kill.pos ?? null, who: [victim, victim === a.steam ? b.steam : a.steam] };
+          continue;
+        }
+      }
+      events.push({ ...event, who: [player.steam] });
+    }
+  }
+  return events.sort((x, y) => x.t - y.t);
+}
+function historySessions(h) {
+  if (!h.sessions.length) return put($("#history-sessions"), "");
   const dated = ms => eventDay.format(ms) + " " + historyMinute.format(ms);
-  const current = (key) => key === h.key ? ' aria-current="true"' : "";
   const buttons = h.sessions.map((s, i) => {
-    const end = s.end ?? data.until;
+    const end = s.end ?? h.latest;
+    const duration = h.players.length === 2 && s.end == null && end < s.start ? "" : age(Math.max(0, end - s.start)) + " · ";
     const sameDay = eventDay.format(s.start * 1000) === eventDay.format(end * 1000);
     const approx = '<span role="img" aria-label="Hora aproximada" title="Hora aproximada">≈</span>';
     const from = (s.start_known ? "" : approx) + localTime(s.start, dated);
     const to = s.end == null ? badge("En curso", "good") :
       (s.end_known ? "" : approx) + localTime(s.end, sameDay ? historyMinute.format : dated);
-    return `<button type="button" data-session="${i}" data-focus="history-session:${esc(s.start)}"${current(String(i))}>
-      <span>${from} – ${to}</span>
-      <span class="meta">${age(Math.max(0, end - s.start))} · ${esc(s.kills)} ${s.kills === 1 ? "baja" : "bajas"} · ${esc(s.deaths)} ${s.deaths === 1 ? "muerte" : "muertes"}</span></button>`;
+    const player = h.players.find(p => p.steam === s.steam);
+    const owner = player.letter ? ` data-player="${player.steam}"` : "";
+    return `<button type="button" data-session="${i}"${owner} data-focus="history-session:${s.steam}:${esc(s.start)}">
+      <span>${player.letter ? historyLetter(player) + " " : ""}${from} – ${to}</span>
+      <span class="meta">${duration}${esc(s.kills)} ${s.kills === 1 ? "baja" : "bajas"} · ${esc(s.deaths)} ${s.deaths === 1 ? "muerte" : "muertes"}</span></button>`;
   });
   const list = $("#history-sessions");
-  put(list, `<button type="button" data-session="all" data-focus="history-all"${current("all")}>${icon("layers")}Todas <span class="count">${buttons.length}</span></button>` + buttons.join(""));
+  put(list, `<button type="button" data-session="all" data-focus="history-all">${icon("layers")}Todas <span class="count">${buttons.length}</span></button>` + buttons.join(""));
+  selectHistorySession(h.key);
+}
+function selectHistorySession(key) {
+  // Cambiar la elección no obliga a reconstruir todas las fechas ni a mover el foco.
+  const list = $("#history-sessions");
+  const current = list.querySelector("[aria-current]");
+  if (current && current.dataset.session === key) return;
+  current?.removeAttribute("aria-current");
+  if (key != null) list.querySelector(`[data-session="${key}"]`)?.setAttribute("aria-current", "true");
 }
 function historyStatus(html) {
   const node = $("#history-status");
   put(node, html);
   node.hidden = !html;
 }
+async function fetchHistories(h, span, signal) {
+  // El plazo de descubrimiento no consume el del tramo. Cambiar de sesión cancela ambos.
+  const windowSignal = anySignal(signal, AbortSignal.timeout(45000));
+  const query = span ? "?" + new URLSearchParams(span) : "";
+  return Promise.all(h.players.map(async player => {
+    try {
+      const data = await request(playerPath(player.steam, "history") + query, undefined, "GET", windowSignal);
+      if (data.steam64 !== player.steam || data.server_id !== server.id || !Array.isArray(data.sessions) ||
+          !Array.isArray(data.events) || !Array.isArray(data.track)) throw new Error();
+      return { data };
+    } catch (error) {
+      return { error };
+    }
+  }));
+}
+function collectHistorySessions(h, results) {
+  const sessions = [];
+  results.forEach(({ data }, i) => {
+    const player = h.players[i];
+    if (data) {
+      if (data.name) player.name = data.name;
+      player.sessions = data.sessions.map(s => ({ ...s, steam: player.steam }));
+      h.latest = Math.max(h.latest || 0, data.until, player.sessions[0]?.end || 0);
+    }
+    if (player.sessions) sessions.push(...player.sessions);
+  });
+  return sessions.sort((a, b) => b.start - a.start);
+}
+function historyNotes(h, results, keep) {
+  const notes = [];
+  let retry = false;
+  results.forEach(({ data, error }, i) => {
+    const player = h.players[i];
+    const prefix = player.letter ? historyLetter(player) + " " + esc(player.name) + " · " : "";
+    if (error) {
+      if (!keep && error.status === 404 && !prefix) notes.push("La historia no está disponible en esta versión del central.");
+      else {
+        retry = true;
+        notes.push(prefix + (keep && player.data?.steam64 ? "No se pudo actualizar la historia. Se mantienen los datos anteriores." : "No se pudo cargar la historia."));
+      }
+      return;
+    }
+    if (!data.sessions.length) {
+      notes.push(prefix + `No hay actividad en los últimos ${esc(data.retention_days)} días.`);
+      return;
+    }
+    if (player.letter && !data.sessions.some(s => s.start < data.until && (s.end ?? Infinity) > data.since)) {
+      notes.push(prefix + "Sin actividad en este tramo.");
+    } else if (!data.track.length) {
+      notes.push(prefix + "Sin recorrido. Se guarda desde " + (data.track_since ? localTime(data.track_since) : "la actualización del panel") + ".");
+    }
+    if (data.truncated) {
+      notes.push(prefix + "Hay demasiados eventos: faltan los más antiguos, empezando por los que no son importantes.");
+      if (h.key === "all") notes.push("Elige una sesión para verla entera.");
+      notes.push(`Se muestran ${data.events.length} eventos antes de filtrar.`);
+    }
+  });
+  let message = notes.join(" ");
+  if (retry) {
+    if (h.players.length === 2) {
+      if (results.every(r => r.error)) {
+        const both = h.players.map(historyLetter).join(" y ");
+        message = keep ? `No se pudieron actualizar las historias de ${both}. Se mantienen los datos anteriores.`
+          : `No se pudieron cargar las historias de ${both}.`;
+      }
+      message = "<div>" + message + "</div>";
+    }
+    message += ' <button type="button" class="button" id="history-retry">Reintentar</button>';
+  }
+  historyStatus(message);
+}
+function missingHistorySession(h) {
+  clearHistoryWindow();
+  h.key = null;
+  historySessions(h);
+  historyStatus("La sesión ya no está disponible. Elige otra sesión.");
+}
 async function loadHistory(key, keep = false) {
   const h = playerHistory;
-  if (!h || !canSeeHistory(h.steam)) return;
+  if (!h || !h.players.every(p => canSeeHistory(p.steam))) return;
   if (keep) h.controller?.abort();
   else clearHistoryWindow();
   const controller = h.controller = new AbortController();
   const current = () => h === playerHistory && h.controller === controller && !controller.signal.aborted;
-  const timeout = setTimeout(() => controller.abort(), 45000);
   h.key = key ?? "0";
-  for (const button of $$("#history-sessions button")) {
-    if (button.dataset.session === h.key) button.setAttribute("aria-current", "true");
-    else button.removeAttribute("aria-current");
-  }
+  selectHistorySession(h.key);
   if (!keep) historyStatus("Cargando historia…");
-  const session = key === "all" ? h.sessions.at(-1) : h.sessions[key];
-  const query = new URLSearchParams();
-  if (session) query.set("since", session.start);
-  if (key !== "all" && session?.end != null) query.set("until", session.end);
-  try {
-    const data = await request(playerPath(h.steam, "history") + (session ? "?" + query : ""), undefined, "GET", controller.signal);
-    clearTimeout(timeout);
-    // Separar la lectura de la respuesta grande del trabajo de presentación.
-    if (data.track?.length > 1500) await new Promise(resolve => setTimeout(resolve, 0));
+  const comparing = h.players.length === 2, all = key === "all";
+  let session = all ? h.sessions.at(-1) : h.sessions[key];
+  let results, sessions;
+  // El final de un tramo cerrado no da la hora actual de las sesiones abiertas.
+  if (!session || (comparing && (keep || all || session.end == null))) {
+    results = await fetchHistories(h, null, controller.signal);
     if (!current()) return;
-    if (data.steam64 !== h.steam || data.server_id !== server.id || !Array.isArray(data.sessions) ||
-        !Array.isArray(data.events) || !Array.isArray(data.track)) throw new Error();
-    if (data.name) $("#history-name").textContent = data.name;
-    if (!data.sessions.length) {
-      if (keep) clearHistoryWindow();
-      h.sessions = [];
-      put($("#history-sessions"), "");
-      historyStatus(`No hay actividad en los últimos ${esc(data.retention_days)} días.`);
+    if (comparing && results.some(r => r.data)) h.latest = 0;
+    sessions = collectHistorySessions(h, results);
+    if (comparing && key == null) {
+      session = comparisonSession(h.players[0].sessions || [], h.players[1].sessions || []);
+    } else if (all) session = sessions.at(-1);
+    else if (session) {
+      const updated = sessions.find(s => s.steam === session.steam && s.start === session.start);
+      if (!updated) {
+        h.sessions = sessions;
+        return missingHistorySession(h);
+      }
+      session = updated;
+    }
+  }
+  if (session && (!results || results.some(r => r.data))) {
+    const span = { since: session.start };
+    if (comparing) span.until = all ? h.latest : session.end ?? h.latest;
+    else if (!all && session.end != null) span.until = session.end;
+    if (span.until < span.since) {
+      if (results?.some(r => r.error)) historyNotes(h, results, keep);
+      else historyStatus('No se pudo determinar el final del tramo. <button type="button" class="button" id="history-retry">Reintentar</button>');
       return;
     }
-    if (session && key !== "all") {
-      const index = data.sessions.findIndex(s => s.start === session.start);
-      if (index < 0) {
-        clearHistoryWindow();
-        h.key = null;
-        historySessions(h, data);
-        historyStatus("La sesión ya no está disponible. Elige otra sesión.");
-        return;
-      }
-      h.key = String(index);
-      // Si se cerró mientras mirábamos, la consulta sin límite puede incluir otra sesión.
-      const end = data.sessions[index].end;
-      if (end != null && end < data.until) {
+    results = await fetchHistories(h, span, controller.signal);
+    if (!current()) return;
+    sessions = collectHistorySessions(h, results);
+  }
+  // Hasta recibir el tramo, los botones siguen apuntando a la lista que se ve.
+  h.sessions = sessions;
+  historyHeading(h);
+  h.retryDiscovery = comparing && key == null && results.some(result => result.error);
+  if (!results.some(result => result.data)) {
+    if (h.sessions.length) historySessions(h);
+    historyNotes(h, results, keep);
+    return;
+  }
+  if (!h.sessions.length) {
+    if (keep) clearHistoryWindow();
+    historySessions(h);
+    historyNotes(h, results, keep);
+    return;
+  }
+  if (session && !all) {
+    const index = h.sessions.findIndex(s => s.steam === session.steam && s.start === session.start);
+    if (index < 0) return missingHistorySession(h);
+    h.key = String(index);
+    // Si se cerró mientras mirábamos, la consulta puede incluir otra sesión.
+    const end = h.sessions[index].end;
+    for (const { data } of results) {
+      if (data && end != null && end < data.until) {
         data.until = end;
         data.track = data.track.filter(p => p[0] <= end);
         data.events = data.events.filter(e => e.t <= end);
       }
     }
-    historySessions(h, data);
-    const notes = [];
-    if (!data.track.length) notes.push("Sin recorrido. Se guarda desde " + (data.track_since ? localTime(data.track_since) : "la actualización del panel") + ".");
-    if (data.truncated) {
-      notes.push("Hay demasiados eventos: faltan los más antiguos, empezando por los que no son importantes.");
-      if (key === "all") notes.push("Elige una sesión para verla entera.");
-      notes.push(`Se muestran ${data.events.length} eventos antes de filtrar.`);
-    }
-    historyStatus(notes.join(" "));
-    if (keep && JSON.stringify(data) === JSON.stringify(h.data)) return;
-    const range = $("#history-time"), at = keep ? range.valueAsNumber : data.since;
-    const chosen = h.data?.events[h.selected];
-    const match = chosen ? data.events.findIndex(e => e.t === chosen.t && e.kind === chosen.kind && e.text === chosen.text) : -1;
-    h.selected = match < 0 ? null : match;
-    h.data = data;
-    range.min = data.since;
-    range.max = data.until;
-    range.value = at;
-    $("#history-clock").hidden = $("#history-filters").hidden = false;
-    prepareHistoryRoute(h, keep);
-    filterHistoryEvents(h, keep);
-    showHistorySelection(h);
-    setHistoryTime(range.valueAsNumber, data.events[h.selected]?.pos, false);
-    // Dejar que el navegador coloque la lista antes de medir y pintar los lienzos grandes.
-    if (data.track.length > 500) requestAnimationFrame(() => {
-      if (current()) scheduleMap();
-    });
-    else scheduleMap();
-  } catch (error) {
-    if (h !== playerHistory || h.controller !== controller) return;
-    if (keep) historyStatus('No se pudo actualizar la historia. Se mantienen los datos anteriores. <button type="button" class="button" id="history-retry">Reintentar</button>');
-    else if (error.status === 404) historyStatus("La historia no está disponible en esta versión del central.");
-    else historyStatus('No se pudo cargar la historia. <button type="button" class="button" id="history-retry">Reintentar</button>');
-  } finally {
-    clearTimeout(timeout);
   }
+  historySessions(h);
+  historyNotes(h, results, keep);
+  const large = results.some(result => result.data?.track.length > 1500);
+  if (large) await new Promise(resolve => setTimeout(resolve, 0));
+  if (!current()) return;
+  if (keep && results.every(({ data }, i) => !data || JSON.stringify(data) === JSON.stringify(h.players[i].data))) return;
+  const range = $("#history-time"), at = keep ? range.valueAsNumber : null;
+  const chosen = h.data?.events[h.selected];
+  const { since, until } = results.find(result => result.data).data;
+  const sources = h.players.map((player, i) => {
+    player.data = results[i].data || (keep && player.data) || { sessions: [], events: [], track: [] };
+    return { steam: player.steam, events: player.data.events };
+  });
+  const events = comparing ? mergeHistoryEvents(...sources) : sources[0].events;
+  const match = chosen ? events.findIndex(e => e.t === chosen.t && e.kind === chosen.kind && e.text === chosen.text &&
+    e.who?.[0] === chosen.who?.[0]) : -1;
+  h.selected = match < 0 ? null : match;
+  h.data = { since, until, events };
+  range.min = since;
+  range.max = until;
+  range.value = at ?? since;
+  $("#history-clock").hidden = $("#history-filters").hidden = false;
+  prepareHistoryRoute(h, keep);
+  filterHistoryEvents(h, keep);
+  showHistorySelection(h);
+  setHistoryTime(range.valueAsNumber, events[h.selected]?.pos, false);
+  // Dejar que el navegador coloque la lista antes de medir y pintar los lienzos grandes.
+  if (h.pointCount > 500) requestAnimationFrame(() => {
+    if (current()) scheduleMap();
+  });
+  else scheduleMap();
 }
 
 function historyGlyph(event) {
@@ -5375,9 +5614,10 @@ function renderHistoryEvents(page = 0, keep = false) {
   $("#history-count").textContent = total > historyPageSize ? `${start + 1} a ${end} de ${total}` : total;
   const rows = h.visible.slice(start, end).map((i) => {
     const event = events[i], glyph = historyGlyph(event);
-    return `<li><button type="button" class="history-event symbol-${glyph}" data-event="${i}"${i === h.selected ? ' aria-current="true"' : ""}>
+    const owner = event.who ? ` data-player="${event.who.length === 2 ? "both" : event.who[0]}"` : "";
+    return `<li><button type="button" class="history-event symbol-${glyph}" data-event="${i}"${owner}${i === h.selected ? ' aria-current="true"' : ""}>
       ${icon(glyph)}<span>${localTime(event.t)}${event.pos ? "" : " · Sin posición"}</span>
-      <span>${esc(event.text)}</span></button>${historyLinks(event, i)}</li>`;
+      <span>${historyByline(h, event)}${esc(event.text)}</span></button>${historyLinks(event, i)}</li>`;
   });
   const pager = (n, text) => `<li><button type="button" class="button" data-page="${n}">${text}</button></li>`;
   if (page) rows.unshift(pager(page - 1, "Eventos anteriores"));
@@ -5392,7 +5632,7 @@ function showHistorySelection(h) {
   const selection = $("#history-selection"), event = h.data.events[h.selected];
   selection.hidden = !event;
   if (!event) return;
-  put(selection, icon(historyGlyph(event)) + "<span>" + esc(event.text) + (event.pos ? "" : " · Sin posición registrada") +
+  put(selection, icon(historyGlyph(event)) + "<span>" + historyByline(h, event) + esc(event.text) + (event.pos ? "" : " · Sin posición registrada") +
     '</span><button type="button" class="button" id="history-copy">' + icon("copy") + 'Copiar</button>');
 }
 function chooseHistoryEvent(i, fromMap) {
@@ -5416,9 +5656,18 @@ function chooseHistoryEvent(i, fromMap) {
     list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
   }
   $("#history-time").value = event.t;
-  setHistoryTime(event.t, event.pos);
+  setHistoryTime(event.t, event.pos, !event.pos);
   showHistorySelection(h);
-  if (event.pos) {
+  const [a, b] = h.players;
+  if (a.position && b?.position) {
+    h.fit = false;
+    const [x, z] = event.pos ?? a.position;
+    frameHistory({
+      minX: Math.min(x, a.position[0], b.position[0]), maxX: Math.max(x, a.position[0], b.position[0]),
+      minZ: Math.min(z, a.position[1], b.position[1]), maxZ: Math.max(z, a.position[1], b.position[1]),
+    }, 4);
+    scheduleMap();
+  } else if (event.pos) {
     h.fit = false;
     [camera.x, camera.z] = event.pos;
     camera.zoom = Math.max(4, camera.zoom);
@@ -5427,7 +5676,7 @@ function chooseHistoryEvent(i, fromMap) {
   if (mobileScreen.matches && !fromMap) $("#history-clock").scrollIntoView({ block: "end" });
 }
 function setHistoryTime(t, position, follow = true) {
-  const h = playerHistory, track = h.data.track;
+  const h = playerHistory;
   const moment = $("#history-moment"), label = eventDate(t);
   if (!moment.firstElementChild) put(moment, localTime(t));
   else {
@@ -5438,6 +5687,22 @@ function setHistoryTime(t, position, follow = true) {
     time.lastElementChild.firstChild.data = label.split(" ")[1];
   }
   historySteps(h, t);
+  h.time = t;
+  const coords = $("#history-position");
+  const event = h.data.events[h.selected];
+  const owner = event?.who?.[0] ?? h.players[0].steam;
+  const text = h.players.map(p => {
+    const where = historyPosition(p, t, p.steam === owner ? position : event?.killerPos);
+    return p.letter ? p.letter + " · " + where.replace("\n", " · ") : where;
+  }).join("\n");
+  if (!coords.firstChild) coords.append(document.createTextNode(""));
+  coords.firstChild.data = text;
+  $("#history-time").setAttribute("aria-valuetext", label + " · " + text);
+  h.route?.highlight();
+  if (h.view) moveHistoryCursor(h.view, follow);
+}
+function historyPosition(player, t, position) {
+  const { track, sessions } = player.data;
   let lo = 0, hi = track.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -5445,38 +5710,48 @@ function setHistoryTime(t, position, follow = true) {
     else hi = mid;
   }
   let a = track[lo - 1];
-  const b = track[lo], began = h.data.sessions.find((s) => s.start <= t)?.start;
-  // La primera muestra llega unos segundos después de conectarse.
-  if (b && b[0] - t <= 30 && (!a || a[0] < began)) a = b;
-  h.trackIndex = lo - 1;
-  h.time = t;
-  h.route?.highlight();
-  const gap = !position && a && t > a[0] && (!b || h.breaks[lo]);
+  const b = track[lo], session = sessions.find(s => s.start <= t);
+  // La primera muestra llega unos segundos después de conectarse. No adelantar otra sesión.
+  const started = !player.letter || (session && (session.end == null || b?.[0] <= session.end));
+  if (started && b && b[0] - t <= 30 && (!a || a[0] < session?.start)) a = b;
+  player.trackIndex = lo - 1;
+  const gap = !position && a && t > a[0] && (!b || player.breaks[lo]);
   if (!position && a) {
     const to = gap || !b ? a : b, f = to === a ? 0 : (t - a[0]) / (b[0] - a[0]);
     position = [a[1] + f * (to[1] - a[1]), a[2] + f * (to[2] - a[2])];
   }
-  h.position = position;
-  const coords = $("#history-position");
-  if (!coords.firstChild) coords.append(document.createTextNode(""));
-  coords.firstChild.data = !position ? "Sin posición" : (gap ? `Última conocida hace ${age(t - a[0])}\n` : "") + historyCoords(position);
-  $("#history-time").setAttribute("aria-valuetext", label + " · " + coords.firstChild.data);
-  $("#history-cursor").classList.toggle("is-gap", !!gap);
-  if (h.view) moveHistoryCursor(h.view, follow);
+  player.position = position;
+  player.cursor.classList.toggle("is-gap", !!gap);
+  return !position ? "Sin posición" : (gap ? `Última conocida hace ${age(t - a[0])}\n` : "") + historyCoords(position);
 }
 function moveHistoryCursor(view, follow = false) {
-  const cursor = $("#history-cursor"), position = playerHistory.position;
-  if (cursor.hidden !== !position) cursor.hidden = !position;
-  if (!position) return;
-  const p = project(view, ...position);
-  if (follow && (p.x < 12 || p.x > view.w - 12 || p.y < 12 || p.y > view.h - 12)) {
-    [camera.x, camera.z] = position;
+  const { players } = playerHistory;
+  let nearest, distance = Infinity, visible = false;
+  const [first, second] = players;
+  // En posiciones casi iguales se separan las letras, sin desplazar los puntos del mapa.
+  const paired = first.position && second?.position && Math.hypot(first.position[0] - second.position[0], first.position[1] - second.position[1]) * view.scale < 28;
+  for (const { cursor, position } of players) {
+    if (second) cursor.classList.toggle("paired", !!paired);
+    if (cursor.hidden !== !position) cursor.hidden = !position;
+    if (!position) continue;
+    const p = project(view, ...position);
+    if (follow && !visible) {
+      const margin = second ? 0 : 12;
+      visible = p.x >= margin && p.x <= view.w - margin && p.y >= margin && p.y <= view.h - margin;
+      const d = (p.x - view.w / 2) ** 2 + (p.y - view.h / 2) ** 2;
+      if (d < distance) {
+        nearest = position;
+        distance = d;
+      }
+    }
+    cursor.style.transform = `translate3d(${p.x}px,${p.y}px,0)`;
+  }
+  if (!visible && nearest) {
+    [camera.x, camera.z] = nearest;
     scheduleMap();
   }
-  cursor.style.transform = `translate3d(${p.x}px,${p.y}px,0)`;
 }
 function prepareHistoryRoute(h, keep) {
-  const { track, events, sessions } = h.data;
   let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
   function include(x, z) {
     minX = Math.min(minX, x);
@@ -5484,52 +5759,59 @@ function prepareHistoryRoute(h, keep) {
     maxX = Math.max(maxX, x);
     maxZ = Math.max(maxZ, z);
   }
-  h.breaks = new Uint8Array(track.length);
-  h.segments = [];
-  const deaths = events.filter(e => e.category === "death" && e.role === "self");
-  let death = 0;
-  let session = sessions.length - 1;
-  for (let i = 0; i < track.length; i++) {
-    const [t, x, z] = track[i];
-    include(x, z);
-    const previous = session;
-    while (session > 0 && sessions[session - 1].start <= t) session--;
-    const last = track[i - 1], dt = i ? t - last[0] : 0;
-    while (i && death < deaths.length && deaths[death].t < last[0]) death++;
-    // Una muestra a la hora exacta de la muerte todavía corresponde a la posición anterior.
-    if (!i || previous !== session || dt > 600 || deaths[death]?.t < t ||
-        (x - last[1]) ** 2 + (z - last[2]) ** 2 > (100 * dt) ** 2) {
-      h.breaks[i] = 1;
-      h.segments.push({ start: i, session });
+  h.pointCount = 0;
+  for (const player of h.players) {
+    const { track, events, sessions } = player.data;
+    h.pointCount += track.length;
+    player.breaks = new Uint8Array(track.length);
+    player.segments = [];
+    const deaths = events.filter(e => e.category === "death" && e.role === "self");
+    let death = 0;
+    let session = sessions.length - 1;
+    for (let i = 0; i < track.length; i++) {
+      const [t, x, z] = track[i];
+      include(x, z);
+      const previous = session;
+      while (session > 0 && sessions[session - 1].start <= t) session--;
+      const last = track[i - 1], dt = i ? t - last[0] : 0;
+      while (i && death < deaths.length && deaths[death].t < last[0]) death++;
+      // Una muestra a la hora exacta de la muerte todavía corresponde a la posición anterior.
+      if (!i || previous !== session || dt > 600 || deaths[death]?.t < t ||
+          (x - last[1]) ** 2 + (z - last[2]) ** 2 > (100 * dt) ** 2) {
+        player.breaks[i] = 1;
+        player.segments.push({ start: i, session });
+      }
+      player.segments.at(-1).end = i;
     }
-    h.segments.at(-1).end = i;
   }
-  for (const e of events) if (e.important && e.pos) include(...e.pos);
+  for (const e of h.data.events) if (e.important && e.pos) include(...e.pos);
   h.bounds = minX === Infinity ? null : { minX, minZ, maxX, maxZ };
   h.fit = !keep;
   h.route = h.buttons = null;
   $("#history-active").hidden = true;
-  $("#history-route").hidden = $("#history-key").hidden = !track.length;
+  $("#history-route").hidden = $("#history-key").hidden = !h.pointCount;
   $("#history-marks").hidden = false;
 }
 function fitHistory() {
   const h = playerHistory;
   if (!mapReady() || !h?.bounds) return fitMap();
-  const { minX, minZ, maxX, maxZ } = h.bounds;
+  frameHistory(h.bounds, h.pointCount > 1 ? 32 : 6);
+}
+function frameHistory({ minX, minZ, maxX, maxZ }, maxZoom) {
   const { w, h: height, scale } = mapView();
   // En horizontal se reserva más espacio por encima del punto para el icono y su contador.
   const short = height < 240;
   const target = Math.min((w - 112) / Math.max(1, maxX - minX), (height - (short ? 76 : 96)) / Math.max(1, maxZ - minZ));
-  camera.zoom = clamp(camera.zoom * target / scale, 1, h.data.track.length > 1 ? 32 : 6);
+  camera.zoom = clamp(camera.zoom * target / scale, 1, maxZoom);
   camera.x = (minX + maxX) / 2;
   camera.z = (minZ + maxZ) / 2;
   if (short) camera.z = clamp(camera.z + 12 / mapView().scale, 0, camera.size);
 }
 function drawHistoryRoute(h, view, dpi) {
-  const canvas = $("#history-route"), active = $("#history-active"), track = h.data.track;
-  if (!track.length) return;
+  const canvas = $("#history-route"), active = $("#history-active");
+  if (!h.pointCount) return;
   // En recorridos largos dejamos margen para desplazar el lienzo sin trazar miles de puntos por fotograma.
-  const pad = track.length > 1500 ? 180 : 0;
+  const pad = h.pointCount > 1500 ? 180 : 0;
   if (pad) dpi = 1;
   const old = h.route;
   if (old && old.scale === view.scale && old.w === view.w && old.h === view.h && old.dpi === dpi &&
@@ -5552,8 +5834,7 @@ function drawHistoryRoute(h, view, dpi) {
   }
   const ctx = prepare(canvas), foreground = prepare(active);
   active.hidden = false;
-  const point = i => project(view, track[i][1], track[i][2]);
-  const many = h.segments.length > 12, route = h.route;
+  const route = h.route;
   const colors = ["#6ae7ff", "#ffcb6b", "#d4b8ff", "#86f5b2"];
   function stroke(layer, ink, width, core) {
     // El contorno oscuro y el centro claro siguen siendo legibles sobre una imagen de terreno.
@@ -5564,8 +5845,10 @@ function drawHistoryRoute(h, view, dpi) {
     layer.strokeStyle = ink;
     layer.stroke();
   }
-  function drawSegment(layer, { start, end, session }, past) {
-    const ink = colors[session % colors.length];
+  function drawSegment(layer, player, { start, end, session }, past) {
+    const track = player.data.track, many = player.segments.length > 12;
+    const point = i => project(view, track[i][1], track[i][2]);
+    const ink = player.letter ? colors[player.letter === "A" ? 0 : 1] : colors[session % colors.length];
     const first = point(start);
     let a = first, distance = 0;
     const arrows = [];
@@ -5582,7 +5865,7 @@ function drawHistoryRoute(h, view, dpi) {
       }
       a = b;
     }
-    if (past && end === h.trackIndex && !h.breaks[end + 1] && track[end + 1]) {
+    if (past && end === player.trackIndex && !player.breaks[end + 1] && track[end + 1]) {
       const b = point(end + 1), f = (h.time - track[end][0]) / (track[end + 1][0] - track[end][0]);
       layer.lineTo(a.x + f * (b.x - a.x), a.y + f * (b.y - a.y));
     }
@@ -5627,35 +5910,92 @@ function drawHistoryRoute(h, view, dpi) {
       layer.stroke();
     }
   }
-  let segment = 0;
+  const lines = h.players.map(player => ({ player, segment: 0, drawn: -1 }));
+  // Una celda por letra evita comparar cada inicio con todos los anteriores en «Todas».
+  const labels = [], occupied = new Set();
+  if (h.players.length === 2) {
+    for (const i of h.marks) {
+      const e = h.data.events[i], p = project(view, ...e.pos);
+      const above = e.kind === "connected" || e.t === h.data.since || i === h.selected;
+      const y = p.y - (above ? 27 : 0);
+      if (p.x < -pad - 37 || p.x > view.w + pad + 37 || y < -pad - 23 || y > view.h + pad + 23) continue;
+      for (let col = Math.ceil((p.x - 37) / 20); col <= (p.x + 37) / 20; col++) {
+        for (let row = Math.ceil((y - 23) / 20); row <= (y + 23) / 20; row++) occupied.add(col + "," + row);
+      }
+    }
+  }
+  function labelStart(player, { start, end }) {
+    const { track } = player.data;
+    const [, x, z] = track[start], p = project(view, x, z);
+    if (p.x < -pad || p.x > view.w + pad || p.y < -pad || p.y > view.h + pad) return;
+    const side = start < end && track[start + 1][1] < x ? 1 : -1;
+    for (const [dx, dy] of [[side, 1], [side, 0], [-side, 1], [-side, 0], [side, -1], [-side, -1]]) {
+      const col = Math.round(p.x / 20) + dx, row = Math.round(p.y / 20) + dy;
+      const left = col * 20, top = row * 20;
+      if (left < 10 - pad || left > view.w + pad - 10 || top < 10 - pad || top > view.h + pad - 10) continue;
+      const key = col + "," + row;
+      if (occupied.has(key)) continue;
+      occupied.add(key);
+      labels.push({ left, top, letter: player.letter });
+      break;
+    }
+  }
   function drawBatch() {
     if (route !== h.route) return;
-    const limit = h.segments[segment].start + 1500;
-    while (segment < h.segments.length && h.segments[segment].start < limit) drawSegment(ctx, h.segments[segment++], false);
-    if (segment < h.segments.length) requestAnimationFrame(drawBatch);
+    let more = false;
+    for (const line of lines) {
+      const { player } = line, { segments } = player;
+      if (line.segment === segments.length) continue;
+      const limit = segments[line.segment].start + 1500 / lines.length;
+      while (line.segment < segments.length && segments[line.segment].start < limit) {
+        const part = segments[line.segment++];
+        drawSegment(ctx, player, part, false);
+        if (player.letter) labelStart(player, part);
+      }
+      if (line.segment < segments.length) more = true;
+    }
+    if (more) requestAnimationFrame(drawBatch);
+    else if (labels.length) {
+      // Una etiqueta nunca debe parecer un corte en el recorrido.
+      ctx.globalCompositeOperation = "destination-over";
+      ctx.font = "bold 13px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const { left, top, letter } of labels) {
+        ctx.fillStyle = colors[letter === "A" ? 0 : 1];
+        ctx.fillText(letter, left, top);
+        ctx.fillStyle = "#071421";
+        ctx.fillRect(left - 9, top - 9, 18, 18);
+      }
+    }
   }
   // Avanzar sólo añade el trozo nuevo. Al retroceder se recompone la capa superior por lotes.
-  let drawn = -1, lastTime = -Infinity, pending = false;
+  let lastTime = -Infinity, pending = false;
   route.highlight = () => {
     if (!h.exploring || pending || route !== h.route) return;
     if (lastTime > h.time) {
       foreground.clearRect(-pad, -pad, w, height);
-      drawn = -1;
+      for (const line of lines) line.drawn = -1;
     }
     lastTime = h.time;
-    const limit = Math.min(h.trackIndex, drawn + 1500);
-    for (const part of h.segments) {
-      if (part.start > limit) break;
-      if (part.end < drawn || part.start === part.end) continue;
-      drawSegment(foreground, { start: Math.max(part.start, drawn), end: Math.min(part.end, limit), session: part.session }, true);
+    let more = false;
+    for (const line of lines) {
+      const { player, drawn } = line;
+      const limit = Math.min(player.trackIndex, drawn + 1500 / lines.length);
+      for (const part of player.segments) {
+        if (part.start > limit) break;
+        if (part.end < drawn || part.start === part.end) continue;
+        drawSegment(foreground, player, { start: Math.max(part.start, drawn), end: Math.min(part.end, limit), session: part.session }, true);
+      }
+      line.drawn = limit;
+      if (limit < player.trackIndex) more = true;
     }
-    drawn = limit;
-    if (drawn < h.trackIndex) {
+    if (more) {
       pending = true;
       requestAnimationFrame(() => { pending = false; route.highlight(); });
     }
   };
-  if (track.length > 500) requestAnimationFrame(drawBatch);
+  if (h.pointCount > 500) requestAnimationFrame(drawBatch);
   else drawBatch();
   route.highlight();
 }
@@ -5664,10 +6004,12 @@ function labelHistoryMark(h, node, i) {
   const event = h.data.events[i], glyph = historyGlyph(event), count = node.events.length;
   node.className = "history-mark symbol-" + glyph;
   node.dataset.event = i;
-  const label = eventDate(event.t) + " · " + event.text;
+  const label = eventDate(event.t) + " · " + (event.who ? historyNames(h, event) + " · " : "") + event.text;
   node.setAttribute("aria-label", label);
   node.title = label;
-  put(node, icon(glyph));
+  const owners = event.who && h.players.filter(p => node.events.some(j => h.data.events[j].who.includes(p.steam)));
+  const letters = owners ? '<span class="mark-owners">' + owners.map(historyLetter).join("") + "</span>" : "";
+  put(node, icon(glyph) + letters);
   if (event.kind === "connected" || event.t === h.data.since) node.classList.add("mark-above");
   if (h.selected === i) node.setAttribute("aria-current", "true");
   if (count > 1) {
@@ -5708,9 +6050,10 @@ function placeHistoryMarks(h, view, marks) {
     const selected = node.events.includes(h.selected);
     // Una muerte no queda tapada por lo que pasó al lado justo antes o después.
     const { events } = h.data, deaths = node.events.filter((i) => events[i].category === "death");
-    labelHistoryMark(h, node, selected ? h.selected : deaths.find((i) => events[i].role === "self") ?? deaths[0] ?? node.events[0]);
-    if (selected) {
-      const { x, y } = project(local, ...h.data.events[h.selected].pos);
+    const primary = selected ? h.selected : deaths.find(i => events[i].role === "self") ?? deaths[0] ?? node.events[0];
+    labelHistoryMark(h, node, primary);
+    if (selected || events[primary].who?.length === 2) {
+      const { x, y } = project(local, ...events[primary].pos);
       node.style.left = x + "px";
       node.style.top = y + "px";
     }
@@ -5745,8 +6088,20 @@ function drawHistory(view, dpi) {
     const e = events[i];
     if (!e.important) continue;
     const x = (width - 2 * dpi) * (e.t - since) / (until - since || 1);
-    ctx.fillStyle = e.category === "death" ? "#ec6476" : "#329cc7";
-    ctx.fillRect(x, 0, 2 * dpi, ticks.height);
+    if (e.who) {
+      const half = Math.floor(ticks.height / 2);
+      if (e.who.includes(h.players[0].steam)) {
+        ctx.fillStyle = "#6ae7ff";
+        ctx.fillRect(x, 0, 2 * dpi, half);
+      }
+      if (e.who.includes(h.players[1].steam)) {
+        ctx.fillStyle = "#ffcb6b";
+        ctx.fillRect(x, half, 2 * dpi, ticks.height - half);
+      }
+    } else {
+      ctx.fillStyle = e.category === "death" ? "#ec6476" : "#329cc7";
+      ctx.fillRect(x, 0, 2 * dpi, ticks.height);
+    }
   }
 }
 function setupPlayerHistory() {
@@ -5758,6 +6113,7 @@ function setupPlayerHistory() {
     if (event.defaultPrevented || event.key !== "Escape") return;
     if (menuMarker) closePlayerMenu(true);
     else if (playerHistory && !$("dialog[open]")) exitHistory();
+    else if (compareFirst && state.tab === "map" && !$("dialog[open]")) $("#compare-cancel").click();
     else return;
     event.preventDefault();
   });
@@ -5769,6 +6125,7 @@ function setupPlayerHistory() {
     const marker = menuMarker, { steam64, name } = marker.item;
     closePlayerMenu();
     if (action === "card") openDetail("player", steam64, marker);
+    else if (action === "compare") comparePlayer(marker.item, marker);
     else enterHistory(steam64, name, marker);
   });
   $("#detail-overview").addEventListener("click", ({ target }) => {
@@ -5781,6 +6138,27 @@ function setupPlayerHistory() {
     if ($("#incident-detail").open) $("#incident-detail").close();
     enterHistory(button.dataset.steam, name, marker);
   });
+  $("#compare-cancel").onclick = () => {
+    const marked = $('.map-compare[aria-pressed="true"]');
+    markForComparison(null, "Comparación cancelada.");
+    const target = $("#map-side-players").hidden ? $("#map-side-tab-events") : marked || $("#map-player-query");
+    target.focus({ preventScroll: true });
+  };
+  $("#history-compare").onclick = () => {
+    const [{ steam, name }] = playerHistory.players;
+    exitHistory(false);
+    switchMapSide($("#map-side-tab-players"));
+    markForComparison({ steam, name });
+    $("#map-player-query").focus({ preventScroll: true });
+    $("#compare-bar").scrollIntoView({ block: "center" });
+  };
+  $("#history-players").onclick = ({ target }) => {
+    const button = target.closest("[data-compare-remove]");
+    if (!button) return;
+    const { players, opener } = playerHistory;
+    const left = players.find(p => p.steam !== button.dataset.compareRemove);
+    enterHistory(left.steam, left.name, opener);
+  };
   $("#history-exit").onclick = () => exitHistory();
   $("#history-sessions").onclick = ({ target }) => {
     const button = target.closest("button");
@@ -5792,7 +6170,8 @@ function setupPlayerHistory() {
     if (!target.closest("#history-retry")) return;
     const h = playerHistory;
     $("#history-exit").focus({ preventScroll: true });
-    loadHistory(h.sessions.length ? h.key : undefined, !!h.data);
+    if (h.retryDiscovery) loadHistory();
+    else loadHistory(h.sessions.length ? h.key : undefined, !!h.data);
   };
   $("#history-filter").onchange = () => {
     const h = playerHistory;
@@ -5806,9 +6185,10 @@ function setupPlayerHistory() {
   $("#history-selection").onclick = ({ target }) => {
     if (!target.closest("#history-copy")) return;
     const h = playerHistory, event = h.data.events[h.selected];
-    const parts = [eventDate(event.t), $("#history-name").textContent, event.text];
+    const owners = historyOwners(h, event);
+    const parts = [eventDate(event.t), owners.length === 2 ? historyNames(h, event) : owners[0].name, event.text];
     if (event.pos) parts.push(historyCoords(event.pos));
-    copyEventText(parts.join(" · ").replace(/[\r\n]+/g, " "));
+    copyText(parts.join(" · ").replace(/[\r\n]+/g, " "));
   };
   $("#history-events").onclick = ({ target }) => {
     const button = target.closest("button");
@@ -5865,6 +6245,31 @@ function project(view, x, z) {
 function worldAt(view, x, y) {
   return { x: (x - view.left) / view.scale, z: camera.size - (y - view.top) / view.scale };
 }
+function parseMapCoordinates(value) {
+  const text = value.trim().replace(/^(?:pos\s*=\s*)?<\s*([^<>]+?)\s*>$/i, "$1");
+  const labelled = /^x\s*[:=]?\s*([^,;·\s]+)\s*[,;·]?\s*z\s*[:=]?\s*(\S+)$/i.exec(text);
+  const parts = labelled ? labelled.slice(1) : text.trim().split(/\s*[,;]\s*|\s+/);
+  if ((parts.length !== 2 && parts.length !== 3) || !parts.every((part) => /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(part))) return null;
+  const coordinates = parts.map(Number);
+  // El ADM pone la altura después de X y Z.
+  return coordinates.every(Number.isFinite) ? coordinates.slice(0, 2) : null;
+}
+function withinMap(x, z) {
+  return x >= 0 && z >= 0 && x <= camera.size && z <= camera.size;
+}
+function renderMapCoordinates(view = mapReady() && mapView()) {
+  let cursor = null;
+  if (view && mapPointer) {
+    const { x, z } = worldAt(view, mapPointer.x, mapPointer.y);
+    if (withinMap(x, z)) cursor = lastMapCoordinates = [Math.round(x), Math.round(z)];
+  }
+  const shown = view && (mapPointer ? cursor : lastMapCoordinates);
+  const text = shown ? `X ${shown[0]} · Z ${shown[1]}` : "X — · Z —";
+  const readout = $("#map-coords").firstChild;
+  if (readout.data !== text) readout.data = text;
+  $("#map-copy-coordinates").disabled = !shown;
+  return cursor;
+}
 function fitMap() {
   camera.zoom = 1;
   camera.x = camera.z = camera.size / 2;
@@ -5875,7 +6280,7 @@ function zoomMap(factor, point) {
   const view = mapView();
   const pivot = point || { x: view.w / 2, y: view.h / 2 };
   placeMap(view, worldAt(view, pivot.x, pivot.y), pivot, camera.zoom * factor);
-  if (playerHistory) $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
+  $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
 }
 function placeMap(view, anchor, pivot, zoom) {
   const next = clamp(zoom, 1, 32);
@@ -5904,8 +6309,13 @@ function renderImageStatus() {
     "Para añadir el fondo, configura [map].image en panel.toml o abre el panel con el cliente portable y DayZ instalado." : "";
   notice($("#map-image-note"), note);
 }
-async function readBitmap(path) {
-  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default", signal: AbortSignal.timeout(45000) });
+async function readBitmap(path, signal) {
+  const timeout = AbortSignal.timeout(45000);
+  const response = await fetch(path, {
+    credentials: "same-origin", mode: "same-origin",
+    cache: path.startsWith("/__client/") ? "no-store" : "default",
+    signal: signal ? anySignal(signal, timeout) : timeout,
+  });
   if (server !== panelBoard && path === serverPath("map/image")) {
     if (response.status === 401) expiredSession();
     if (response.status === 403) toast(permissionMessage("Imagen del mapa."), true);
@@ -5965,7 +6375,7 @@ async function prepareImage(configured, retryMissing) {
   if (portableWorld()) await portableImage(version);
   else if (version === background.version) imagePhase("missing");
 }
-function drawGrid(ctx, view) {
+function drawGrid(ctx, view, overlays) {
   const { w, h, left, top, scale } = view;
   const size = camera.size, side = size * scale;
   const colors = getComputedStyle($("#map-stage"));
@@ -5974,6 +6384,7 @@ function drawGrid(ctx, view) {
   ctx.fillStyle = gridBackgroundColor;
   ctx.fillRect(left, top, side, side);
   if (background.bitmap) ctx.drawImage(background.bitmap, left, top, side, side);
+  for (const { bitmap } of overlays) ctx.drawImage(bitmap, left, top, side, side);
   ctx.strokeStyle = colors.borderTopColor;
   ctx.lineWidth = 1;
   ctx.strokeRect(left, top, side, side);
@@ -6065,6 +6476,73 @@ function mapMessage() {
   if (!mapError) return "";
   return state.map ? staleMessage(mapAt, "las posiciones") : "No se pudo cargar el mapa. " + mapError.message;
 }
+function clearLootTier(layer) {
+  layer.controller?.abort();
+  layer.controller = null;
+  layer.bitmap?.close();
+  layer.bitmap = null;
+}
+function syncLootTierSelectAll() {
+  const control = $("#loot-tier-select-all");
+  const inputs = $$("#loot-tier-layers input[data-loot-tier]");
+  const active = inputs.filter((input) => input.checked).length;
+  control.checked = inputs.length > 0 && active === inputs.length;
+  control.indeterminate = active > 0 && active < inputs.length;
+  control.disabled = inputs.length === 0;
+}
+function syncLootTierLayers(data) {
+  const catalog = data?.loot_tiers;
+  const mismatch = catalog && catalog.world_size !== data.world_size;
+  const tiers = mismatch ? [] : catalog?.tiers || [];
+  const key = JSON.stringify([server?.id || "", data?.world_size, tiers]);
+  if (lootTierCatalog !== key) {
+    lootTierCatalog = key;
+    for (const layer of lootTierLayers.values()) clearLootTier(layer);
+    lootTierLayers.clear();
+    for (const tier of tiers) {
+      lootTierLayers.set(tier.id, { label: tier.label, bitmap: null, controller: null });
+    }
+    put($("#loot-tier-layers"), tiers.map(({ id, label }) =>
+      `<label class="layer"><input type="checkbox" data-loot-tier="${esc(id)}" data-focus="loot-tier:${esc(id)}" aria-controls="map-stage"><span>${esc(label)}</span><i class="loot-tier-swatch" aria-hidden="true"></i></label>`).join(""));
+    for (const input of $$("#loot-tier-layers input[data-loot-tier]")) input.checked = false;
+    $$("#loot-tier-layers .loot-tier-swatch").forEach((swatch, index) => {
+      swatch.style.backgroundColor = tiers[index].color;
+    });
+    syncLootTierSelectAll();
+  }
+  $("#loot-tier-controls").hidden = !catalog;
+  $("#loot-tier-select-all").closest("label").hidden = Boolean(mismatch);
+  notice($("#loot-tier-note"), mismatch ? "Las capas de botín tienen un tamaño distinto al del mundo." : "");
+}
+async function toggleLootTier(input) {
+  const layer = lootTierLayers.get(input.dataset.lootTier);
+  if (!layer) return;
+  clearLootTier(layer);
+  scheduleMap();
+  if (!input.checked) return;
+
+  const controller = new AbortController();
+  layer.controller = controller;
+  try {
+    const path = serverPath("map/loot-tiers/" + encodeURIComponent(input.dataset.lootTier));
+    const { bitmap, status } = await readBitmap(path, controller.signal);
+    if (controller.signal.aborted) { bitmap?.close(); return; }
+    if (!bitmap) {
+      if (status === 401) expiredSession();
+      throw new Error("No se pudo leer la imagen.");
+    }
+    layer.bitmap = bitmap;
+    scheduleMap();
+  } catch {
+    if (!controller.signal.aborted) {
+      input.checked = false;
+      syncLootTierSelectAll();
+      toast("No se pudo cargar la capa de botín " + layer.label + ".", true);
+    }
+  } finally {
+    if (layer.controller === controller) layer.controller = null;
+  }
+}
 function updateMap(data, error, retryImage) {
   const recovering = !!mapError;
   mapError = error;
@@ -6096,7 +6574,7 @@ function updateMap(data, error, retryImage) {
       if (playerHistory?.data) playerHistory.fit = true;
     }
     if (pendingEventPin && state.tab === "map") {
-      locateEvent(pendingEventPin);
+      locateMapPoint(pendingEventPin);
       pendingEventPin = null;
     }
     if (mapGroup?.pending && state.tab === "map" && !playerHistory) fitMapGroup();
@@ -6108,6 +6586,7 @@ function updateMap(data, error, retryImage) {
   }
   renderImageStatus();
   renderTierLayers();
+  syncLootTierLayers(data);
   syncTrackedPin();
   renderMapPlayers();
   renderDetail();
@@ -6177,27 +6656,32 @@ function drawMap() {
   ctx.setTransform(dpi, 0, 0, dpi, 0, 0);
   ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
   let enabled = 0;
+  // En la historia no se pintan: sus controles están escondidos y taparían el recorrido.
+  const overlays = playerHistory ? [] : [...lootTierLayers.values()].filter((layer) => layer.bitmap);
   const pin = $("#event-pin");
   const hidePin = !eventPin || !state.map || !!playerHistory;
   if (pin.hidden !== hidePin) pin.hidden = hidePin;
   const ready = mapReady();
+  let view = null;
   if (ready) {
     if (playerHistory?.fit) {
       playerHistory.fit = false;
       fitHistory();
     }
-    const view = mapView();
-    drawGrid(ctx, view);
+    view = mapView();
+    drawGrid(ctx, view, overlays);
     if (playerHistory) drawHistory(view, dpi);
     else enabled = drawMapOverlays(view);
   } else displayTip();
-  const status = mapMessage() || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : playerHistory ? "" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  const status = mapMessage() || (!pin.hidden || overlays.length ? "" : !state.map ? "Cargando posiciones…" : playerHistory ? "" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !ready || camera.zoom <= 1;
   $("#zoom-in").disabled = !ready || camera.zoom >= 32;
   $("#fit-map").disabled = !ready;
+  $("#map-coordinate-input").disabled = $("#map-coordinate-go").disabled = !state.map;
   $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
+  renderMapCoordinates(view);
 }
 function stagePoint(event) {
   const bounds = $("#map-stage").getBoundingClientRect();
@@ -6246,7 +6730,9 @@ function setupMapGestures(stage) {
   stage.addEventListener("pointerdown", (event) => {
     if (!mapReady() || event.button !== 0 || pointers.size >= 2) return;
     stage.setPointerCapture(event.pointerId);
-    pointers.set(event.pointerId, stagePoint(event));
+    mapPointer = stagePoint(event);
+    renderMapCoordinates();
+    pointers.set(event.pointerId, mapPointer);
     if (pointers.size === 1) {
       moved = false;
       tapTarget = event.target.closest("button");
@@ -6267,9 +6753,8 @@ function setupMapGestures(stage) {
     if (!mapReady()) return;
     const pt = stagePoint(event);
     if (pointers.has(event.pointerId)) move(event.pointerId, pt);
-    const at = worldAt(mapView(), pt.x, pt.y);
-    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
-    $("#map-coords").firstChild.data = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
+    mapPointer = pt;
+    renderMapCoordinates();
   });
   function release(event) {
     if (!pointers.has(event.pointerId)) return;
@@ -6298,12 +6783,28 @@ function setupMapGestures(stage) {
 function setupMap() {
   const stage = $("#map-stage");
   setupPlayerHistory();
+  const coordinates = $("#map-coordinate-input");
   setupServerEvents();
   setupMapPlayers();
   new ResizeObserver(scheduleMap).observe(stage);
   $("#zoom-in").addEventListener("click", () => zoomMap(1.5));
   $("#zoom-out").addEventListener("click", () => zoomMap(1 / 1.5));
   $("#fit-map").addEventListener("click", () => { if (playerHistory) fitHistory(); else fitMap(); scheduleMap(); });
+  coordinates.addEventListener("input", () => coordinates.setCustomValidity(""));
+  $("#map-coordinate-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.map) return;
+    const position = parseMapCoordinates(coordinates.value);
+    if (!position) return invalid(coordinates, "Introduce X y Z. Por ejemplo, 1234, 5678.");
+    if (!withinMap(...position)) return invalid(coordinates, `X y Z deben estar entre 0 y ${camera.size} m en este mapa.`);
+    lastMapCoordinates = position.map(Math.round);
+    locateMapPoint({ entry: { pos: position }, label: "Coordenadas" });
+    stage.focus({ preventScroll: true });
+  });
+  $("#event-dismiss").onclick = () => { clearEventPin(); stage.focus(); };
+  $("#map-copy-coordinates").addEventListener("click", () => {
+    if (lastMapCoordinates) copyText(lastMapCoordinates.join(", "));
+  });
   $("#map-layers").addEventListener("change", (event) => {
     const input = event.target;
     if (input.dataset.layer) layers[input.dataset.layer] = input.checked;
@@ -6314,16 +6815,40 @@ function setupMap() {
     renderTierLayers();
     scheduleMap();
   });
+  $("#loot-tier-layers").addEventListener("change", (event) => {
+    syncLootTierSelectAll();
+    void toggleLootTier(event.target);
+  });
+  $("#loot-tier-select-all").addEventListener("change", (event) => {
+    const checked = event.target.checked;
+    const inputs = $$("#loot-tier-layers input[data-loot-tier]");
+    for (const input of inputs) {
+      if (input.checked !== checked) {
+        input.checked = checked;
+        void toggleLootTier(input);
+      }
+    }
+    syncLootTierSelectAll();
+  });
   stage.addEventListener("wheel", (event) => {
     if (!mapReady() || !event.deltaY) return;
     event.preventDefault();
     zoomMap(event.deltaY < 0 ? 1.2 : 1 / 1.2, stagePoint(event));
   }, { passive: false });
   setupMapGestures(stage);
-  stage.addEventListener("pointerleave", () => { $("#map-coords").textContent = "X — · Z —"; });
+  stage.addEventListener("pointerleave", () => { mapPointer = null; renderMapCoordinates(); });
   stage.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && activeTip) { activeTip = null; displayTip(); return; }
     if (!mapReady() || event.target !== stage) return;
+    if (event.ctrlKey || event.metaKey) {
+      if (event.key.toLowerCase() !== "c" || event.altKey || event.shiftKey || event.repeat || !document.getSelection()?.isCollapsed) return;
+      const position = renderMapCoordinates();
+      if (position) {
+        event.preventDefault();
+        copyText(position.join(", "));
+      }
+      return;
+    }
     const step = 60 / mapView().scale;
     switch (event.key) {
       case "+": case "=": zoomMap(1.5); break;
@@ -7394,6 +7919,7 @@ async function loadGameClock(force) {
 const cfPolling = { lists: {}, ranking: {} };
 let currentRanking, killRanking, ownName;
 function resetServerViews() {
+  if (compareFirst) markForComparison(null);
   closePlayerMenu();
   exitHistory(false);
   taskBoard.reset();
@@ -8484,7 +9010,7 @@ function setup() {
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
   const groupQuery = $("#group-query");
   function filterGroups() {
-    renderGroups();
+    renderGroupRows();
     const log = $("#groups-history").groupLog;
     if (log) renderGroupEvents(log);
   }
@@ -8493,6 +9019,13 @@ function setup() {
     if (event.key !== "Escape" || !groupQuery.value) return;
     event.preventDefault();
     groupQuery.value = "";
+    filterGroups();
+  });
+  $("#groups-tier").addEventListener("change", renderGroups);
+  $("#groups-clear").addEventListener("click", () => {
+    groupQuery.value = $("#groups-tier").value = "";
+    groupQuery.focus();
+    renderGroups();
     filterGroups();
   });
   for (const node of $$(".group-log")) {

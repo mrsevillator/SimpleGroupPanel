@@ -15,6 +15,8 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import loottiers
+
 try:  # Python >= 3.11
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
@@ -250,6 +252,7 @@ class MapConfig:
     world_size_set: bool = False
     # Imagen del mapa (PNG/JPG/WebP) que cubre el mundo entero; None = solo rejilla.
     image: Path | None = None
+    loot_tiers: loottiers.LootTiers | None = None
 
 
 @dataclass
@@ -704,6 +707,16 @@ def _resolve(value: Any, where: str, base: Path, default: str | None = None) -> 
     return path.resolve()
 
 
+def load_loot_tiers(value: Any, where: str, base: Path) -> loottiers.LootTiers | None:
+    manifest = _resolve(value, where, base)
+    if manifest is None:
+        return None
+    try:
+        return loottiers.load(manifest)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"{where}: {manifest}: {exc}") from exc
+
+
 def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
     """Carga `panel.toml`. No valida (ver `Config.validate`)."""
     env_map: Mapping[str, str] = os.environ if env is None else env
@@ -796,6 +809,7 @@ def load_config(path: str | Path, env: dict[str, str] | None = None) -> Config:
         world_size=_as_int(map_section.get("world_size"), "map.world_size", 15360),
         world_size_set=map_section.get("world_size") is not None,
         image=_resolve(map_section.get("image"), "map.image", base),
+        loot_tiers=load_loot_tiers(map_section.get("loot_tiers"), "map.loot_tiers", base),
     )
     cfg.incidents = IncidentsConfig(
         build_blocked_per_day=_as_int(

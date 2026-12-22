@@ -152,7 +152,7 @@ def write_outbox(profile: Path, order_id: str, code: str = "not_found") -> Path:
 class Route:
     name: str
     method: str
-    path: str  # plantilla con {steam64}, {guid}, {group_id}, {incident_id}, {order_id}
+    path: str  # plantilla con {steam64}, {guid}, {group_id}, {incident_id}, {order_id}, {tier_id}
     perm: str | None  # None = política `self`
     payload: dict[str, Any] = field(default_factory=dict)
 
@@ -184,6 +184,7 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route("map", "GET", "/api/map", "map.view"),
     Route("map-image", "GET", "/api/map/image", "map.view"),
+    Route("map-loot-tier", "GET", "/api/map/loot-tiers/{tier_id}", "map.view"),
     Route("order", "GET", "/api/orders/{order_id}", "inventory.view"),
     Route(
         "inventory-snapshot",
@@ -255,6 +256,7 @@ def build_path(route: Route, cfg: Config) -> tuple[str, str | None]:
         group_id=GROUP_ID,
         incident_id=1,
         order_id=order_id or "a" * 32,
+        tier_id="tier1",
     )
     return path, order_id
 

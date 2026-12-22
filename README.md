@@ -133,7 +133,7 @@ Requiere `m_EventsEnabled = true` en la config del mod (por defecto está apagad
 
 ## Mapa
 
-El repositorio **no** incluye ninguna imagen del juego (las texturas son de Bohemia Interactive). El mapa puede llegar por dos vías:
+El repositorio **no** incluye ninguna textura del juego (son de Bohemia Interactive). La imagen del terreno puede llegar por dos vías:
 
 1. **Generada en el equipo del admin desde su DayZ.** El cliente portable sirve `GET /__client/map.png` en su proxy local: la primera vez monta el mapa desde `<DayZ>/addons/worlds_chernarusplus_data.pbo` (las 1024 teselas satélite `layers/S_<i>_<j>_lco.paa`, rejilla 32×32 de 512 px) en segundo plano y lo cachea en la carpeta de datos del cliente. Mientras se genera responde `503` con `Retry-After`; si no hay DayZ, o solo está el PBO del servidor dedicado (teselas stub de 8×8), responde `404`. La imagen nunca se pide ni se envía al servidor.
 2. **Imagen propia servida por el servidor.** El backend del panel permite configurar una imagen propia del mundo en la sección `[map]` de `panel.toml`.
@@ -145,6 +145,19 @@ La generación también está disponible por línea de comandos, en cualquier eq
 ```
 
 Decodifica el PBO y los PAA (DXT1/DXT3/DXT5, LZO1X y LZSS propios) con la biblioteca estándar y monta **solo las teselas** `S_<i>_<j>_lco` con el norte arriba, midiendo el solape en las costuras. Lee únicamente las cabeceras y el mipmap necesario de cada tesela (no carga los 281 MB del PBO en memoria). El PBO del servidor dedicado se detecta por sus teselas de 8×8 y se rechaza con un mensaje explícito. Los tests usan PBO/PAA sintéticos; las texturas reales no entran en el repo.
+
+### Zonas de botín
+
+En **Mapa → Capas y leyenda → Zonas de botín** se pintan por encima del terreno los niveles de botín de la misión (de Tier 1 a Tier 4 y las zonas especiales). El bloque solo sale si el mapa tiene un catálogo configurado:
+
+- **Chernarus:** va en `maps/chernarus-loot`, también dentro del zip del servidor. Sale de los ficheros de economía que publica Bohemia y conserva su licencia, ADPL-SA (sin uso comercial); el detalle está en su [NOTICE.md](maps/chernarus-loot/NOTICE.md).
+- **Otro mapa:** se genera desde el proyecto de CE Tool de su misión, con la carpeta `layers` al lado del XML:
+
+```powershell
+sgpanel-server.exe map-loot-tiers --project CETool/namalsk.xml --out maps/namalsk-loot
+```
+
+Desde el código fuente, `python -m sgpanel` en lugar de `sgpanel-server.exe`. Después, apunta `loot_tiers` al `loot-tiers.json` generado: en [panel.example.toml](panel.example.toml) está cómo hacerlo en el panel local, para todo un mapa en el central y para un solo servidor. Si el catálogo falta o no vale, el panel no arranca y dice por qué.
 
 ## Huella del certificado
 

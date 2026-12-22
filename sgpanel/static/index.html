@@ -291,8 +291,15 @@
 
     <section id="tab-groups" class="view" role="tabpanel" aria-labelledby="nav-groups" hidden>
       <div class="view-title"><h1>Grupos</h1></div>
-      <article class="card"><div class="card-bar"><h2><span data-icon="layers"></span>Grupos registrados <span id="groups-count" class="count" aria-live="polite">—</span></h2>
-          <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar grupo o jugador</span><input id="group-query" type="search" placeholder="Buscar grupo o jugador" autocomplete="off" aria-controls="groups-body groups-history"></label>
+      <article class="card">
+        <div class="card-bar">
+          <h2><span data-icon="layers"></span>Grupos registrados <span id="groups-count" class="count" aria-live="polite">—</span></h2>
+          <div id="groups-tools" role="search" aria-label="Grupos registrados">
+            <label class="search"><span data-icon="search"></span><span class="sr-only">Buscar grupo o jugador</span><input id="group-query" type="search" placeholder="Buscar grupo o jugador" autocomplete="off" aria-controls="groups-body groups-history"></label>
+            <label class="meta" for="groups-tier">Nivel</label>
+            <select id="groups-tier" aria-controls="groups-body"><option value="">Todos</option></select>
+            <button type="button" class="button" id="groups-clear" aria-controls="groups-body groups-history" disabled>Limpiar filtros</button>
+          </div>
         </div>
         <div class="table-wrap" role="region" aria-label="Tabla de grupos" tabindex="0"><table aria-label="Grupos registrados">
           <thead><tr><th>Grupo / Líder</th><th id="storage-column" class="num">Almacenes</th><th class="num">Miembros</th><th class="num">En línea</th><th class="num">Nivel</th><th class="num">Desplegables</th><th class="num">Parcelas</th><th class="num">Vehículos</th><th>Bandera</th></tr></thead>
@@ -309,15 +316,17 @@
 
     <section id="tab-map" class="view" role="tabpanel" aria-labelledby="nav-map" hidden>
       <div class="view-title"><h1>Mapa</h1><span id="world-size" class="meta"></span></div>
+      <div id="compare-status" class="sr-only" role="status"></div>
       <div class="map-layout">
         <article class="card map-card">
           <div class="card-bar"><h2><span data-icon="map"></span>Terreno del servidor</h2><span id="map-source" class="meta">Cargando…</span></div>
-          <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" tabindex="0">
+          <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" aria-keyshortcuts="Control+C Meta+C" tabindex="0">
             <canvas id="terrain" aria-hidden="true"></canvas>
             <canvas id="history-route" aria-hidden="true" hidden></canvas>
             <canvas id="history-active" aria-hidden="true" hidden></canvas>
             <div id="history-marks" hidden></div>
             <div id="history-cursor" aria-hidden="true" hidden></div>
+            <div id="history-cursor-b" aria-hidden="true" hidden></div>
             <div id="markers"></div>
             <div id="event-pin" aria-hidden="true" hidden><span class="pin-halo"></span><svg class="pin-mark" viewBox="0 0 24 32"><path d="M12 1C6.2 1 1.5 5.6 1.5 11.4 1.5 19.2 12 31 12 31s10.5-11.8 10.5-19.6C22.5 5.6 17.8 1 12 1Z"/><circle cx="12" cy="11.2" r="4"/></svg><span class="pin-dot"></span><span class="pin-label"></span></div>
             <span class="compass" aria-label="Norte arriba"><b>N</b><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1 18 21 10 16Z"/><path d="M10 1 2 21 10 16Z" fill="currentColor"/></svg></span>
@@ -350,15 +359,25 @@
             </div>
             <div class="map-actions">
               <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
-              <span id="map-coords" class="coords mono">X — · Z —</span>
+              <form id="map-coordinate-form">
+                <label class="sr-only" for="map-coordinate-input">Coordenadas X, Z</label>
+                <input id="map-coordinate-input" class="mono" type="text" placeholder="Ej. 1234, 5678" maxlength="80" autocomplete="off" required disabled>
+                <button id="map-coordinate-go" class="button" type="submit" aria-controls="map-stage" disabled>Ir a coordenadas</button>
+              </form>
+              <div class="map-coordinate-readout">
+                <span id="map-coords" class="coords">X — · Z —</span>
+                <button id="map-copy-coordinates" class="icon-button" type="button" aria-label="Copiar coordenadas" title="Copiar coordenadas" disabled><span data-icon="copy"></span></button>
+              </div>
             </div>
           </div>
-          <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
+          <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el mapa enfocado, usa las flechas, +, − o Inicio. <span class="map-mouse-help">Pulsa Ctrl+C (⌘C en Mac) para copiar el punto bajo el cursor.</span></p>
           <p id="history-key" class="card-note" hidden><span>○ Inicio</span><span>⚑ Final</span><span>≈ hora aproximada</span>Recorrido aproximado · Muestras cada 30 s</p>
         </article>
         <aside id="map-history" class="card" aria-labelledby="history-title" hidden>
           <div class="card-bar">
             <h2 id="history-title"><span data-icon="clock"></span>Historia de <span id="history-name"></span></h2>
+            <div id="history-players" hidden></div>
+            <button type="button" class="button" id="history-compare" hidden><span data-icon="users"></span>Comparar</button>
             <button type="button" class="button" id="history-exit"><span data-icon="close"></span>Salir</button>
           </div>
           <div id="history-status" role="status" hidden></div>
@@ -386,6 +405,10 @@
           </div>
           <div id="map-side-players" class="map-side-panel" role="tabpanel" aria-labelledby="map-side-tab-players" hidden>
             <div class="map-player-search"><label class="search"><span data-icon="search"></span><span class="sr-only">Buscar jugador o grupo en el mapa</span><input id="map-player-query" type="search" placeholder="Buscar jugador o grupo" autocomplete="off" aria-describedby="map-players-hint"></label><label class="preset"><input id="map-players-online" type="checkbox" class="sr-only" aria-controls="map-player-list"><span>Solo en línea</span></label><span id="map-players-hint" class="sr-only">Busca por jugador o grupo. Intro localiza el primer jugador de la lista; Escape vacía la búsqueda.</span></div>
+            <div id="compare-bar" hidden>
+              <div><strong></strong> Elige otro jugador para comparar</div>
+              <button type="button" class="button" id="compare-cancel">Cancelar</button>
+            </div>
             <p id="map-players-status" class="card-note" role="status">Cargando posiciones…</p>
             <ol id="map-player-list" aria-label="Jugadores con posición, en línea primero" hidden></ol>
           </div>
@@ -398,6 +421,12 @@
             <label class="layer"><input type="checkbox" data-layer="online" checked><span>En línea</span><i class="key online"></i></label>
             <label class="layer"><input type="checkbox" data-layer="offline" checked><span>Desconectados</span><i class="key offline"></i></label>
             <label class="layer"><input type="checkbox" data-layer="unknown" checked><span>Sin confirmar</span><i class="key unknown"></i></label>
+          </fieldset>
+          <fieldset id="loot-tier-controls" hidden>
+            <legend>Zonas de botín</legend>
+            <label class="layer tier-select-all"><input type="checkbox" id="loot-tier-select-all" aria-controls="loot-tier-layers"><span>Todas</span></label>
+            <div id="loot-tier-layers"></div>
+            <p id="loot-tier-note" class="meta" role="status" hidden></p>
           </fieldset>
           <p class="card-note">«En vivo» indica la posición actual del mod. En los demás casos se muestra la antigüedad del último registro. Los puntos desconectados se atenúan con el tiempo.</p>
           <p id="map-image-note" class="card-note" role="status" hidden></p>

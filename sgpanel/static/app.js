@@ -127,7 +127,7 @@ function renderServers(me = state.me) {
       <span class="server-name">${esc(s.name || s.id)}${s.id === server.id ? icon("check") : ""}</span>
       <span class="server-line">${status(s)}<span class="server-fps">${fpsTrend(s.id)}</span></span>
       <span class="server-meta"><span title="Jugadores en línea">${icon("users")}${online(s.counts?.online)}<span class="sr-only"> en línea</span></span>
-        <span class="snapshot-age" title="Última foto · ${esc(dateTime(s.last_snapshot_at))}"></span></span>
+        <span class="snapshot-age" title="Última foto · ${esc(localStamp(s.last_snapshot_at))}${serverTime(s.last_snapshot_at) ? " · hora del servidor" : ""}"></span></span>
     </button>`).join(""));
   renderServerAge();
   document.body.classList.toggle("no-snapshot", server.status === "unknown");
@@ -534,11 +534,53 @@ function dateTime(iso) {
   if (!iso) return "—";
   return iso.replace(/^(\d{4})-(\d\d)-(\d\d)T/, "$3/$2/$1 ");
 }
-function timeTag(iso, compactUTC = false) {
-  if (!iso) return "—";
-  const formatted = compactUTC ? dateTime(iso).replace(/(?:Z|\+00:00)$/, "") : dateTime(iso);
-  const parts = formatted.split(" ").map((part) => '<span class="nowrap">' + esc(part) + "</span>");
-  return '<time datetime="' + esc(iso) + '">' + parts.join(" ") + "</time>";
+function isoZone(value) {
+  const iso = typeof value === "string" && /^(\d{4}-\d\d-(\d\d))T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?([Zz]|[+-]\d\d:?\d\d)?$/.exec(value);
+  // Date.parse normaliza el 30 de febrero. Comprobamos el día antes de aplicar el desfase.
+  if (!iso || new Date(iso[1]).getUTCDate() !== Number(iso[2])) return null;
+  return iso[3] || "";
+}
+// Los agentes antiguos no indican el huso. Date.parse interpretaría su hora como local.
+function serverTime(value) { return typeof value === "string" && isoZone(value.replace(" ", "T")) === ""; }
+function timestamp(value) {
+  if (typeof value === "number") return value > 0 ? new Date(value * 1000).getTime() : NaN;
+  return isoZone(value) ? Date.parse(value) : NaN;
+}
+function localStamp(value) {
+  const ms = timestamp(value);
+  if (Number.isFinite(ms)) return eventDate(ms / 1000);
+  return serverTime(value) ? dateTime(value.replace(" ", "T")) : "—";
+}
+function utcTitle(ms) {
+  return dateTime(new Date(ms).toISOString().slice(0, 19)) + " UTC";
+}
+function fullTimeAttrs(ms) {
+  return `datetime="${new Date(ms).toISOString()}" title="${eventDate(ms / 1000)} (local) · ${utcTitle(ms)}"`;
+}
+function localTime(value, format) {
+  const ms = timestamp(value);
+  const zoned = Number.isFinite(ms);
+  if (!zoned && !serverTime(value)) return typeof value === "string" && value ? esc(value) : "—";
+  let iso = zoned ? new Date(ms).toISOString() : value.replace(" ", "T");
+  // Conservamos la precisión del agente si ya envía UTC a segundos exactos.
+  if (zoned && value === iso.replace(".000Z", "Z")) iso = value;
+  const hint = zoned ? ` title="${utcTitle(ms)}"` : "";
+  const parts = zoned && format ? [format(ms)] : (zoned ? eventDate(ms / 1000) : dateTime(iso)).split(" ");
+  const text = parts.map((part) => '<span class="nowrap">' + esc(part) + "</span>").join(" ");
+  const note = zoned ? "" : ' <small class="server-zone">hora del servidor</small>';
+  return `<time datetime="${esc(iso)}"${hint}>${text}${note}</time>`;
+}
+function zoneLabel(date = new Date()) {
+  const offset = -date.getTimezoneOffset();
+  return "Hora local · UTC" + (offset >= 0 ? "+" : "−") + Math.floor(Math.abs(offset) / 60) +
+    (offset % 60 ? ":" + String(Math.abs(offset) % 60).padStart(2, "0") : "");
+}
+function dayBounds(day) {
+  // Dos medianoches locales pueden distar 23 o 25 horas.
+  const start = new Date(day + "T00:00:00");
+  const end = new Date(start);
+  end.setHours(24, 0, 0, 0);
+  return [start.toISOString(), end.toISOString()];
 }
 function duration(minutes) {
   if (minutes === null) return "permanente";
@@ -572,7 +614,7 @@ function onlineLabel(since) { const time = onlineFor(since); return time ? "En l
 function onlineBadge(online, since) {
   const label = online === true && onlineLabel(since);
   if (!label) return connection(online);
-  return `<span class="badge good" data-online-since="${esc(since)}" title="Conectado desde ${esc(dateTime(since).replace(/Z$/, ""))} UTC">${esc(label)}</span>`;
+  return `<span class="badge good" data-online-since="${esc(since)}" title="Conectado desde ${esc(localStamp(since))}">${esc(label)}</span>`;
 }
 // Cada sondeo retira los contadores de quienes ya no están en línea.
 function updateOnlineTimes() {
@@ -753,7 +795,7 @@ function serverBanRow(player, ban, index, checkedAt) {
   const profile = /^[0-9a-f]{24}$/.test(cftools_id) ?
     `<a class="cf-profile" href="https://app.cftools.cloud/profile/${cftools_id}" target="_blank" rel="noopener noreferrer" data-focus="${esc(key)}:profile">CFTools${icon("external")}<span class="sr-only"> de ${esc(name || steam64)} (nueva pestaña)</span></a>` : "";
   const online = onlineOf(snapshotPlayers.get(steam64) || player);
-  const inactive = cfTimestamp(ban.expires_at) <= cfTimestamp(checkedAt) ? "Expirado" : "Inactivo";
+  const inactive = timestamp(ban.expires_at) <= timestamp(checkedAt) ? "Expirado" : "Inactivo";
   return `<tr${ban.active ? "" : ' class="ban-inactive"'}><td><div class="ban-player">${playerLink(steam64, name || "Sin nombre", key)}${profile}</div></td>
     <td>${connection(online)}</td><td>${ban.active ? badge("Activo", "bad") : badge(inactive)}</td>
     <td>${esc(ban.reason || "Sin motivo indicado")}</td><td>${cfTime(ban.created_at)}</td>
@@ -864,7 +906,7 @@ function renderPlayers() {
       <td data-label="Conexión">${onlineBadge(onlineOf(p), p.online_since)}</td>
       ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
-      <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + timeTag(event.at) + "</span>" : ""}</td>
+      <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + localTime(event.at) + "</span>" : ""}</td>
       <td class="mono" data-label="Posición">${esc(position(event?.position))}</td></tr>`;
   });
   const body = $("#players-body");
@@ -953,17 +995,22 @@ function canManageIncident(item) {
   return item && item.state !== "closed" && item.source !== "agent" &&
     (!server || item.source === "central") && has("incidents.manage");
 }
-function incidentDate(iso) { return dateTime(iso).replace(/(?:Z|\+00:00)$/, " UTC"); }
 function incidentTime(item, first, cell = false) {
   if (item.source === "agent") {
-    const iso = first ? item.opened_at : item.details?.last_iso;
-    return cell ? timeTag(iso, true) : incidentDate(iso);
+    if (first) return localTime(item.opened_at);
+    const { last_iso, checked_iso, event } = item.details || {};
+    if (last_iso) return localTime(last_iso);
+    // Las reglas de estado pueden traer solo la comprobación o el arranque en la evidencia.
+    const stamp = checked_iso ?? event?.at_iso ?? event?.t;
+    if (stamp == null) return "—";
+    const source = checked_iso ? "Revisión" : "Arranque";
+    return localTime(stamp) + (cell ? '<span class="secondary">' + source + "</span>" : " · " + source);
   }
   const event = first ? item.first_event_iso : item.last_event_iso;
-  const stamp = event || (first ? item.opened_iso : item.updated_iso);
+  if (event) return localTime(event);
+  const stamp = localTime(first ? item.opened_iso : item.updated_iso);
   const fallback = first ? "Hora de apertura" : "Hora de actualización";
-  if (cell) return timeTag(stamp, true) + (!event ? '<span class="secondary">' + fallback + "</span>" : "");
-  return incidentDate(stamp) + (!event ? " · " + fallback + " (registro antiguo)" : "");
+  return stamp + (cell ? '<span class="secondary">' + fallback + "</span>" : " · " + fallback + " (registro antiguo)");
 }
 function incidentSeverity(severity) {
   if (severity === "info") return badge("Silenciosa");
@@ -1057,13 +1104,13 @@ function renderIncidentRows(incidents) {
   const silent = filter === "open" && info > 0
     ? ` · ${number.format(info)} ${info === 1 ? "silenciosa abierta" : "silenciosas abiertas"} en el servidor (fuera del aviso de cabecera)`
     : "";
-  put($("#incidents-list-note"), summary + (filter === "open" ? " · Incluye las marcadas como vistas" : "") + silent + " · Horas en UTC");
+  put($("#incidents-list-note"), summary + (filter === "open" ? " · Incluye las marcadas como vistas" : "") + silent);
 }
 function renderIncidentSources(data) {
   const { rules, ingest } = data;
   const evaluated = rules.filter((r) => r.available && !r.reason).length;
   const status = { ok: "Lectura correcta", missing: "Sin carpeta de eventos", error: "Error de lectura" }[ingest.status] || "Sin confirmar";
-  $("#incidents-evaluated").textContent = data.evaluated_iso ? "Última evaluación · " + incidentDate(data.evaluated_iso) : "Pendiente de evaluación";
+  put($("#incidents-evaluated"), data.evaluated_iso ? "Última evaluación · " + localTime(data.evaluated_iso) : "Pendiente de evaluación");
   $("#incident-sources-status").textContent = `${evaluated} de ${rules.length} reglas evaluadas · ${status}`;
   const ruleList = rules.map((r) => {
     const label = !r.available ? "No disponible" : r.reason ? "Activa · sin evaluar" : "Activa";
@@ -1073,7 +1120,7 @@ function renderIncidentSources(data) {
   put($("#incident-sources-body"), `<section><h3>Reglas de detección</h3><ul>${ruleList}</ul></section>
     <section><h3>Ingesta de eventos</h3>${badge(status, ingest.status === "ok" ? "good" : ingest.status === "error" ? "bad" : "warn")}
       ${problem ? '<p class="secondary">' + esc(problem) + "</p>" : ""}
-      ${facts([["Último evento", ingest.last_event ? incidentDate(ingest.last_event) : "Sin eventos registrados"], ["Líneas saltadas", number.format(ingest.skipped)]])}</section>`);
+      ${facts([["Último evento", ingest.last_event ?? "Sin eventos registrados", false, localTime], ["Líneas saltadas", number.format(ingest.skipped)]])}</section>`);
 }
 function incidentEvidence(item) {
   const e = item.evidence;
@@ -1081,33 +1128,33 @@ function incidentEvidence(item) {
   switch (item.rule) {
     case "panel_while_playing": {
       const health = { ok: "Disponible", missing: "Ausente", stale: "Sin actualizar", unavailable: unavailable, error: "Error" };
-      return facts([["Inicio del solape", cardDate(e.overlap?.first_iso)], ["Última coincidencia", cardDate(e.overlap?.last_iso)],
+      return facts([["Inicio del solape", e.overlap?.first_iso || unavailable, false, localTime], ["Última coincidencia", e.overlap?.last_iso || unavailable, false, localTime],
         ["Duración", e.overlap?.seconds == null ? unavailable : age(e.overlap.seconds)], ["IP", e.ips?.join(", ") || unavailable, true],
         ["Fuentes", e.sources?.join(", ").toUpperCase() || unavailable], ["RCon", health[e.health?.rcon] || e.health?.rcon || unavailable],
         ["Registro ADM", health[e.health?.adm] || e.health?.adm || unavailable],
         ...(e.playing?.length ? [["Cuentas en juego", e.playing.join(", "), false, (ids) => linkedPlayers(ids, "playing:" + item.id)]] : [])]) +
-        adminHistory("Sesiones implicadas", e.sessions, (s) => esc(s.session_id) + " · " + esc(s.ip || unavailable) + '<span class="secondary">Inicio · ' + esc(cardDate(s.created_at)) + "</span>") +
-        adminHistory("Actividad durante el solape", e.actions, (a) => esc(auditActions[a.action] || a.action) + " · " + esc(cardDate(a.at_iso)) + '<span class="secondary">' + linkedPlayers(a.target || "—", "overlap:" + item.id + ":" + a.at_iso) + "</span>") +
+        adminHistory("Sesiones implicadas", e.sessions, (s) => esc(s.session_id) + " · " + esc(s.ip || unavailable) + '<span class="secondary">Inicio · ' + localTime(s.created_at) + "</span>") +
+        adminHistory("Actividad durante el solape", e.actions, (a) => esc(auditActions[a.action] || a.action) + " · " + localTime(a.at_iso) + '<span class="secondary">' + linkedPlayers(a.target || "—", "overlap:" + item.id + ":" + a.at_iso) + "</span>") +
         (e.actions_truncated ? '<p class="meta">Se muestran ' + esc(e.actions?.length) + " de " + esc(e.actions_total) + " acciones.</p>" : "");
     }
     case "panel_while_playing_recent":
-      fields = [["Salida del panel", cardDate(e.logout_iso)], ["Entrada al juego", cardDate(e.joined_iso)], ["Sesión", e.session_id, true]];
+      fields = [["Salida del panel", e.logout_iso, false, localTime], ["Entrada al juego", e.joined_iso, false, localTime], ["Sesión", e.session_id, true]];
       break;
     case "mod_read_only": {
       const health = e.health || {};
       fields = [["Archivo de grupos", groupStatusNames[health.status] || health.status], ["Origen", health.source],
         ["Marca de corrupción", health.corrupt_marker == null ? null : health.corrupt_marker ? "Presente" : "Ausente"],
-        ["Error de lectura", health.error], ["Arranque en solo lectura", e.event && incidentDate(e.event.at_iso || e.event.t)]];
+        ["Error de lectura", health.error], ["Arranque en solo lectura", e.event?.at_iso ?? e.event?.t, false, localTime]];
       break;
     }
     case "save_failed":
-      fields = [["Fallos registrados", e.count], ["Primer fallo", incidentDate(e.first_iso)], ["Último fallo", incidentDate(e.last_iso)],
+      fields = [["Fallos registrados", e.count], ["Primer fallo", e.first_iso, false, localTime], ["Último fallo", e.last_iso, false, localTime],
         ["Último mensaje del mod", e.last_detail || e.detail, false, linkedIds]];
       break;
     case "build_blocked_daily":
     case "drop_blocked_daily":
       fields = [["Día (UTC)", e.date], [item.rule === "build_blocked_daily" ? "Intentos de construir o desplegar bloqueados" : incidentRules.drop_blocked_daily, e.total],
-        ["Umbral diario", e.threshold], ["Último bloqueo", incidentDate(e.last_iso)]];
+        ["Umbral diario", e.threshold], ["Último bloqueo", e.last_iso, false, localTime]];
       break;
     case "stream_sniping_suspect":
     case "stream_sniping_possible": {
@@ -1131,8 +1178,8 @@ function incidentEvidence(item) {
       break;
     }
     case "flag_expiring":
-      fields = [["Caducidad", incidentDate(e.expires_iso)], ["Tiempo restante al evaluar", e.hours_left == null ? null : number.format(e.hours_left) + " h"],
-        ["Miembros del grupo", e.members], ["Miembros en línea", e.members_online], ["Comprobación", incidentDate(e.checked_iso)]];
+      fields = [["Caducidad", e.expires_iso, false, localTime], ["Tiempo restante al evaluar", e.hours_left == null ? null : number.format(e.hours_left) + " h"],
+        ["Miembros del grupo", e.members], ["Miembros en línea", e.members_online], ["Comprobación", e.checked_iso, false, localTime]];
       break;
   }
   const known = fields.filter(([, value]) => value != null && value !== "" && value !== "—");
@@ -1182,7 +1229,7 @@ function renderAudit(entries) {
     if (e.action === "session_end") detail = endReasons[detail] || detail;
     if (e.action === "login_failed" && Object.hasOwn(steamLoginFailures, detail)) detail = detail + " · " + steamLoginFailures[detail];
     const asNexo = officialAuditActions.has(e.action) && /(?:^|\s)as=nexo(?:\s|$)/.test(detail) ? " como Nexo" : "";
-    return `<tr><td class="mono">${timeTag(e.at_iso, true)}</td><td>${esc(auditActions[e.action] || e.action)}${asNexo}${scope}</td>
+    return `<tr><td class="mono">${localTime(e.at_iso)}</td><td>${esc(auditActions[e.action] || e.action)}${asNexo}${scope}</td>
       <td class="mono">${actor}<span class="secondary">${esc(provenance)}</span></td><td class="mono">${linkedPlayers(e.target || "—", "target:" + e.id)}</td><td>${badge(...result)}</td><td>${linkedPlayers(detail || "—", "audit-detail:" + e.id)}</td></tr>`;
   }).join("") || empty(6, "Sin entradas de auditoría."));
 }
@@ -1195,7 +1242,7 @@ function masterBanRow(ban) {
   const steam = validSteam(steam64);
   const player = steam ? playerLink(steam64, name, key) : /^[0-9a-f]{24}$/.test(cftools_id) ?
     `<a class="row-link" href="https://app.cftools.cloud/profile/${cftools_id}" target="_blank" rel="noopener noreferrer" data-focus="${esc(key)}">${esc(name)}${icon("external")}<span class="sr-only"> (CFTools, nueva pestaña)</span></a>` : esc(name);
-  const minutes = Math.ceil((cfTimestamp(expires_at) - Date.now()) / 60000);
+  const minutes = Math.ceil((timestamp(expires_at) - Date.now()) / 60000);
   const remaining = !ban.active ? badge("Inactivo") : expires_at == null ? badge("Permanente", "warn") :
     Number.isFinite(minutes) ? duration(Math.max(0, minutes)) : "—";
   const account = steam ? steamProfileLink(steam64, key + ":steam") : cftools_id ? "CFTools · " + esc(cftools_id) : "—";
@@ -1329,10 +1376,10 @@ function storageDetail(group) {
   const title = '<h3 id="storage-title">Almacenes</h3>';
   if (!storage) return title + "<p>" + noStorage + "</p>";
 
-  const stamp = Date.parse(storage.scanned_at);
+  const stamp = timestamp(storage.scanned_at);
   const scan = Number.isFinite(stamp)
-    ? `<time datetime="${esc(storage.scanned_at)}" title="${esc(storage.scanned_at)}">Escaneado hace ${age(Math.max(0, (Date.now() - stamp) / 1000))}</time>`
-    : "Sin fecha de escaneo";
+    ? `<time ${fullTimeAttrs(stamp)}>Escaneado hace ${age(Math.max(0, (Date.now() - stamp) / 1000))}</time>`
+    : serverTime(storage.scanned_at) ? "Escaneado · " + localTime(storage.scanned_at) : "Sin fecha de escaneo";
   const classes = $("#storage-classes");
   const keepOpen = classes?.open && classes.dataset.group === group.id;
   const unbound = storage.vehicles_unbound;
@@ -1389,9 +1436,6 @@ function linkedPlayers(value, focus) {
     return playerLink(steam, name || steam, key + ":card") + (name ? " · " + profile : "");
   });
 }
-function cardDate(value) {
-  return value == null ? unavailable : incidentDate(typeof value === "number" ? new Date(value * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : value);
-}
 function cardBlock(title, glyph, body, wide = false) {
   return `<section class="card character-block${wide ? " wide" : ""}"><h3>${icon(glyph)}${esc(title)}</h3>${body}</section>`;
 }
@@ -1408,12 +1452,12 @@ function savedEquipment(photo) {
   }
   const doc = photo.items;
   const items = (doc?.hands ? [itemRow(doc.hands, "Manos")] : []).concat((doc?.attachments || []).map((item) => itemRow(item, inventorySlot(item))));
-  const stamp = cardDate(photo.taken_at);
+  const stamp = snapshotTime(photo.taken_at);
   const source = { live: "Capturada en vivo", disconnect: "Al desconectar" }[photo.source] || unavailable;
   // BRIEF v2.1: la foto guardada puede venir de StorageLogger o de SimpleGroup.
   const modNames = { storagelogger: "StorageLogger", simplegroup: "SimpleGroup" };
   const mod = photo.source_mod ? " · " + esc(modNames[photo.source_mod] || photo.source_mod) : "";
-  const note = photo.stale ? badge("Última foto, del " + stamp, "warn") : esc(stamp);
+  const note = photo.stale || !stamp ? '<span class="badge warn">Última foto, ' + (stamp ? "del " + stamp : "sin fecha") + "</span>" : stamp;
   return `<p class="equipment-stamp">${note}<span class="meta">${esc(source)}${mod} · ${esc(photo.count ?? unavailable)} objetos</span></p>` +
     (photo.truncated ? '<p class="notice warn">El mod ha recortado esta foto.</p>' : "") +
     (items.length ? '<ul class="gear-list">' + items.join("") + "</ul>" : '<p class="muted">Sin objetos en la foto.</p>');
@@ -1430,7 +1474,7 @@ function disconnectBlock(card) {
   const point = disconnectPoint(card);
   const source = { adm: "Registro ADM", snapshot: "Foto guardada" }[last.source] || unavailable;
   const map = point ? '<figure class="local-map"><canvas id="card-map" width="640" height="240" aria-hidden="true"></canvas><figcaption id="card-map-caption" class="meta">Rejilla · 500 m por cuadro</figcaption></figure>' : "";
-  return `<p class="disconnect-date">${esc(cardDate(last.at))}<span class="secondary">${esc(source)}</span></p>${map}` +
+  return `<p class="disconnect-date">${localTime(last.at)}<span class="secondary">${esc(source)}</span></p>${map}` +
     '<p class="secondary">Posición · <span class="mono">' + (point ? esc("X " + number.format(point.x) + " · Z " + number.format(point.z)) : unavailable) + "</span></p>";
 }
 let cardTerrain = null, cardTerrainFor = "";
@@ -1486,9 +1530,9 @@ function cardAdmin(admin) {
   let html = "";
   if (Object.hasOwn(admin, "build_blocked_30d")) html += facts([["Colocaciones y objetos soltados bloqueados en 30 días", admin.build_blocked_30d ?? unavailable]]);
   html += adminHistory("Incidencias", admin.incidents, (row) =>
-    `<button type="button" class="row-link" data-card-incident="${esc(row.id)}" data-focus="card-incident:${esc(row.id)}" aria-haspopup="dialog">${esc(incidentRules[row.rule] || row.title)}</button> · ${esc(incidentStates[row.state] || row.state)}<span class="secondary">${esc(incidentTime(row, false))}</span>`);
-  html += adminHistory("Actividad en el panel", admin.admin_actions, (row) => esc(auditActions[row.action] || row.action) + " · " + esc(auditResults[row.result]?.[0] || row.result) + '<span class="secondary">' + esc(cardDate(row.at_iso)) + (row.target ? " · " + linkedPlayers(row.target, "card-action:" + row.id) : "") + "</span>");
-  html += adminHistory("Operaciones de inventario", admin.inventory_ops, (row) => esc(inventoryActionNames[row.action] || auditActions[row.action] || row.action) + " · " + esc(auditResults[row.result]?.[0] || row.result) + '<span class="secondary">' + esc([row.item_type, cardDate(row.finished_iso || row.at_iso)].filter(Boolean).join(" · ")) + "</span>");
+    `<button type="button" class="row-link" data-card-incident="${esc(row.id)}" data-focus="card-incident:${esc(row.id)}" aria-haspopup="dialog">${esc(incidentRules[row.rule] || row.title)}</button> · ${esc(incidentStates[row.state] || row.state)}<span class="secondary">${incidentTime(row, false)}</span>`);
+  html += adminHistory("Actividad en el panel", admin.admin_actions, (row) => esc(auditActions[row.action] || row.action) + " · " + esc(auditResults[row.result]?.[0] || row.result) + '<span class="secondary">' + localTime(row.at_iso) + (row.target ? " · " + linkedPlayers(row.target, "card-action:" + row.id) : "") + "</span>");
+  html += adminHistory("Operaciones de inventario", admin.inventory_ops, (row) => esc(inventoryActionNames[row.action] || auditActions[row.action] || row.action) + " · " + esc(auditResults[row.result]?.[0] || row.result) + '<span class="secondary">' + (row.item_type ? esc(row.item_type) + " · " : "") + localTime(row.finished_iso || row.at_iso) + "</span>");
   return cardBlock("Administración", "sliders", html, true);
 }
 function cardActions(card) {
@@ -1507,9 +1551,9 @@ function characterSummary(card) {
   const g = card.group, s = card.stats;
   const group = g ? facts([["Nombre", g.name || unavailable], ["Rol", roleNames[g.role] || g.role || unavailable], ["Nivel", g.tier ?? unavailable], ["ID", g.id || unavailable, true]]) : missingBlock;
   const stats = s ? facts([["Conexiones en 30 días", s.connections_30d ?? unavailable], ["Tiempo en 30 días", s.played_seconds_30d == null ? unavailable : age(s.played_seconds_30d)],
-    ["Tiempo total", s.played_seconds_total == null ? unavailable : age(s.played_seconds_total)], ["Primer registro", cardDate(s.first_seen)], ["Última actividad", cardDate(s.last_seen)],
+    ["Tiempo total", s.played_seconds_total == null ? unavailable : age(s.played_seconds_total)], ["Primer registro", s.first_seen || unavailable, false, localTime], ["Última actividad", s.last_seen || unavailable, false, localTime],
     ["Nombres registrados", s.names?.join(", ") || unavailable]]) +
-    '<p class="coverage">' + esc(s.coverage_since ? "Sin datos antes de " + cardDate(s.coverage_since) : "Inicio de cobertura no disponible.") + "</p>" : missingBlock;
+    '<p class="coverage">' + (s.coverage_since != null ? "Sin datos antes de " + localTime(s.coverage_since) : "Inicio de cobertura no disponible.") + "</p>" : missingBlock;
   return '<div class="character-grid">' + cardBlock("Última desconexión", "map", disconnectBlock(card)) + cardBlock("Grupo", "layers", group) +
     (Object.hasOwn(card, "equipment") ? cardBlock("Equipo guardado", "backpack", savedEquipment(card.equipment)) : "") +
     cardBlock("Estadísticas", "pulse", stats) + (card.admin ? cardAdmin(card.admin) : "") + "</div>" + cardActions(card);
@@ -1583,19 +1627,9 @@ function characterOverview(card, account) {
 }
 // Estadísticas del servidor. Una cifra ausente y un cero se presentan de forma distinta.
 const cfDate = new Intl.DateTimeFormat("es-ES", {
-  day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC",
+  day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
 });
-function cfTimestamp(value) {
-  if (typeof value === "number") return value * 1000;
-  if (typeof value !== "string" || !value) return NaN;
-  // El servidor también puede devolver la hora UTC sin el sufijo Z.
-  return Date.parse(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?$/.test(value) ? value + "Z" : value);
-}
-function cfTime(value) {
-  const date = new Date(cfTimestamp(value));
-  if (!Number.isFinite(date.getTime())) return "—";
-  return `<time datetime="${date.toISOString()}">${esc(cfDate.format(date))} UTC</time>`;
-}
+function cfTime(value) { return localTime(value, cfDate.format); }
 function expiry(value) { return value == null ? "Permanente" : "Hasta " + cfTime(value); }
 function played(seconds) {
   return reading(seconds, (s) => {
@@ -1904,17 +1938,8 @@ function snapshotEvent(event) {
   return { label: Object.hasOwn(eventNames, kind) ? eventNames[kind] : kind || "Sin registro",
     detail: kind === "connected" || kind === "connecting" ? "" : text };
 }
-function snapshotTime(value, local = false) {
-  if (!value) return "";
-  // Las fechas sin zona son horas del servidor. No convertirlas al huso del navegador.
-  const iso = String(value);
-  if (local && /(?:Z|[+-]\d\d:\d\d)$/.test(iso) && Number.isFinite(Date.parse(iso))) {
-    return `<time datetime="${esc(iso)}" title="${esc(incidentDate(iso))}">${eventDate(Date.parse(iso) / 1000)} · hora local</time>`;
-  }
-  const date = new Date(iso.slice(0, 10) + "T00:00:00Z");
-  const text = incidentDate(iso).replace(/^\d{2}\/\d{2}\/\d{4} /, () =>
-    date.toLocaleDateString("es-ES", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) + " · ");
-  return `<time datetime="${esc(iso)}">${esc(text)}</time>`;
+function snapshotTime(value) {
+  return value ? localTime(value, (ms) => entryDate.format(ms) + " · " + eventClock.format(ms)) : "";
 }
 function profileData(player, steam, focus) {
   function field(label, value, copy = false) {
@@ -1946,7 +1971,7 @@ function teamNotes(player, focus) {
       ${editable ? `<button type="button" class="button small" data-edit-notes data-focus="${esc(focus)}:notes" aria-haspopup="dialog">Editar</button>` : ""}
     </div>
     ${data.notes ? `<p class="notes-text">${esc(data.notes)}</p>` : ""}
-    ${data.updated_at != null ? `<p class="meta">Última edición: ${esc(author)}, ${eventDate(data.updated_at)}</p>` : ""}
+    ${data.updated_at ? `<p class="meta">Última edición: ${esc(author)}, ${localTime(data.updated_at)}</p>` : ""}
   </section>`;
 }
 function putProfile(node, html, player) {
@@ -2069,7 +2094,7 @@ function snapshotProfile(player, account) {
     <div class="profile-facts">
       <section><span class="profile-label">${icon("pulse")}Conexión actual</span>${connectionText}</section>
       <section><span class="profile-label">${icon("clock")}Último evento</span><h3>${esc(activity.label)}</h3>
-        ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at ? `<p>${snapshotTime(event.at, !account)}</p>` : ""}</section>
+        ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at != null ? `<p>${snapshotTime(event.at)}</p>` : ""}</section>
       <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
     </div>
     <div class="cf-status" role="status"></div>
@@ -2137,7 +2162,7 @@ function renderOwnSnapshot(data) {
     throw new Error("La foto no corresponde a esta cuenta y servidor.");
   }
   rememberOwnName(data);
-  put($("#self-updated"), esc(server.name || server.id) + (data.updated_at ? " · Foto del " + snapshotTime(data.updated_at) : ""));
+  put($("#self-updated"), esc(server.name || server.id) + (data.updated_at != null ? " · Foto del " + snapshotTime(data.updated_at) : ""));
   const picker = $("#self-picker"), select = $("#self-select");
   const key = `sgp-self-account:${server.id}:${data.steam64}`;
   // Durante la espera, el select ya señala el destino, pero la ficha sigue en la cuenta anterior.
@@ -2218,7 +2243,7 @@ function renderDetail() {
         teamNotes(identity, "player:" + id) +
         '<p class="notice">No hay una ficha actual para este Steam64 en este servidor.</p><div class="cf-status" role="status"></div>' +
         (entry ? facts([["UID de DayZ", entry.uid || unavailable, true], ["Evento", entry.text],
-          ["Fecha local", eventDate(entry.t) + " (" + cardDate(entry.t) + ")"], ["Posición", position(entry.pos), true]]) : "") +
+          ["Fecha y hora", entry.t, false, localTime], ["Posición", position(entry.pos), true]]) : "") +
         (shortcuts ? `<div class="actions character-actions">${shortcuts}</div>` : ""), identity);
     }
     $("#player-tabs").hidden = true;
@@ -2311,7 +2336,7 @@ function renderIncidentDetail(item, problem = "") {
     item.entity.kind === "player" ? playerLink(entity.id, name, "incident-entity:" + item.id) : esc(name)]];
   if (item.entity.kind === "player" && entity.id) summary.push(["Steam64", entity.id, true, steamProfileLink]);
   else if (entity.id && entity.name !== entity.id) summary.push(["ID de grupo", entity.id, true]);
-  summary.push(["Primera vez", incidentTime(item, true)], ["Última vez", incidentTime(item, false)]);
+  summary.push(["Primera vez", item, false, (row) => incidentTime(row, true)], ["Última vez", item, false, (row) => incidentTime(row, false)]);
   put($("#incident-facts"), facts(summary));
   const profile = $("#incident-profile");
   profile.hidden = !entity.key;
@@ -2324,7 +2349,7 @@ function renderIncidentDetail(item, problem = "") {
   $("#incident-resolution").hidden = !closed;
   if (closed) put($("#incident-closure"), facts([
     ["Quién la cerró", item.closed_by === "system" ? "Sistema (cierre automático)" : item.closed_by || "Sin identificar", false, linkedPlayers],
-    ["Fecha de cierre", incidentDate(item.closed_iso)], ["Nota", item.note || "Sin nota registrada", false, linkedIds],
+    ["Fecha de cierre", item.closed_iso, false, localTime], ["Nota", item.note || "Sin nota registrada", false, linkedIds],
   ]));
   notice($("#incident-message"), problem || (closed ? "" : inbox.actionError));
   $("#incident-actions").hidden = !canManageIncident(item);
@@ -2620,13 +2645,13 @@ function updateInventoryAge() {
 function inventoryOrigin(photo, stale = false) {
   const offline = photo.source === "disconnect";
   const stamp = photo.taken_at;
-  const date = new Date(typeof stamp === "number" ? stamp * 1000 : Date.parse(stamp));
-  let when = "fecha desconocida";
-  if (Number.isFinite(date.getTime())) {
+  const ms = timestamp(stamp);
+  let when = serverTime(stamp) ? snapshotTime(stamp) : "fecha desconocida";
+  if (Number.isFinite(ms)) {
     // Sin hora del mod, taken_at es la recepción del panel, incluso para una foto antigua.
     const raw = photo.data.taken_at;
     const receipt = offline && !(Number.isFinite(raw) || (typeof raw === "string" && raw.length));
-    when = (receipt ? "recibida " : "") + `<time id="inventory-age" datetime="${date.toISOString()}" title="${esc(date.toLocaleString("es-ES"))}">hace ${age(Math.max(0, (Date.now() - date.getTime()) / 1000))}</time>`;
+    when = (receipt ? "recibida " : "") + `<time id="inventory-age" ${fullTimeAttrs(ms)}>hace ${age(Math.max(0, (Date.now() - ms) / 1000))}</time>`;
   }
   const source = offline ? "Foto al desconectar" : stale ? "Capturada en vivo" : "En vivo";
   return badge(stale ? "Foto obsoleta" : source, offline || stale ? "warn" : "good") +
@@ -2964,7 +2989,7 @@ function mountLoadout(node, steam, initial) {
         return;
       }
       button.hidden = can_refresh !== true;
-      put(stamp, photo ? [snapshotTime(taken_at || photo.taken_at), esc(source_mod)].filter(Boolean).join(" · ") : "");
+      put(stamp, photo ? [snapshotTime(taken_at ?? photo.taken_at), esc(source_mod)].filter(Boolean).join(" · ") : "");
       const html = photo ? gearPhoto(photo) :
         `<p class="gear-absent">${icon("inbox")}Sin foto de inventario: se guarda al desconectarse</p>`;
       if (content.renderedHTML !== html) {
@@ -3233,7 +3258,7 @@ function renderInventoryOrders(view) {
       `<button type="button" class="button small" aria-haspopup="dialog" data-inventory-cancel="${esc(row.id)}" data-focus="cancel-${esc(row.id)}"
         aria-label="${esc(label + ' · ' + inventoryActionNames[row.action] + ' ' + row.type)}"${disabled ? " disabled" : ""}>${label}</button>`;
     const operator = row.actor ? `<span class="secondary">Enviada por ${linkedPlayers(row.actor, "order-actor:" + row.id)}</span>` : "";
-    return `<tr><td>${timeTag(row.created_iso)}</td><td>${esc(inventoryActionNames[row.action])}${operator}</td><td class="mono">${esc(row.type)}</td><td>${control}</td></tr>`;
+    return `<tr><td>${localTime(row.created_iso)}</td><td>${esc(inventoryActionNames[row.action])}${operator}</td><td class="mono">${esc(row.type)}</td><td>${control}</td></tr>`;
   }).join("");
   put($("#inventory-pending-list"), body ? `<div class="table-wrap"><table aria-label="Órdenes pendientes del jugador">
     <thead><tr><th>Fecha y hora</th><th>Acción</th><th>Objeto</th><th><span class="sr-only">Gestión de la orden</span></th></tr></thead><tbody>${body}</tbody></table></div>` : "");
@@ -4466,9 +4491,6 @@ function setupEventHistory() {
   const layout = () => { $("#events-filters").open = !compact.matches; };
   layout();
   compact.addEventListener("change", layout);
-  const offset = -new Date().getTimezoneOffset();
-  $("#events-zone").textContent = "Hora local · UTC" + (offset >= 0 ? "+" : "−") + Math.floor(Math.abs(offset) / 60) +
-    (offset % 60 ? ":" + String(Math.abs(offset) % 60).padStart(2, "0") : "");
   resetEventHistory();
   const apply = () => { clearEventPages(); loadEventHistory(); };
   const filterPlayer = (steam, name) => {
@@ -5790,7 +5812,7 @@ function renderAccess(users) {
     const account = accountCell(u.avatar_url, playerLink(u.steam64, u.name || "Sin nombre", "user:" + u.steam64), steamProfileLink(u.steam64, "user-steam:" + u.steam64));
     return `<tr><td>${account}${alts}</td>
       <td>${badge(u.disabled ? "Deshabilitada" : "Activa", u.disabled ? "bad" : "good")}${u.owner ? " " + badge("Dueño", "warn") : ""}</td>
-      <td class="mono">${esc(cardDate(u.last_login))}</td><td>${permissions}</td><td><div class="actions">${edit}${manageAlts}${disable}</div></td></tr>`;
+      <td class="mono">${localTime(u.last_login)}</td><td>${permissions}</td><td><div class="actions">${edit}${manageAlts}${disable}</div></td></tr>`;
   }).join("") || empty(5, "Todavía no hay cuentas registradas."));
 }
 function updatePermissionSubmit() {
@@ -5876,13 +5898,13 @@ function sessionList(key, rows) {
     const detail = s.steam64 && name ? profile : "";
     const account = accountCell(s.avatar_url ?? self?.avatar_url, who + (current ? " " + badge("Esta sesión") : ""), detail);
     const status = open ? badge("Activa", "good") : badge(endReasons[s.end_reason] || s.end_reason || unavailable);
-    const end = open ? "En curso" : cardDate(s.ended_at);
+    const end = open ? "En curso" : localTime(s.ended_at);
     const close = canClose ? `<button class="button small danger" aria-haspopup="dialog" data-close-session="${esc(s.session_id)}" data-focus="close-session:${esc(s.session_id)}">Cerrar sesión</button>` : "";
     return `<tr><td>${account}</td><td class="mono">${esc(s.ip || unavailable)}</td>
-      <td>${esc(cardDate(s.created_at))}</td><td>${esc(end)}</td><td>${status}</td>${!own && me.owner ? "<td>" + close + "</td>" : ""}</tr>`;
+      <td>${localTime(s.created_at)}</td><td>${end}</td><td>${status}</td>${!own && me.owner ? "<td>" + close + "</td>" : ""}</tr>`;
   }).join("");
   const emptyLabel = own && isPassword() ? "El modo contraseña no registra un historial personal." : "Sin sesiones para esta consulta.";
-  put($("#" + key + "-list"), html ? `<div class="table-wrap"><table aria-label="${own ? "Mis sesiones" : "Sesiones del panel"}"><thead><tr><th>Cuenta / Nombre</th><th>IP</th><th>Inicio (UTC)</th><th>Fin (UTC)</th><th>Estado o motivo</th>${!own && me.owner ? '<th><span class="sr-only">Gestión de sesión</span></th>' : ""}</tr></thead><tbody>${html}</tbody></table></div>` : '<p class="empty">' + emptyLabel + "</p>");
+  put($("#" + key + "-list"), html ? `<div class="table-wrap"><table aria-label="${own ? "Mis sesiones" : "Sesiones del panel"}"><thead><tr><th>Cuenta / Nombre</th><th>IP</th><th>Inicio</th><th>Fin</th><th>Estado o motivo</th>${!own && me.owner ? '<th><span class="sr-only">Gestión de sesión</span></th>' : ""}</tr></thead><tbody>${html}</tbody></table></div>` : '<p class="empty">' + emptyLabel + "</p>");
 }
 let mineSequence = 0;
 async function loadMySessions() {
@@ -5920,9 +5942,7 @@ function applyFilters(key) {
     const value = raw.trim();
     if (!value) continue;
     if (name === "since" || name === "until") {
-      const date = new Date(value + "T00:00:00Z");
-      if (name === "until") date.setUTCDate(date.getUTCDate() + 1);
-      params[name] = date.toISOString();
+      params[name] = dayBounds(value)[name === "since" ? 0 : 1];
     } else params[name] = value;
   }
   page.filters = params;
@@ -5963,7 +5983,8 @@ function renderGameClock() {
   const parts = [];
   if (data?.configured) {
     const left = Math.ceil((gameInfo.restart - Date.now()) / 1000);
-    if (left > 0) parts.push(`<span title="Próximo reinicio · ${new Date(gameInfo.restart).toISOString().replace("T", " ").slice(0, 19)} UTC">${icon("refresh")}<span>Reinicio<span class="clock-wide"> en</span> ${age(left)}</span></span>`);
+    if (left > 0) parts.push(`<span title="Próximo reinicio · ${esc(localStamp(data.next_restart_utc))}">${icon("refresh")}<span>Reinicio<span class="clock-wide"> en</span> ${age(left)}</span></span>`);
+    else if (serverTime(data.next_restart_utc)) parts.push(`<span>${icon("refresh")}Reinicio · ${localTime(data.next_restart_utc)}</span>`);
     if (data.gametime) parts.push(`<span title="Hora dentro del juego, independiente del reloj del servidor">${icon("clock")}<span><span class="clock-wide">Hora del juego ·</span><span class="clock-short">Juego</span> ${esc(data.gametime)}</span></span>`);
   }
   put(node, parts.join(""));
@@ -5974,7 +5995,7 @@ async function loadGameClock(force) {
   const info = gameInfo = { nextRead: performance.now() + CF_POLL_MS, data: gameInfo?.data, restart: gameInfo?.restart };
   try {
     info.data = await request(serverPath("cftools/info"));
-    info.restart = cfTimestamp(info.data.next_restart_utc);
+    info.restart = timestamp(info.data.next_restart_utc);
   } catch { info.data = null; }
   if (gameInfo === info) renderGameClock();
 }
@@ -6058,11 +6079,11 @@ function setupServerViews() {
   resetServerViews();
 }
 function renderRankingAge() {
-  const stamp = cfTimestamp(currentRanking?.cached_at);
-  if (!Number.isFinite(stamp)) return put($("#ranking-cache"), "");
-  const date = new Date(stamp), minutes = Math.max(0, Math.floor((Date.now() - stamp) / 60000));
+  const value = currentRanking?.cached_at, stamp = timestamp(value);
+  if (!Number.isFinite(stamp)) return put($("#ranking-cache"), serverTime(value) ? "Actualizado · " + localTime(value) : "");
+  const minutes = Math.max(0, Math.floor((Date.now() - stamp) / 60000));
   const relative = minutes ? "hace " + duration(minutes) : "hace menos de 1 min";
-  put($("#ranking-cache"), `Actualizado ${relative} · <time title="${esc(cfDate.format(date))} UTC" datetime="${date.toISOString()}">${date.toISOString().slice(11, 16)} UTC</time>`);
+  put($("#ranking-cache"), `Actualizado ${relative} · ${localTime(value, chatTime.format)}`);
 }
 function rememberOwnName(data) {
   if (data.server_id !== server.id || data.steam64 !== state.me.steam64) return;
@@ -6185,13 +6206,14 @@ const entryDate = new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "sho
 const addedDate = new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" });
 function entryExpiry(value) {
   if (value == null) return '<span class="entry-expiry">Permanente</span>';
-  const when = new Date(cfTimestamp(value)), now = new Date(), left = when - now;
+  if (serverTime(value)) return '<span class="entry-expiry">' + localTime(value) + "</span>";
+  const when = new Date(timestamp(value)), now = new Date(), left = when - now;
   if (!Number.isFinite(left)) return '<span class="entry-expiry">Fecha desconocida</span>';
   const day = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
   const days = (day(when) - day(now)) / 86400000;
   const relative = left <= 0 ? "Caducada" : days === 0 ? "Caduca hoy" : days === 1 ? "Mañana" : "En " + days + " d";
-  return `<time class="entry-expiry${left < 72 * 3600000 ? " soon" : ""}" datetime="${when.toISOString()}" title="${esc(localExpiry.format(when))}">
-    ${relative} · ${esc(entryDate.format(when))}</time>`;
+  return `<time class="entry-expiry${left < 72 * 3600000 ? " soon" : ""}" ${fullTimeAttrs(when.getTime())}>
+    ${relative} · <span class="nowrap">${esc(entryDate.format(when))}</span></time>`;
 }
 function renderEntries(list) {
   if (!list.entries) return;
@@ -6212,8 +6234,9 @@ function renderEntries(list) {
       data-steam="${esc(id)}" data-focus="${esc(focus)}" aria-label="Quitar a ${esc(name)} de ${list.label}">Quitar</button>` : "";
     const copy = !known && id ? `<button type="button" class="button small" data-copy-id="${esc(id)}" data-focus="${esc(focus)}:copy" aria-label="Copiar ID de CFTools de ${esc(name)}">Copiar ID</button>` : "";
     const action = copy || remove ? `<span class="entry-actions">${copy}${remove}</span>` : "";
-    const created = new Date(cfTimestamp(item.created_at));
-    const added = Number.isFinite(created.getTime()) ? `<time datetime="${created.toISOString()}" title="${esc(localExpiry.format(created))}">Añadida ${esc(addedDate.format(created))}</time>` : "";
+    const created = timestamp(item.created_at);
+    const added = Number.isFinite(created) ? `<time class="nowrap" ${fullTimeAttrs(created)}>Añadida ${esc(addedDate.format(created))}</time>`
+      : serverTime(item.created_at) ? "Añadida " + localTime(item.created_at) : "";
     return `<li><div class="entry-main"><bdi>${label}</bdi>${id ? `<span class="mono">${known ? "" : "CFTools · "}${esc(id)}</span>` : ""}${entryExpiry(item.expires_at)}</div>
       ${action}<div class="entry-meta"><span>${esc(item.comment || "")}</span>
       ${added}${item.from_api === false ? '<span class="entry-origin">CFTools</span>' : ""}</div></li>`;
@@ -6341,7 +6364,7 @@ async function loadView(name, force = false) {
       inbox.rows = [];
       put($("#incidents-body"), empty(8, "No se pudo cargar la bandeja. " + error.message, true));
       put($("#incidents-list-note"), "Bandeja sin actualizar");
-      $("#incidents-evaluated").textContent = "";
+      put($("#incidents-evaluated"), "");
       $("#incident-sources-status").textContent = "Sin actualizar";
       put($("#incident-sources-body"), '<p class="meta">No se pudo consultar el estado de las reglas y la ingesta.</p>');
       if (error.status === 403 && inbox.detail) {
@@ -6365,6 +6388,8 @@ let refreshing = false, refreshAgain = false, retryBackground = false;
 async function refresh(retryImage = false) {
   retryBackground ||= retryImage;
   if (refreshing) { refreshAgain = true; return; }
+  const zone = zoneLabel();
+  for (const node of $$("[data-local-zone]")) if (node.textContent !== zone) node.textContent = zone;
   refreshing = true;
   $("#refresh").setAttribute("aria-busy", "true");
   try {
@@ -6841,17 +6866,18 @@ function setup() {
   for (const key of ["sessions", "audit"]) {
     const form = $("#" + key + "-filters");
     form.addEventListener("submit", (event) => { event.preventDefault(); applyFilters(key); });
-    form.addEventListener("reset", () => setTimeout(() => {
-      if (key === "audit") form.elements.until.min = "";
-      applyFilters(key);
-    }, 0));
   }
   $("#sessions-filters").addEventListener("change", (event) => {
     if (event.target.name === "active") applyFilters("sessions");
   });
-  $("#audit-filters").addEventListener("input", (event) => {
-    if (event.target.name === "since") event.currentTarget.elements.until.min = event.target.value;
+  const audit = $("#audit-filters");
+  audit.addEventListener("input", (event) => {
+    if (event.target.name === "since") audit.elements.until.min = event.target.value;
   });
+  audit.addEventListener("reset", () => setTimeout(() => {
+    audit.elements.until.min = "";
+    applyFilters("audit");
+  }, 0));
   for (const key of Object.keys(pageState)) {
     $("#pager-" + key).addEventListener("click", (event) => {
       const direction = event.target.closest("[data-page]")?.dataset.page, page = pageState[key];

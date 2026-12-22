@@ -1002,13 +1002,13 @@ class Panel:
         except (TypeError, ValueError):
             return None
 
-    @staticmethod
-    def _event_json(event: adm_source.AdmEvent | None) -> dict[str, Any] | None:
+    def _event_json(self, event: adm_source.AdmEvent | None) -> dict[str, Any] | None:
         if event is None:
             return None
         return {
             "kind": event.kind,
-            "at": _iso(event.at),
+            # `event.at` es la hora de pared del servidor, sin zona: sale como instante UTC.
+            "at": _iso_utc(adm_source.to_epoch(event.at, self.adm_zone)),
             "text": event.text,
             "position": list(event.position) if event.position else None,
         }

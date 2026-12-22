@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
+import pytest
 from starlette.testclient import TestClient
 
 from sgpanel import audit, users
@@ -374,6 +375,24 @@ def test_server_info_is_cached_for_a_minute(tmp_path: Path):
     assert second.status_code == 200
     assert third.status_code == 200
     assert len(fake.calls_to("GET", f"/v1/server/{SID}/info")) == 2
+
+
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ("2031-06-02T04:00:00", "2031-06-02T04:00:00Z"),
+        ("2031-06-02T04:00:00.123000", "2031-06-02T04:00:00.123000Z"),
+        ("2031-06-02 04:00:00", "2031-06-02T04:00:00Z"),
+        ("2031-06-02T04:00:00Z", "2031-06-02T04:00:00Z"),
+        ("2031-06-02T04:00:00+00:00", "2031-06-02T04:00:00+00:00"),
+    ],
+)
+def test_cftools_times_always_carry_their_zone(tmp_path: Path, sent: str, expected: str):
+    """CFTools da a veces la hora UTC sin la `Z`: sin zona, el panel la tomaría por la del servidor."""
+    with fake_cftools() as fake, cftools_app(_cfg(tmp_path), principal(steam64=PLAYER), fake) as client:
+        fake.info["restart_schedule"]["next"]["utc"] = sent
+        got = client.get("/api/servers/nexo-1/cftools/info").json()
+    assert got["next_restart_utc"] == expected
 
 
 # -- 4. whitelist y cola de prioridad ----------------------------------------

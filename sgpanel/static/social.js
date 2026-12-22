@@ -110,9 +110,13 @@
     return result;
   }
 
+  function localNotice(text) {
+    return String(text ?? "").replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:?\d\d)\b/g,
+      (iso) => Number.isFinite(timestamp(iso)) ? localStamp(iso).slice(0, 16) : iso);
+  }
   function showError(error, inDialog = false) {
     if (error === staleActor) return "";
-    const detail = error.receipt?.detail || error.message;
+    const detail = localNotice(error.receipt?.detail || error.message);
     let message = detail;
     if (error.status === 429) {
       message = detail === "solo puedes cambiar el usuario una vez cada 30 días" ?
@@ -266,7 +270,7 @@
       losePermission();
       return false;
     }
-    me = { ...account, official: account.acting_as_official === true };
+    me = { ...account, official: account.acting_as_official === true, participate_reason: localNotice(account.participate_reason) };
     if (!usingOfficial) personal = me;
     if (!officialAuthor && hadSelector) losePermission();
     return true;
@@ -416,9 +420,10 @@
       const account = await actorRequest("/api/social/me");
       if (ticket !== meSeq || !active) return;
       const first = !personal;
-      const changed = me && (account.can_participate !== me.can_participate ||
-        account.participate_reason !== me.participate_reason);
+      const previous = me;
       if (!setAccount(account)) return;
+      const changed = previous && (previous.can_participate !== me.can_participate ||
+        previous.participate_reason !== me.participate_reason);
       if (first) {
         let restore = false;
         try { restore = sessionStorage.getItem("nexo-account") === personal.steam64; } catch {}
@@ -1666,7 +1671,7 @@
     } catch (error) {
       if (ticket !== groupSeq || version !== alertVersion || !mentionsDialog.open) return;
       groupItems = found;
-      renderGroup(error.receipt?.detail || error.message);
+      renderGroup(localNotice(error.receipt?.detail || error.message));
     } finally {
       if (ticket === groupSeq) unreadList.removeAttribute("aria-busy");
     }

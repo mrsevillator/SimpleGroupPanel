@@ -1262,9 +1262,15 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+#: Fecha y hora ISO 8601 sin zona: CFTools la da así a veces, y siempre es UTC.
+_NAIVE_ISO_RE = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?", re.ASCII)
+
+
 def _as_iso(value: Any) -> str | None:
-    """Marca de tiempo tal cual si es texto con contenido; si no, `None`."""
+    """Marca de tiempo de CFTools, siempre con su zona; `None` si no hay texto."""
     text = _as_text(value)
+    if _NAIVE_ISO_RE.fullmatch(text):
+        return text.replace(" ", "T") + "Z"
     return text or None
 
 

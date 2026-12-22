@@ -99,7 +99,7 @@ kbd { background: var(--inset); border: 1px solid var(--line); }
   position: sticky; z-index: 3; top: 0; margin-left: var(--rail-width); min-height: var(--bar);
   border-bottom: 1px solid var(--line); padding-block: 8px;
 }
-.scope, #local-title, .header-health, .top-actions, .view-title, .card-bar, .card-bar h2, .dialog-bar, .dialog-foot, .map-toolbar {
+.scope, #local-title, .header-health, .top-actions, .view-title, .view-meta, .card-bar, .card-bar h2, .dialog-bar, .dialog-foot, .map-toolbar {
   display: flex; align-items: center; gap: var(--s3);
 }
 .scope { min-width: 0; flex: 1; gap: 14px; }
@@ -174,6 +174,7 @@ kbd { background: var(--inset); border: 1px solid var(--line); }
 .shell { margin-left: var(--rail-width); min-width: 0; }
 main { max-width: 1920px; margin-inline: auto; padding: 18px var(--gutter) calc(var(--foot) + 22px); }
 .view-title { justify-content: space-between; flex-wrap: wrap; margin-bottom: var(--s4); min-height: 31px; }
+.view-meta { flex-wrap: wrap; justify-content: flex-end; }
 .metrics {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: var(--s4);
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
@@ -341,9 +342,9 @@ td .secondary:not(.identity *) { color: var(--dim); }
 .audit-actor { width: clamp(170px, 19.5vw, 282px); }
 .audit-target { width: clamp(128px, 14vw, 216px); }
 .audit-result { width: 112px; }
-.audit-table time span { display: block; }
+.audit-table .server-zone, .incident-table .server-zone { display: block; white-space: normal; }
 .audit-table time span + span { color: var(--dim); }
-.nowrap, .badge { white-space: nowrap; }
+.nowrap, .badge, .server-zone { white-space: nowrap; }
 .identity { min-width: 102px; font-weight: 600; }
 .steam-id { white-space: nowrap; color: var(--muted); }
 .row-link { padding: 0; text-align: left; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
@@ -1413,7 +1414,8 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
 .session-drawer .dialog-bar h2 { font-size: 16px; }
 #my-alts { border-bottom: 1px solid var(--line); }
 #my-alts-title { margin: 0 0 var(--s2); }
-#my-history-title { margin: var(--s4) var(--s6) 0; }
+[aria-labelledby="my-history-title"] .view-title { margin: var(--s4) var(--s6) 0; }
+#my-history-title { margin: 0; }
 #user-alts-account { margin-bottom: var(--s3); font-weight: 600; }
 #alt-list { list-style: none; padding: 0; margin: var(--s3) 0; }
 #alt-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); padding-block: var(--s2); border-bottom: 1px solid var(--soft-line); }
@@ -1467,7 +1469,8 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   :is(#players-body, #groups-body) .secondary:not(:empty)::before { content: none; }
   .fps-scale { --label: 90px; --num: 94px; }
   .fps-reading strong { font-size: 14px; }
-  .server-time-label { display: none; }
+  .server-time-label span { display: none; }
+  .server-time-label { text-transform: capitalize; }
 }
 @media (min-width: 851px) and (max-width: 1050px) {
   .topbar { flex-wrap: wrap; gap: 5px; }
@@ -1621,7 +1624,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .reflow td:first-child::before, .reflow td:has(.actions)::before, .reflow td.empty::before { display: none; }
   .reflow td:first-child { font-weight: 600; }
   .console .reflow td.empty { padding-block: 22px; text-align: center; font-weight: 400; }
-  .reflow:is(.audit-table, .incident-table) time span { display: inline; }
+  .reflow.incident-table time span { display: inline; }
   #access-body .actions { justify-content: flex-start; }
   #players-body tr[data-player] { grid-template-columns: minmax(0, 1fr) auto; gap: 7px 10px; padding-block: 13px; }
   #players-body td.identity { grid-column: 1; font-size: 15px; }

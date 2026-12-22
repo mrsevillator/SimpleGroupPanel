@@ -202,6 +202,6 @@ node tests/navegador/grupos.cjs G2
 
 - [`CONTRATOS.md`](tests/navegador/CONTRATOS.md) explica qué comprueba cada parte. Si un cambio lo contradice a propósito, el contrato y su prueba se cambian en la misma PR.
 - `movil.cjs` compara la posición y el tamaño de cada pieza en escritorio con `escritorio.json`. Cuando el cambio es a propósito, se vuelve a grabar con `node tests/navegador/movil.cjs M7 --actualiza`.
-- Con `$env:UI_SHOTS = "capturas"`, cada prueba guarda capturas de pantalla en esa carpeta.
+- Con `$env:UI_SHOTS = ".test-data/capturas"`, cada prueba guarda capturas de pantalla en esa carpeta, que Git no sube.
 - `CHROMIUM_PATH` usa otro Chromium y `PYTHON` otro Python (por defecto, el de `.venv`).
 - Fuera de la puerta queda `toques.cjs`, que toca todos los botones de todas las secciones y busca los que solo fallan en un iPhone antiguo. Las órdenes están en su cabecera.

@@ -18,10 +18,11 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import zipfile
 from pathlib import Path
 
 import pytest
+
+from .installer_helpers import run_installer, unzipped_release
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -283,31 +284,12 @@ def test_installer_docs_have_no_personal_paths():
         assert not personal.search(_text(path)), f"{path.name}: ruta personal"
 
 
-# -- Prueba en seco con el exe (si está construido) -------------------------
-
-
-def _dist_exe(tmp_path: Path) -> Path | None:
-    """Saca `sgpanel-server.exe` del zip de distribución, si existe."""
-    zips = sorted((ROOT / "dist").glob("SGPanel-Server-*.zip"))
-    if not zips:
-        return None
-    target = tmp_path / "zip-exe"
-    target.mkdir()
-    with zipfile.ZipFile(zips[-1]) as archive:
-        for info in archive.infolist():
-            if info.filename.endswith("sgpanel-server.exe"):
-                archive.extract(info, target)
-                return target / info.filename
-    return None
+# -- Prueba en seco con dos agentes ----------------------------------------
 
 
 @needs_powershell
 def test_two_agents_dry_run_do_not_collide_and_write_world_size(tmp_path: Path):
     """Dos agentes en una carpeta: cada uno con su puerto, su id y su `[map] world_size`."""
-    exe = _dist_exe(tmp_path)
-    if exe is None:
-        pytest.skip("hace falta dist/SGPanel-Server-*.zip (build/build.ps1)")
-
     dayz = tmp_path / "DayZServer"
     (dayz / "mpmissions" / "dayzOffline.namalsk" / "storage_1").mkdir(parents=True)
     (dayz / "mpmissions" / "dayzOffline.namalsk" / "storage_1" / "players.db").write_bytes(b"")
@@ -318,25 +300,18 @@ def test_two_agents_dry_run_do_not_collide_and_write_world_size(tmp_path: Path):
     shutil.copy(ROOT / "tests" / "fixtures" / "groups.json", profiles / "SimpleGroup" / "groups.json")
     shutil.copy(ROOT / "tests" / "fixtures" / "sample.ADM", profiles / "sample.ADM")
 
-    # El script copia el exe desde su propia carpeta: se monta el zip descomprimido.
-    stage = tmp_path / "SGPanel-Server"
-    stage.mkdir()
-    shutil.copy(INSTALL_AGENT, stage / "install-agent.ps1")
-    shutil.copy(exe, stage / "sgpanel-server.exe")
+    release = unzipped_release(tmp_path / "SGPanel-Server")
 
-    def install(server_id: str, mission: str, extra: str = "") -> subprocess.CompletedProcess:
-        install_dir = (tmp_path / "agents" / f"SGPanel-Agent-{server_id}").as_posix()
-        return _run(
-            f"& '{stage.as_posix()}/install-agent.ps1' -NoTask -ServerId {server_id} -Mission {mission} "
-            f"-CentralUrl https://panel.example.duckdns.org "
-            f"-DayZDir '{dayz.as_posix()}' -ProfileDir '{profiles.as_posix()}' "
-            f"-InstallDir '{install_dir}' {extra}",
-            timeout=240.0,
+    def install(server_id: str, mission: str, *extra: object) -> subprocess.CompletedProcess:
+        return run_installer(
+            release / "install-agent.ps1", "-NoTask", "-ServerId", server_id, "-Mission", mission,
+            "-CentralUrl", "https://panel.example.duckdns.org", "-DayZDir", dayz, "-ProfileDir", profiles,
+            "-InstallDir", tmp_path / "agents" / f"SGPanel-Agent-{server_id}", *extra,
         )
 
     first = install("nexo-1", "dayzOffline.namalsk")
     assert first.returncode == 0, first.stdout + first.stderr
-    second = install("nexo-2", "dayzOffline.deerisle", "-WorldSize 16384 -InstanceId 73")
+    second = install("nexo-2", "dayzOffline.deerisle", "-WorldSize", 16384, "-InstanceId", 73)
     assert second.returncode == 0, second.stdout + second.stderr
 
     one = _text(tmp_path / "agents" / "SGPanel-Agent-nexo-1" / "panel.toml")

@@ -96,6 +96,19 @@ dedicado no trae las teselas):
 sgpanel-server.exe map-from-game --out chernarus.png --max-size 4096
 ```
 
+### Zonas de botín en el mapa (opcional)
+
+El mapa puede pintar encima los niveles de botín de la misión. Las de Chernarus van en el zip, en
+`maps\chernarus-loot`: deja esa carpeta junto a `panel.toml` (`install.cmd` ya lo hace) y asóciala al mapa:
+
+```toml
+[central.loot_tiers]
+chernarusplus = "maps/chernarus-loot/loot-tiers.json"   # la ruta es relativa a panel.toml
+```
+
+Para otro mapa, o si tu misión reparte el botín de otra forma, genera las tuyas desde el proyecto de CE Tool
+con `sgpanel-server.exe map-loot-tiers`. Los pasos están en el README, en «Zonas de botín».
+
 ### Perfil de CFTools (opcional)
 
 La ficha de un jugador puede llevar un atajo a su perfil de CFTools. Hace falta una aplicación

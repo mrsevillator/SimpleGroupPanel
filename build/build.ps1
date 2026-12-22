@@ -95,6 +95,10 @@ Copy-Item -LiteralPath (Join-Path $Root "docs\INSTALAR-2.0.md") -Destination $Se
 Copy-Item -LiteralPath (Join-Path $Root "deploy\install.cmd") -Destination $ServerStage -Force
 Copy-Item -LiteralPath (Join-Path $Root "deploy\uninstall.cmd") -Destination $ServerStage -Force
 Copy-Item -LiteralPath (Join-Path $Root "deploy\LEEME.txt") -Destination $ServerStage -Force
+# Zonas de botín de Chernarus, con su licencia: el instalador las deja junto a panel.toml.
+$Maps = Join-Path $ServerStage "maps"
+New-Item -ItemType Directory -Force -Path $Maps | Out-Null
+Copy-Item -LiteralPath (Join-Path $Root "maps\chernarus-loot") -Destination $Maps -Recurse -Force
 # V3: despliegue tras Caddy (DEPLOY.md lo sigue el dueño en el servidor, sin el repo a mano).
 $V3Deploy = Join-Path $ServerStage "v3-deploy"
 New-Item -ItemType Directory -Force -Path $V3Deploy | Out-Null

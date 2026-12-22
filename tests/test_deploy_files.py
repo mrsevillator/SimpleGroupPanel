@@ -338,3 +338,16 @@ def test_install_agent_script_is_bundled_and_parses_on_windows_powershell():
     build = (root / "build" / "build.ps1").read_text(encoding="utf-8")
     assert "deploy\\install-agent.ps1" in build
     assert "docs\\INSTALAR-2.0.md" in build
+
+
+def test_the_loot_zones_named_in_the_example_config_are_in_the_zip():
+    """panel.example.toml va en el zip y apunta a `maps/`: sin esa carpeta, quien quite la almohadilla se queda sin panel."""
+    root = Path(__file__).resolve().parents[1]
+    build = (root / "build" / "build.ps1").read_text(encoding="utf-8")
+    named = set(re.findall(r'"(maps/[^"]+)"', (root / "panel.example.toml").read_text(encoding="utf-8")))
+    assert "maps/chernarus-loot/loot-tiers.json" in named
+    assert (root / "maps/chernarus-loot/loot-tiers.json").is_file()
+    assert "maps\\chernarus-loot" in build
+    # El instalador copia junto a panel.toml todo lo que trae el zip, menos la configuración y los datos.
+    installer = (root / "deploy" / "install-windows.ps1").read_text(encoding="utf-8-sig")
+    assert '($_.Name -ne "panel.toml") -and ($_.Name -ne "data")' in installer

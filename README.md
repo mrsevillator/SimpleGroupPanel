@@ -146,19 +146,18 @@ La generación también está disponible por línea de comandos, en cualquier eq
 
 Decodifica el PBO y los PAA (DXT1/DXT3/DXT5, LZO1X y LZSS propios) con la biblioteca estándar y monta **solo las teselas** `S_<i>_<j>_lco` con el norte arriba, midiendo el solape en las costuras. Lee únicamente las cabeceras y el mipmap necesario de cada tesela (no carga los 281 MB del PBO en memoria). El PBO del servidor dedicado se detecta por sus teselas de 8×8 y se rechaza con un mensaje explícito. Los tests usan PBO/PAA sintéticos; las texturas reales no entran en el repo.
 
-### Loot Tiers
+### Zonas de botín
 
-Activa los niveles en **Mapa → Capas y leyenda → Loot Tiers**. El repositorio
-incluye un catálogo de ejemplo para Chernarus. Para otro mapa, importa
-el XML de su proyecto CE Tool con la carpeta `layers` al lado.
+En **Mapa → Capas y leyenda → Zonas de botín** se pintan por encima del terreno los niveles de botín de la misión (de Tier 1 a Tier 4 y las zonas especiales). El bloque solo sale si el mapa tiene un catálogo configurado:
+
+- **Chernarus:** va en `maps/chernarus-loot`, también dentro del zip del servidor. Sale de los ficheros de economía que publica Bohemia y conserva su licencia, ADPL-SA (sin uso comercial); el detalle está en su [NOTICE.md](maps/chernarus-loot/NOTICE.md).
+- **Otro mapa:** se genera desde el proyecto de CE Tool de su misión, con la carpeta `layers` al lado del XML:
 
 ```powershell
 sgpanel-server.exe map-loot-tiers --project CETool/namalsk.xml --out maps/namalsk-loot
 ```
 
-Desde el código fuente, usa `python -m sgpanel` en lugar de `sgpanel-server.exe`.
-Apunta `loot_tiers` al `loot-tiers.json` generado. Los ejemplos para panel local,
-central y misiones por servidor están en [panel.example.toml](panel.example.toml).
+Desde el código fuente, `python -m sgpanel` en lugar de `sgpanel-server.exe`. Después, apunta `loot_tiers` al `loot-tiers.json` generado: en [panel.example.toml](panel.example.toml) está cómo hacerlo en el panel local, para todo un mapa en el central y para un solo servidor. Si el catálogo falta o no vale, el panel no arranca y dice por qué.
 
 ## Huella del certificado
 

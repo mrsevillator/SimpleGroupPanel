@@ -471,6 +471,58 @@ body:has(dialog[open]) { overflow: hidden; }
 #tab-groups th:first-child { min-width: 10rem; }
 #tab-groups th:last-child { min-width: 8rem; }
 #tab-groups .table-wrap:focus-visible { outline-offset: -2px; }
+.row-link[data-group-card]:not(:hover) { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; }
+.row-link[data-group-card], .group-log .row-link, .group-online .row-link { max-width: 100%; }
+.group-match { display: block; margin-top: 4px; color: var(--blue); font-size: 12px; overflow-wrap: anywhere; }
+.group-members-heading { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--s2); margin: var(--s5) 0 var(--s2); }
+.group-members-heading h3 { margin: 0; }
+.group-log { overflow-wrap: anywhere; }
+#group-history-title { display: flex; align-items: center; gap: var(--s2); scroll-margin-top: 72px; }
+#detail:has(#group-history:not([hidden])) { scroll-padding-top: 66px; }
+.group-day {
+  margin: 0; padding: 7px 14px; background: var(--raised); color: var(--muted);
+  font: 600 12px/1.5 var(--mono); letter-spacing: .025em;
+}
+.group-change { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: start; gap: var(--s3); padding: 12px 14px; }
+.group-change + .group-change, .group-log details { border-top: 1px solid var(--soft-line); }
+.group-symbol { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--blue); background: var(--blue-bg); }
+.group-change:is([data-kind="joined"], [data-kind="created"], [data-kind="flag_raised"]) .group-symbol { color: var(--green); background: var(--green-bg); }
+.group-change:is([data-kind="left"], [data-kind="dissolved"], [data-kind="flag_lowered"]) .group-symbol { color: var(--amber); background: var(--amber-bg); }
+.group-story { align-self: center; }
+#groups-history .group-story { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--s4); justify-items: start; align-items: baseline; }
+.group-story p { min-width: 0; }
+.group-when { color: var(--muted); font: 12px/1.6 var(--mono); max-width: 27ch; margin-top: 4px; text-align: right; }
+.group-when > span { display: inline-block; }
+.group-change:focus-visible { outline-offset: -2px; }
+.group-log summary { padding: 12px 14px; color: var(--text); font-weight: 600; }
+.group-log summary:hover { background: var(--raised); }
+.group-log summary:focus-visible { outline-offset: -3px; }
+.group-log summary .group-when { float: right; margin: 0; }
+.group-log details .group-change { grid-template-columns: 28px minmax(0, 1fr); background: var(--inset); }
+.group-paging:not(:empty) { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px; padding: var(--s4); text-align: center; color: var(--muted); }
+.group-paging .button { color: var(--text); margin-inline: var(--s2); }
+.group-online { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.group-online li { max-width: 100%; padding: 4px 9px; background: var(--raised); border-radius: var(--small-radius); }
+#group-history .group-change { grid-template-columns: 28px minmax(0, 1fr); gap: 3px 10px; padding-inline: 0; }
+#group-history .group-when { grid-column: 2; text-align: left; max-width: none; margin: 0; }
+@media (min-width: 1150px) {
+  #groups-history .group-change { grid-template-columns: 28px minmax(0, 1fr) 195px; }
+  #groups-history .group-when { justify-self: end; }
+}
+@media (max-width: 850px) {
+  #groups-history .group-story { display: block; }
+  #groups-history .group-change { grid-template-columns: 28px minmax(0, 1fr); gap: 3px 10px; }
+  #groups-history .group-when { grid-column: 2; text-align: left; max-width: none; margin: 0; }
+  #groups-history summary .group-when { float: none; display: block; }
+}
+@media (max-width: 700px), (pointer: coarse) {
+  #group-query, button[data-group-card], #groups-body .row-link, .group-log :is(button, summary),
+  #jump-group-history, .group-online .row-link, #incident-profile, #detail-close, #incident-dismiss { min-height: 40px; }
+  #group-query { font-size: 16px; }
+  #tab-groups .search { width: 100%; }
+  .group-story .nowrap { white-space: normal; }
+  .group-online li { padding-block: 0; }
+}
 .num .storage-missing { display: inline-block; max-width: 12ch; white-space: normal; line-height: 1.35; }
 .group-storage { margin-top: var(--s6); }
 .storage-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: var(--s1) var(--s2); }

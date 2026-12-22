@@ -942,9 +942,9 @@ def test_only_administrators_can_write_in_the_folder_of_the_program(
     # Lo que ya había puede tener permisos propios, también con condiciones, o ninguno: entonces todos pueden todo.
     leftover, scripts = folder / "sgpanel-server.exe.new", folder / "v3-deploy"
     conditional, unlisted, mine = scripts / "condicional.ps1", scripts / "sin-lista.ps1", scripts / "de-quien-instala.ps1"
-    copy = folder / "panel.toml.20260101-000000.bak"
+    private = [folder / f"panel.toml.2026010{day}-000000.bak" for day in (1, 2, 3)]
     scripts.mkdir()
-    for path in (leftover, conditional, unlisted, mine, copy):
+    for path in (leftover, conditional, unlisted, mine, *private):
         path.write_bytes(b"x")
     os.link(server.battleye_cfg, folder / "enlace-duro.cfg")
     set_access({
@@ -952,8 +952,10 @@ def test_only_administrators_can_write_in_the_folder_of_the_program(
         conditional: "D:(XA;;FA;;;WD;(Member_of {SID(BU)}))",
         unlisted: "D:NO_ACCESS_CONTROL",
         mine: f"D:(A;;FA;;;{me})",
-        # Con claves, y privada aunque otra cuenta la pueda cambiar.
-        copy: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;LS)",
+        # Con claves: otra cuenta las puede cambiar, pero los usuarios no las leen, o porque no están o porque se les niega.
+        private[0]: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;LS)",
+        private[1]: "D:(D;;FR;;;BU)(A;;0x1301bf;;;LS)",
+        private[2]: "D:(XD;;FR;;;BU;(Member_of {SID(BU)}))(A;;0x1301bf;;;LS)",
         # panel.toml y data, como los deja el instalador, y con la cuenta que arranca el panel.
         config: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;LS)",
         data: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)(A;OICI;FA;;;{me})",
@@ -967,7 +969,8 @@ def test_only_administrators_can_write_in_the_folder_of_the_program(
         assert _who_writes(folder, outside=data) <= ADMINS | {me}
         for path in (folder, exe, leftover, scripts, conditional, unlisted, mine):
             assert accounts(path) == {"SY", "BA", "BU"}, f"{path}: los demás solo leen"
-        assert accounts(copy) == {"SY", "BA"}, "lo privado no se abre"
+        for path in private:
+            assert accounts(path) == {"SY", "BA"}, f"{path}: lo privado no se abre"
         assert {path: after[path] for path in (config, data)} == {path: before[path] for path in (config, data)}
     finally:
         powershell(f"icacls '{folder}' /reset | Out-Null")
@@ -987,36 +990,52 @@ def test_a_folder_that_cannot_be_closed_stops_the_installation(server: DayzServe
 @pytest.mark.parametrize("where", ["la carpeta", "dentro", "mientras se cierra", "data", "dentro de data"])
 def test_a_link_in_the_folder_of_the_program_stops_the_installation(tmp_path: Path, where: str):
     """Lo de fuera sigue abierto, y un enlace lo crea cualquiera. En los datos de un panel que ya estaba, da igual."""
-    folder, outside = tmp_path / "SGPanel", tmp_path / "otra"
+    folder = tmp_path / "SGPanel"
+    # Uno lleva a la propia carpeta: seguirlo sería no acabar nunca.
+    outside = folder if where == "dentro" else tmp_path / "otra"
     outside.mkdir()
     links = {"la carpeta": folder, "data": folder / "data", "dentro de data": folder / "data" / "copias"}
     link = links.get(where, folder / "v3-deploy" / "mas")
     link.parent.mkdir(parents=True, exist_ok=True)
-    create = f"New-Item -ItemType Junction -Path '{link}' -Value '{outside}' | Out-Null; cmd.exe /c exit 0"
-    call = _protect(folder, data=folder / "data", takeown=create)
-    if where != "mientras se cierra":
+    create, fakes = f"New-Item -ItemType Junction -Path '{link}' -Value '{outside}' | Out-Null", ""
+    if where == "mientras se cierra":
+        # En el último momento: al cerrar una subcarpeta con permisos propios.
+        set_access({link.parent: "D:(A;OICI;0x1301bf;;;AU)"})
+        fakes = (
+            "$real = ${function:Set-ExactAcl}\n"
+            f"function Set-ExactAcl($path, $sddl) {{ if ($path -eq '{link.parent}') {{ {create} }}; & $real $path $sddl }}"
+        )
+    else:
         powershell(create)
-        call = _protect(folder, data=folder / "data")
+    takeown = 'Write-Host "takeown: $($args[1])"; cmd.exe /c exit 0'
+    call = _protect(folder, data=folder / "data", takeown=takeown, fakes=fakes)
     before = permissions(outside)
     try:
         code, output = _with_fake_scheduler(tmp_path, call, [])
+        *owned, last = output.splitlines()
         if where == "dentro de data":
-            assert (code, output) == (0, "sigue")
+            assert (code, last) == (0, "sigue")
         else:
-            assert code == 1 and output.startswith("ERROR: Esto es de otra cuenta, o es un enlace"), output
-            assert f": {link}. " in output
+            assert code == 1 and last.startswith("ERROR: Esto es de otra cuenta, o es un enlace"), output
+            assert f": {link}. " in last
+            # Si el enlace se pusiera a nombre de los administradores, la próxima vez pasaría por bueno.
+            closed = {folder, link.parent} if where == "mientras se cierra" else set()
+            assert set(owned) == {f"takeown: {path}" for path in closed}
         assert permissions(outside) == before
         assert (accounts(folder) == {"SY", "BA", "BU"}) == (where in ("mientras se cierra", "dentro de data"))
     finally:
         powershell(f"icacls '{folder}' /reset | Out-Null")
 
 
-@pytest.mark.parametrize("installed", [True, False], ids=["ya-habia-un-panel", "nueva"])
-def test_what_is_not_from_an_administrator_stops_the_installation(tmp_path: Path, installed: bool):
+@pytest.mark.parametrize(
+    ("where", "installed"), [("data", True), ("otra/data", True), ("data", False)],
+    ids=["ya-habia-un-panel", "con-los-datos-mas-adentro", "nueva"],
+)
+def test_what_is_not_from_an_administrator_stops_the_installation(tmp_path: Path, where: str, installed: bool):
     """Su dueño siempre podrá cambiarlo. Los datos son de la cuenta que arrancaba el panel, si ya había uno."""
     folder = tmp_path / "SGPanel"
-    data, script = folder / "data", folder / "v3-deploy" / "algo.ps1"
-    for path in (data / "panel.db", script, folder / "otra.dll"):
+    data = folder / where
+    for path in (data / "panel.db", folder / "v3-deploy" / "algo.ps1", folder / "otra.dll"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
     before = tree_access(folder)
@@ -1025,7 +1044,7 @@ def test_what_is_not_from_an_administrator_stops_the_installation(tmp_path: Path
 
     code, output = _with_fake_scheduler(tmp_path, _protect(folder, data=data if installed else "", fakes=nobody), [])
 
-    found = {folder, script.parent, script, folder / "otra.dll"} | (set() if installed else {data, data / "panel.db"})
+    found = {path for path in before if not installed or not path.is_relative_to(data)}
     listed = re.fullmatch(r"ERROR: Esto es de otra cuenta, .*?: (.*?)\. Borra .*", output)
     assert code == 1 and listed, output
     assert {Path(path) for path in listed[1].split(", ")} == found
@@ -1044,7 +1063,7 @@ def test_what_is_not_from_an_administrator_stops_the_installation(tmp_path: Path
 )
 def test_a_folder_with_more_than_the_panel_is_not_closed(tmp_path: Path, folder: str, dayz: str, closes: bool):
     """El servidor DayZ no podría guardar la partida. Y en la raíz de un disco no podría escribir nadie."""
-    fakes = 'function Get-ProgramItem {}; function Set-ExactAcl($path) { Write-Host "cerrada: $path" }'
+    fakes = 'function Get-ForeignItem {}; function Set-ExactAcl($path) { Write-Host "cerrada: $path" }'
     call = _protect(folder, dayz, rf"{dayz}\profiles", fakes=fakes)
 
     code, output = _with_fake_scheduler(tmp_path, call, [])

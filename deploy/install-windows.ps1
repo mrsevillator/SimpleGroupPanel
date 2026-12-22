@@ -254,21 +254,25 @@ function Show-OpenToUsers([string[]]$paths) {
 # Los dueños que valen: SYSTEM, los administradores y quien instala, que es uno de ellos.
 function Get-AdminSid { "S-1-5-18", "S-1-5-32-544", [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 
-# La carpeta del programa y lo que tiene dentro, menos los datos de un panel que ya estaba ($dataDir): ahí escribe la
-# cuenta que lo arranca, y no hay nada que ejecutar.
-function Get-ProgramItem([string]$dir, [string]$dataDir) {
-    $top = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.FullName -ne $dataDir -or $_.LinkType })
-    $deep = @($top | Where-Object { $_.PSIsContainer -and -not $_.LinkType } | Get-ChildItem -Recurse -Force)
-    @(Get-Item -LiteralPath $dir -Force) + $top + $deep
-}
-
-# Lo que es de otra cuenta, que siempre podrá cambiarlo, y los enlaces, que llevan a algo de fuera.
-function Get-ForeignItem([string]$dir, [string]$dataDir) {
+# Lo que hay en la carpeta del programa y es de otra cuenta, que siempre podrá cambiarlo, o es un enlace, que lleva a algo
+# de fuera. No se miran los datos de un panel que ya estaba ($dataDir): ahí escribe la cuenta que lo arranca, y no hay nada
+# que ejecutar. Con $close, cada cosa se cierra antes de mirar lo que tiene dentro: después ya nadie puede añadir nada.
+function Get-ForeignItem([string]$dir, [string]$dataDir, [scriptblock]$close) {
     $admins = Get-AdminSid
-    Get-ProgramItem $dir $dataDir | Where-Object {
-        ($_.LinkType -and $_.LinkType -ne "HardLink") -or
-            (New-Object Security.AccessControl.FileSecurity $_.FullName, "Owner").GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admins
-    } | ForEach-Object { $_.FullName }
+    $items = @(Get-Item -LiteralPath $dir -Force)
+    while ($items) {
+        $foreign = @($items | Where-Object {
+            ($_.LinkType -and $_.LinkType -ne "HardLink") -or
+                (New-Object Security.AccessControl.FileSecurity $_.FullName, "Owner").GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admins
+        } | ForEach-Object { $_.FullName })
+        $foreign
+        if ($close) {
+            if ($foreign) { return }
+            $items | ForEach-Object $close
+        }
+        $items = @($items | Where-Object { $_.PSIsContainer -and -not $_.LinkType } | Get-ChildItem -Force |
+            Where-Object { $_.FullName -ne $dataDir -or $_.LinkType })
+    }
 }
 
 # Sin `takeown /R`: seguiría los enlaces y cambiaría el dueño de lo que hay al otro lado.
@@ -313,17 +317,16 @@ function Protect-ProgramFolder([string]$dir, [string]$dataDir, [string[]]$dayz) 
         if (-not $foreign) {
             Set-AdminOwner $dir
             Set-ExactAcl $dir "$private(A;OICI;0x1200a9;;;BU)"
-            $foreign = @(Get-ForeignItem $dir $dataDir)  # otra vez: hasta aquí cualquiera podía añadir algo
-        }
-        if (-not $foreign) {
-            Get-ProgramItem $dir $dataDir | Where-Object { $_.FullName -ne $dir } | ForEach-Object {
+            # Otra vez, porque hasta aquí cualquiera podía añadir algo, y cerrando también lo de dentro.
+            $foreign = @(Get-ForeignItem $dir $dataDir {
                 Set-AdminOwner $_.FullName
                 if (Get-Writer $_.FullName | Where-Object { $_ -notin "S-1-5-18", "S-1-5-32-544" }) {
                     # Quedan los de la carpeta. Lo que no podía leer cualquiera sigue siendo privado: puede tener claves.
-                    $public = (Get-ExactAcl $_.FullName) -match '^$|;(BU|AU|WD)\)'
+                    $acl = Get-ExactAcl $_.FullName
+                    $public = $acl -match '^$|;(BU|AU|WD)\)' -and $acl -notmatch '\(X?D;'
                     Set-ExactAcl $_.FullName $(if ($public) { "D:" } else { $private })
                 }
-            }
+            })
         }
     } catch {
         Stop-Install "No he podido cambiar los permisos de ${dir}: $($_.Exception.Message.Trim()) SYSTEM arrancaría un programa que puede cambiar cualquiera, así que no sigo. No he copiado ni parado nada."

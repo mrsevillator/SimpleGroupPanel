@@ -62,6 +62,9 @@ bench("RONDA", async ({ open, part, recorded }) => {
     let states = p.count(API + "state");
     await p.advance(16000);
     check(p.count(API + "state") > states, "con /map colgado y el mapa abierto, /state debería seguir pidiéndose");
+    await p.advance(8000);
+    const status = await p.page.locator("#map-status").innerText();
+    check(/No se pudieron actualizar las posiciones/.test(status), "con /map más de 20 s sin contestar, el mapa debería avisar aunque se siga pidiendo; dice «" + status + "»");
     await p.tab("players");
     states = p.count(API + "state");
     await p.page.evaluate(() => document.querySelector("#refresh").click());

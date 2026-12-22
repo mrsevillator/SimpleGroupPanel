@@ -331,10 +331,12 @@
               <output id="zoom-level" aria-label="Zoom">100 %</output>
               <button id="zoom-in" class="icon-button" aria-label="Acercar" title="Acercar"><span data-icon="plus"></span></button>
             </div>
-            <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
-            <span id="map-coords" class="coords mono">X — · Z —</span>
+            <div class="map-actions">
+              <button id="fit-map" class="button"><span data-icon="fit"></span>Encuadrar todo</button>
+              <span id="map-coords" class="coords mono">X — · Z —</span>
+            </div>
           </div>
-          <p id="map-help" class="card-note">Arrastra para mover y usa la rueda para acercar. Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
+          <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
         </article>
         <aside class="card server-events" aria-labelledby="events-title">
           <div class="card-bar"><h2 id="events-title"><span id="events-title-icon" data-icon="log"></span><span id="players-title-icon" data-icon="users" hidden></span><span id="events-title-label">Eventos del servidor</span><span id="players-title-label" hidden>Jugadores en el mapa</span></h2><span id="events-title-meta" class="meta" data-local-zone>Hora local</span></div>

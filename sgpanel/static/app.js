@@ -930,8 +930,7 @@ function renderGroupRows() {
       [g.name, g.id, g.leader_name, g.leader_uid].some(matches) ||
       g.members?.some((member) => matches(member.name) || matches(member.steam64))));
   const count = $("#groups-count");
-  const summary = !groups ? "—" : needle || tier ?
-    `${number.format(visible.length)} de ${number.format(groups.length)}` : number.format(groups.length);
+  const summary = visible ? number.format(visible.length) : "—";
   if (count.textContent !== summary) count.textContent = summary;
   $("#groups-clear").disabled = !query && !tier;
   const onlineKnown = onlineListKnown();

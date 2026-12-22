@@ -194,7 +194,9 @@ function selectServer(id, loadTasks = true) {
   background.bitmap?.close();
   background.bitmap = background.configured = activeTip = null;
   camera.size = 0;
-  $("#map-coords").textContent = "X — · Z —";
+  mapPointer = lastMapCoordinates = null;
+  $("#map-coordinate-form").reset();
+  $("#map-coordinate-input").setCustomValidity("");
   clearServerEvents();
   if (eventHistory) resetEventHistory();
   indexPlayers();
@@ -4305,6 +4307,8 @@ const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
 let mapFrame = 0, mapError = null, activeTip = null;
+// El punto se guarda respecto al mapa: medir su caja en cada fotograma frenaría el arrastre.
+let mapPointer = null, lastMapCoordinates = null;
 let eventPin = null, pendingEventPin = null;
 let mapGroup = null;
 const eventCategories = {
@@ -4436,7 +4440,7 @@ function setupServerEvents() {
     const locate = event.target.closest("button.event-locate:enabled");
     if (!state.map || !locate) return;
     const item = locate.closest("li");
-    locateEvent({ entry: item.eventEntry, item });
+    locateMapPoint({ entry: item.eventEntry, item });
   });
 }
 function markLocatedItem(item) {
@@ -4456,7 +4460,7 @@ function clearEventPin() {
   $("#event-context span").textContent = "";
   scheduleMap();
 }
-function locateEvent(pin) {
+function locateMapPoint(pin) {
   const { entry, row, item } = pin;
   if (pin.player) entry.pos = pinPosition(pin);
   [camera.x, camera.z] = entry.pos;
@@ -4477,7 +4481,7 @@ function locateEvent(pin) {
   halo.style.animation = "none";
   void halo.offsetWidth; // Reinicia el pulso al localizar otro evento.
   halo.style.animation = "";
-  $("#event-context span").textContent = [pin.player ? "" : eventDate(entry.t), entry.name || entry.steam64, entry.text,
+  $("#event-context span").textContent = [entry.t == null ? "" : eventDate(entry.t), entry.name || entry.steam64, entry.text,
     `X ${Math.round(camera.x)}, Z ${Math.round(camera.z)}`].filter(Boolean).join(" · ");
   $("#event-return").hidden = !row;
   $("#event-context").hidden = false;
@@ -4623,7 +4627,7 @@ function locatePlayer(row) {
   const p = row.player, key = row.dataset.marker;
   showMapLayer(playerLayer(p));
   const { label, name, text } = playerPinText(p);
-  locateEvent({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
+  locateMapPoint({ entry: { pos: [p.x, p.z], name, text }, item: row, player: key, label });
 }
 function switchMapSide(tab) {
   for (const button of $$("#map-side-tabs [role=tab]")) {
@@ -4967,7 +4971,7 @@ async function loadEventHistory(more = false, retry = false) {
     }
   }
 }
-async function copyEventText(text) {
+async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
     toast("Copiado al portapapeles.");
@@ -5023,7 +5027,7 @@ function setupEventHistory() {
     apply();
   };
   $("#events-clear").onclick = () => { resetEventFilters(); apply(); search.focus(); };
-  $("#events-share").onclick = () => { syncEventLink(); copyEventText(location.href); };
+  $("#events-share").onclick = () => { syncEventLink(); copyText(location.href); };
   player.onclick = () => { player.hidden = true; apply(); search.focus(); };
   $("#detail-overview").addEventListener("click", ({ target }) => {
     if (!target.closest("#events-only") || !allowedView("events")) return;
@@ -5038,7 +5042,7 @@ function setupEventHistory() {
     if (button.dataset.steam) filterPlayer(button.dataset.steam, entry.name);
     if (button.matches(".event-copy")) {
       const fields = [eventDate(entry.t), ...Array.from(row.cells).slice(1, 5).map((cell) => cell.textContent.trim())];
-      copyEventText(fields.filter(Boolean).join(" · "));
+      copyText(fields.filter(Boolean).join(" · "));
     }
     if (button.matches(".event-point")) {
       pendingEventPin = { entry, row };
@@ -6169,7 +6173,7 @@ function setupPlayerHistory() {
     const owners = historyOwners(h, event);
     const parts = [eventDate(event.t), owners.length === 2 ? historyNames(h, event) : owners[0].name, event.text];
     if (event.pos) parts.push(historyCoords(event.pos));
-    copyEventText(parts.join(" · ").replace(/[\r\n]+/g, " "));
+    copyText(parts.join(" · ").replace(/[\r\n]+/g, " "));
   };
   $("#history-events").onclick = ({ target }) => {
     const button = target.closest("button");
@@ -6225,6 +6229,31 @@ function project(view, x, z) {
 }
 function worldAt(view, x, y) {
   return { x: (x - view.left) / view.scale, z: camera.size - (y - view.top) / view.scale };
+}
+function parseMapCoordinates(value) {
+  const text = value.trim().replace(/^(?:pos\s*=\s*)?<\s*([^<>]+?)\s*>$/i, "$1");
+  const labelled = /^x\s*[:=]?\s*([^,;·\s]+)\s*[,;·]?\s*z\s*[:=]?\s*(\S+)$/i.exec(text);
+  const parts = labelled ? labelled.slice(1) : text.trim().split(/\s*[,;]\s*|\s+/);
+  if ((parts.length !== 2 && parts.length !== 3) || !parts.every((part) => /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(part))) return null;
+  const coordinates = parts.map(Number);
+  // El ADM pone la altura después de X y Z.
+  return coordinates.every(Number.isFinite) ? coordinates.slice(0, 2) : null;
+}
+function withinMap(x, z) {
+  return x >= 0 && z >= 0 && x <= camera.size && z <= camera.size;
+}
+function renderMapCoordinates(view = mapReady() && mapView()) {
+  let cursor = null;
+  if (view && mapPointer) {
+    const { x, z } = worldAt(view, mapPointer.x, mapPointer.y);
+    if (withinMap(x, z)) cursor = lastMapCoordinates = [Math.round(x), Math.round(z)];
+  }
+  const shown = view && (mapPointer ? cursor : lastMapCoordinates);
+  const text = shown ? `X ${shown[0]} · Z ${shown[1]}` : "X — · Z —";
+  const readout = $("#map-coords").firstChild;
+  if (readout.data !== text) readout.data = text;
+  $("#map-copy-coordinates").disabled = !shown;
+  return cursor;
 }
 function fitMap() {
   camera.zoom = 1;
@@ -6457,7 +6486,7 @@ function updateMap(data, error, retryImage) {
       if (playerHistory?.data) playerHistory.fit = true;
     }
     if (pendingEventPin && state.tab === "map") {
-      locateEvent(pendingEventPin);
+      locateMapPoint(pendingEventPin);
       pendingEventPin = null;
     }
     if (mapGroup?.pending && state.tab === "map" && !playerHistory) fitMapGroup();
@@ -6542,12 +6571,13 @@ function drawMap() {
   const hidePin = !eventPin || !state.map || !!playerHistory;
   if (pin.hidden !== hidePin) pin.hidden = hidePin;
   const ready = mapReady();
+  let view = null;
   if (ready) {
     if (playerHistory?.fit) {
       playerHistory.fit = false;
       fitHistory();
     }
-    const view = mapView();
+    view = mapView();
     drawGrid(ctx, view);
     if (playerHistory) drawHistory(view, dpi);
     else enabled = drawMapOverlays(view);
@@ -6558,7 +6588,9 @@ function drawMap() {
   $("#zoom-out").disabled = !ready || camera.zoom <= 1;
   $("#zoom-in").disabled = !ready || camera.zoom >= 32;
   $("#fit-map").disabled = !ready;
+  $("#map-coordinate-input").disabled = $("#map-coordinate-go").disabled = !state.map;
   $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
+  renderMapCoordinates(view);
 }
 function stagePoint(event) {
   const bounds = $("#map-stage").getBoundingClientRect();
@@ -6607,7 +6639,9 @@ function setupMapGestures(stage) {
   stage.addEventListener("pointerdown", (event) => {
     if (!mapReady() || event.button !== 0 || pointers.size >= 2) return;
     stage.setPointerCapture(event.pointerId);
-    pointers.set(event.pointerId, stagePoint(event));
+    mapPointer = stagePoint(event);
+    renderMapCoordinates();
+    pointers.set(event.pointerId, mapPointer);
     if (pointers.size === 1) {
       moved = false;
       tapTarget = event.target.closest("button");
@@ -6628,9 +6662,8 @@ function setupMapGestures(stage) {
     if (!mapReady()) return;
     const pt = stagePoint(event);
     if (pointers.has(event.pointerId)) move(event.pointerId, pt);
-    const at = worldAt(mapView(), pt.x, pt.y);
-    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
-    $("#map-coords").firstChild.data = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
+    mapPointer = pt;
+    renderMapCoordinates();
   });
   function release(event) {
     if (!pointers.has(event.pointerId)) return;
@@ -6659,12 +6692,27 @@ function setupMapGestures(stage) {
 function setupMap() {
   const stage = $("#map-stage");
   setupPlayerHistory();
+  const coordinates = $("#map-coordinate-input");
   setupServerEvents();
   setupMapPlayers();
   new ResizeObserver(scheduleMap).observe(stage);
   $("#zoom-in").addEventListener("click", () => zoomMap(1.5));
   $("#zoom-out").addEventListener("click", () => zoomMap(1 / 1.5));
   $("#fit-map").addEventListener("click", () => { if (playerHistory) fitHistory(); else fitMap(); scheduleMap(); });
+  coordinates.addEventListener("input", () => coordinates.setCustomValidity(""));
+  $("#map-coordinate-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.map) return;
+    const position = parseMapCoordinates(coordinates.value);
+    if (!position) return invalid(coordinates, "Introduce X y Z. Por ejemplo, 1234, 5678.");
+    if (!withinMap(...position)) return invalid(coordinates, `X y Z deben estar entre 0 y ${camera.size} m en este mapa.`);
+    lastMapCoordinates = position.map(Math.round);
+    locateMapPoint({ entry: { pos: position }, label: "Coordenadas" });
+    stage.focus({ preventScroll: true });
+  });
+  $("#map-copy-coordinates").addEventListener("click", () => {
+    if (lastMapCoordinates) copyText(lastMapCoordinates.join(", "));
+  });
   $("#map-layers").addEventListener("change", (event) => {
     const input = event.target;
     if (input.dataset.layer) layers[input.dataset.layer] = input.checked;
@@ -6681,10 +6729,19 @@ function setupMap() {
     zoomMap(event.deltaY < 0 ? 1.2 : 1 / 1.2, stagePoint(event));
   }, { passive: false });
   setupMapGestures(stage);
-  stage.addEventListener("pointerleave", () => { $("#map-coords").textContent = "X — · Z —"; });
+  stage.addEventListener("pointerleave", () => { mapPointer = null; renderMapCoordinates(); });
   stage.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && activeTip) { activeTip = null; displayTip(); return; }
     if (!mapReady() || event.target !== stage) return;
+    if (event.ctrlKey || event.metaKey) {
+      if (event.key.toLowerCase() !== "c" || event.altKey || event.shiftKey || event.repeat || !document.getSelection()?.isCollapsed) return;
+      const position = renderMapCoordinates();
+      if (position) {
+        event.preventDefault();
+        copyText(position.join(", "));
+      }
+      return;
+    }
     const step = 60 / mapView().scale;
     switch (event.key) {
       case "+": case "=": zoomMap(1.5); break;

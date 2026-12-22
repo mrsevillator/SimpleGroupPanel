@@ -822,7 +822,14 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
   .map-touch-help { display: inline; }
   .map-mouse-help { display: none; }
 }
-.coords { margin-left: auto; color: var(--muted); font-size: 12px; }
+#map-coordinate-form, .map-coordinate-readout { display: flex; align-items: center; gap: 6px; }
+#map-coordinate-form { flex: 1 1 230px; }
+#map-coordinate-input {
+  width: 100%; min-width: 0; min-height: 31px; border: 1px solid var(--edge); padding: 5px 8px; background: var(--inset);
+}
+#map-coordinate-go { flex: none; }
+.map-coordinate-readout { margin-inline-start: auto; }
+.coords { color: var(--muted); font-size: 12px; }
 .server-events { display: flex; flex-direction: column; min-height: 0; }
 .map-side-tabs { margin: 0; padding-inline: var(--s3); gap: 0; }
 .map-side-tabs button { flex: 1 1 0; justify-content: center; min-height: 38px; }
@@ -925,7 +932,7 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 #menu-name { width: 100%; font-size: 15px; overflow-wrap: anywhere; max-height: 4.35em; overflow-y: auto; }
 #player-menu .button { flex: 1 1 auto; min-height: 40px; }
 #player-menu [data-player-action=compare] { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.in-history :is(.server-events, .layers, #event-context, #map-help, #map-status) { display: none; }
+.in-history :is(.server-events, .layers, #event-context, #map-coordinate-form, #map-help, #map-status) { display: none; }
 .in-history #map-stage { height: clamp(370px, 100dvh - 370px, 900px); }
 #history-route, #history-active, #history-marks, #history-cursor, #history-cursor-b { position: absolute; top: 0; left: 0; pointer-events: none; }
 #history-marks { width: 100%; height: 100%; z-index: 1; }
@@ -1060,7 +1067,7 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
   .in-history .map-toolbar { display: flex; justify-content: space-between; gap: 4px; padding: 6px 10px; }
   .in-history .zoom-tools { margin: 0; box-shadow: none; }
   .in-history .map-actions { padding: 0; border: 0; }
-  .in-history #map-coords { display: none; }
+  .in-history .map-coordinate-readout { display: none; }
   .in-history #fit-map { min-height: 46px; padding-inline: 7px; background: var(--surface); }
   #map-history > .card-bar { position: absolute; inset: 0 0 auto; gap: 4px; padding: 4px 5px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
   #map-history .card-bar .button { min-height: 40px; padding-inline: 8px; }
@@ -1903,7 +1910,6 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   /* El ajuste táctil de Chromium puede atraer al mapa toques a unos 10 px de su borde. */
   #map-stage { height: clamp(60dvh, 100dvh - 144px, 66dvh); margin-inline: 12px; }
   .zoom-tools { margin-right: 24px; }
-  .coords { margin-left: 0; }
 }
 @media (max-width: 700px) {
   :root { --gutter: 12px; --s6: 16px; }

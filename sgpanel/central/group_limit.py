@@ -170,7 +170,7 @@ def evaluate(cfg: Any, store: Any, now: float) -> dict[str, Any]:
         server_id = server.id
         if not store.is_fresh(server_id, moment):
             continue
-        snap = store.latest(server_id) or {}
+        snap = store.photo(server_id) or {}
         state = snap.get("state")
         if not isinstance(state, dict):
             continue

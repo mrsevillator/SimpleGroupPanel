@@ -345,7 +345,7 @@
     const button = node(`chatty-${name}-channel`).getBoundingClientRect();
     const options = node(`chatty-${name}-options`);
     const top = Math.max(0, document.querySelector(".topbar").getBoundingClientRect().bottom);
-    const bottom = Math.min(window.innerHeight, document.querySelector(".statusline").getBoundingClientRect().top);
+    const bottom = Math.min(window.innerHeight - (node("mobile-nav")?.offsetHeight || 0), document.querySelector(".statusline").getBoundingClientRect().top);
     if (button.bottom <= top || button.top >= bottom) return showPicker(null);
     const above = button.top - top;
     const below = bottom - button.bottom;

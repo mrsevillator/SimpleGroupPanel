@@ -131,6 +131,12 @@ Requiere `m_EventsEnabled = true` en la config del mod (por defecto está apagad
 - `GET /api/incidents?state=open|seen|closed|all&severity=critical|warning&limit=` (sesión) devuelve `{incidents, count, counts, rules, ingest, evaluated_at, evaluated_iso}`. `POST /api/incidents/{id}/seen` y `POST /api/incidents/{id}/close {"note": "..."}` (sesión y CSRF; la nota es obligatoria, ≤ 500 caracteres) escriben en la incidencia y en la auditoría. `GET /api/state` añade `incidents: {open_critical, open_warning}` para el contador de la cabecera.
 - Las reglas se evalúan al arrancar y cada `[incidents] interval_seconds` (30 s por defecto) en una tarea de fondo.
 
+## Historial de los grupos
+
+El central guarda lo que le pasa a cada grupo: cuándo se creó, quién entra y sale, los cambios de líder, de nombre y de nivel, y cuándo se sube o se baja la bandera. Lo deduce comparando cada foto con la anterior, así que por sí solo no sabe quién lo hizo ni ve lo que pasa entre dos fotos.
+
+Para que salga también el autor, el motivo y la hora exacta hacen falta dos cosas: `m_EventsEnabled = true` en la config del mod y una versión de SimpleGroup que escriba los eventos de grupo (`docs/SPEC-V2.md` §3). En el panel no hay que configurar nada: basta con que el agente y el central lleven esta versión. Con un mod anterior, el historial sigue como siempre.
+
 ## Mapa
 
 El repositorio **no** incluye ninguna textura del juego (son de Bohemia Interactive). La imagen del terreno puede llegar por dos vías:

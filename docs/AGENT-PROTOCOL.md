@@ -42,6 +42,7 @@ Sent every `publish_seconds` (default 5) per server. Body (`tests/fixtures/agent
 | `state` | object | `Panel.build_state()` minus `players[].steam_name` / `players[].avatar_url` (central fills them) and minus `incidents` (see `incidents`) |
 | `map` | object | `sources.mapdata.build_map(...)` result, without the image |
 | `events` | object | `{"after": <cursor sent last time or null>, "items": [...], "cursor": <new cursor>}`: ServerLog entries newer than `after`, at most 500 per snapshot, oldest first. **Each item carries its own `cursor`** (stable, monotonic per agent process); the batch `cursor` equals the last item's |
+| `mod_events` | object | **Only when the central asks for it** (see the response). `{"after": <cursor the central returned>, "items": [...], "cursor": <new cursor>}`: the lines of the mod's event log about groups and flags (`docs/SPEC-V2.md` §3), as the mod wrote them, oldest first, at most 500 per snapshot. `cursor` also moves past lines of other types, which are not sent |
 | `incidents` | list | Open incidents from the agent's local engine (rules read_only, save_failed, build_blocked, drop_blocked, flag_expiring), each `{id, kind, severity, title, opened_at, details}` |
 
 Response 200: `{"ok": true, "events_cursor": "<last cursor the central stored>"}`. The agent sends the next
@@ -49,6 +50,14 @@ Response 200: `{"ok": true, "events_cursor": "<last cursor the central stored>"}
 by `(server_id, item.cursor)`, so a resent batch that overlaps stored events never stores them twice. A
 cursor the central does not recognise (agent restarted) is accepted as a new sequence. A restarted agent
 reads its log again and sends it all, so an item with the same `t` and `raw` as a stored one is skipped.
+
+The response also carries `"mod_events_cursor"`, which asks for `mod_events` in the next snapshot:
+
+- A string is where the central left off (`""` = nothing stored yet). The agent sends what comes after it.
+- `null` or a missing key (an older central) means "do not send them", and the body goes without `mod_events`.
+- The central takes a batch only if its `after` is the cursor it has stored, and saves the new cursor
+  together with the events. A lost response or a restart on either side neither repeats nor loses events.
+- An agent that does not send `mod_events` is fine: the group history then comes only from the snapshots.
 
 ### `GET /agent/v1/commands?server_id=<id>&wait=<s>`
 

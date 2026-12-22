@@ -130,14 +130,20 @@ def _required_server_id(body: dict[str, Any]) -> str:
 async def api_agent_snapshot(
     request: Request, agent: AgentSpec = Depends(require_agent)
 ) -> JSONResponse:
-    """Guarda la última foto y devuelve el último cursor de eventos almacenado."""
+    """Guarda la última foto y devuelve los últimos cursores de eventos almacenados."""
     body = await _json_object(request)
     server_id = _required_server_id(body)
     require_server(agent, server_id, request)
 
     # Tipos del contrato: los contenedores que se guardan, estrictos; las
     # cadenas informativas (agent_id/version, sent_at) se aceptan tal cual.
-    for key, kind in (("state", dict), ("map", dict), ("events", dict), ("incidents", list)):
+    for key, kind in (
+        ("state", dict),
+        ("map", dict),
+        ("events", dict),
+        ("incidents", list),
+        ("mod_events", dict),
+    ):
         value = body.get(key)
         if value is not None and not isinstance(value, kind):
             raise HTTPException(400, f"{key} inválido")
@@ -151,8 +157,8 @@ async def api_agent_snapshot(
     payload = dict(body)
     payload["server_id"] = server_id
     payload["agent_id"] = agent.id
-    cursor = await asyncio.to_thread(central.ingest_snapshot, payload)
-    return JSONResponse({"ok": True, "events_cursor": cursor})
+    cursors = await asyncio.to_thread(central.ingest_snapshot, payload)
+    return JSONResponse({"ok": True, **cursors})
 
 
 @router.get("/agent/v1/commands")

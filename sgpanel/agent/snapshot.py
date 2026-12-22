@@ -12,6 +12,8 @@ Se construye a partir de un `Panel` ya existente:
 - `incidents`: incidencias abiertas del motor local, con los `kind` del
   contrato (`read_only`, `save_failed`, `build_blocked`, `drop_blocked`,
   `flag_expiring`).
+- `mod_events`: lo que el mod ha escrito sobre los grupos y sus banderas
+  (`sources/events.py:GROUP_TYPES`). Solo si el central lo pide.
 
 Nada de este módulo toca la red: el `runner` envía el cuerpo.
 """
@@ -19,6 +21,7 @@ Nada de este módulo toca la red: el `runner` envía el cuerpo.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 from typing import Any, Callable
 
@@ -28,7 +31,9 @@ from ..sources import heartbeat
 from ..sources import mapdata
 from .config import AgentConfig
 
-#: Tope de eventos por snapshot (contrato).
+logger = logging.getLogger("sgpanel.agent")
+
+#: Tope de eventos por snapshot (contrato), en cada una de las dos listas.
 EVENTS_LIMIT = 500
 
 #: `rule` del motor local -> `kind` del contrato.
@@ -47,6 +52,17 @@ def iso_z(stamp: float | None) -> str | None:
         return None
     moment = dt.datetime.fromtimestamp(float(stamp), dt.timezone.utc)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def mod_events(panel, after: str) -> dict[str, Any]:
+    """Eventos de grupo del registro del mod posteriores a `after`."""
+    try:
+        panel.events.poll()
+        items, cursor = panel.events.group_events(after, EVENTS_LIMIT)
+    except Exception:  # noqa: BLE001 - sin estos eventos la foto sale igual
+        logger.exception("no se pudo leer el registro de eventos del mod")
+        items, cursor = [], after
+    return {"after": after, "items": items, "cursor": cursor}
 
 
 def open_incidents(cfg) -> list[dict[str, Any]]:
@@ -83,7 +99,15 @@ class SnapshotBuilder:
         self._clock = clock if clock is not None else time.time
         self.seq = 0
 
-    def build(self, panel, agent: AgentConfig, *, after: str | None = None) -> dict[str, Any]:
+    def build(
+        self,
+        panel,
+        agent: AgentConfig,
+        *,
+        after: str | None = None,
+        mod_after: str | None = None,
+    ) -> dict[str, Any]:
+        """`mod_after`: hasta dónde tiene el central los eventos del mod; None = no los pide."""
         cfg = panel.cfg
         self.seq += 1
 
@@ -107,7 +131,7 @@ class SnapshotBuilder:
 
         items, cursor = panel.serverlog.since(after, limit=EVENTS_LIMIT)
 
-        return {
+        body = {
             "server_id": agent.server_id,
             "agent_id": agent.id,
             "agent_version": __version__,
@@ -118,3 +142,6 @@ class SnapshotBuilder:
             "events": {"after": after, "items": items, "cursor": cursor},
             "incidents": open_incidents(cfg),
         }
+        if mod_after is not None:
+            body["mod_events"] = mod_events(panel, mod_after)
+        return body

@@ -67,9 +67,15 @@ class SnapshotBench:
         source: str | None = "slplayers",
         status: str = "ok",
         rcon_ok: bool = True,
+        sent_at: float | None = None,
+        mod_events: Any = None,
         **payload: Any,
-    ) -> None:
-        body = snapshot_payload(server_id, groups=list(groups), sent_at=self.clock(), **payload)
+    ) -> dict[str, Any]:
+        """Manda una foto y devuelve la respuesta del central."""
+        sent = self.clock() if sent_at is None else sent_at
+        body = snapshot_payload(server_id, groups=list(groups), sent_at=sent, **payload)
+        if mod_events is not None:
+            body["mod_events"] = mod_events
         health = body["state"]["health"]
         health["groups"]["status"] = status
         health["rcon"]["ok"] = rcon_ok
@@ -78,3 +84,4 @@ class SnapshotBench:
         token = TOKEN_A if server_id == "nexo-1" else TOKEN_B
         response = self.client.post("/agent/v1/snapshot", json=body, headers=bearer(token))
         assert response.status_code == 200, response.text
+        return response.json()

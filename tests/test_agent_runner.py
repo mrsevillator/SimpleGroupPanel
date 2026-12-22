@@ -281,7 +281,7 @@ def test_unexpected_local_error_backs_off_without_stopping_the_loop(env) -> None
     class Boom:
         calls = 0
 
-        def build(self, panel, agent, *, after=None):
+        def build(self, panel, agent, **_cursors):
             Boom.calls += 1
             raise RuntimeError("boom local")
 

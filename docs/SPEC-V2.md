@@ -195,6 +195,9 @@ el panel borra los de más de 30 días.
 {"v": 1, "t": "2026-12-09T18:40:12Z", "type": "member_removed", "group": "<groupID>", "uid": "<steam64>", "by": "<steam64|admin|system>", "reason": "left|kicked|admin|last_member"}
 ```
 
+`uid` es a quién le pasa y `by` quién lo hizo: un Steam64, `admin` (una orden del panel) o `system` (el
+propio mod). En `all-types.jsonl` (`tests/fixtures/events/`) hay un ejemplo de cada tipo.
+
 Tipos de V2 (solo los que necesitan las reglas elegidas por el dueño, §4):
 
 | `type` | Dónde se engancha en el mod | Campos extra |
@@ -203,8 +206,32 @@ Tipos de V2 (solo los que necesitan las reglas elegidas por el dueño, §4):
 | `save_failed` | fallo de `SaveGroups` | `detail` |
 | `read_only` | arranque con `m_GroupsLoadFailed` | — |
 
-El formato admite más tipos (altas, bajas, líder, disoluciones) para versiones posteriores sin cambiar
-la versión `v`.
+Tipos del historial de cada grupo y de su bandera. Todos llevan `group` y `by`:
+
+| `type` | Qué cuenta | Campos extra |
+|---|---|---|
+| `group_created` | puso la bandera (`placed`) o reclamó una abandonada (`claimed`) | `how`, `tier` |
+| `group_renamed` | el líder le puso nombre. Solo pasa una vez: antes el mod usa uno provisional que empieza por `#TEMP#` | `name` |
+| `member_added` | entró un miembro | `uid` |
+| `member_removed` | salió, lo expulsaron o lo quitó una orden del panel | `uid`, `reason` (`left`, `kicked`, `admin`, `last_member`) |
+| `leader_changed` | `uid` es ahora el líder y `from` el anterior | `uid`, `from`, `reason` (`transferred`, `leader_left`) |
+| `flag_upgraded` | la bandera cambió de nivel | `from`, `to` (niveles) |
+| `flag_raised`, `flag_lowered` | subieron o bajaron la bandera | `from`, `to` (porcentaje de 0 a 100), `expires_at` (segundos Unix UTC) |
+| `group_dissolved` | el grupo dejó de existir | `reason` (`flag_deleted`, `orphan`, `stale`, `admin`, `last_member`, `leader_destroy`), `name`, `tier` |
+
+- Quien funda el grupo no genera `member_added`: ya lo dice `group_created`.
+- Si se va el último miembro salen dos líneas: `member_removed` y `group_dissolved`, las dos con `last_member`.
+- `flag_deleted` lleva en `by` a quien destruyó la bandera sin ser el líder, si el mod lo sabe; con `system`,
+  caducó o no se sabe quién fue.
+- Los pasos seguidos de un mismo jugador al subir o bajar la bandera se juntan en una línea, que se
+  escribe al llegar al tope, al cambiar de sentido, con otro evento del grupo o tras 15 s sin pasos.
+
+El panel los usa para el historial del grupo. El central ya deduce los cambios comparando fotos, así que
+el mismo cambio le puede llegar por los dos caminos: si el evento y la foto se llevan menos de 12 minutos,
+es una sola fila, con el autor, el motivo y la hora del evento. Un mod que no escriba estos tipos deja el
+historial como estaba, sin autor.
+
+El formato admite más tipos sin cambiar la versión `v`.
 
 Activación con `m_EventsEnabled` (por defecto false), misma migración de config que el canal.
 **[DESIGN]**: los nombres de función son los del council; la sesión del mod cita `path:line` reales.

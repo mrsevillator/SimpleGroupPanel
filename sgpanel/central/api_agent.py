@@ -151,7 +151,7 @@ async def api_agent_snapshot(
     payload = dict(body)
     payload["server_id"] = server_id
     payload["agent_id"] = agent.id
-    cursor = await asyncio.to_thread(central.store.apply_snapshot, payload)
+    cursor = await asyncio.to_thread(central.ingest_snapshot, payload)
     return JSONResponse({"ok": True, "events_cursor": cursor})
 
 

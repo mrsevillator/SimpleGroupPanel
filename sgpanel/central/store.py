@@ -694,4 +694,7 @@ class Store:
             ).fetchall()
         finally:
             conn.close()
-        return [dict(row) for row in rows]
+        return [
+            {**dict(row), "evidence": audit._loads_evidence(row["evidence"])}  # noqa: SLF001
+            for row in rows
+        ]

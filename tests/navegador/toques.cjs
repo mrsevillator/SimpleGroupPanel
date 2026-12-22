@@ -8,8 +8,9 @@
 "use strict";
 const fs = require("node:fs"), os = require("node:os"), path = require("node:path"), { bench } = require("./banco.cjs");
 const FOLDER = process.env.SALIDA || path.join(os.tmpdir(), "sgpanel-toques"), old = process.argv.includes("--viejo") || process.env.VIEJO;
-const only = process.argv.includes("--distintos") && new Set(JSON.parse(fs.readFileSync(path.join(FOLDER, "distintos.json"), "utf8")));
-const save = (result) => { fs.mkdirSync(FOLDER, { recursive: true }); fs.writeFileSync(path.join(FOLDER, old ? "viejo.json" : "hoy.json"), JSON.stringify(result, null, 1)); };
+const FILE = path.join(FOLDER, old ? "viejo.json" : "hoy.json"), read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const only = process.argv.includes("--distintos") && new Set(read(path.join(FOLDER, "distintos.json")));
+const save = (result) => { fs.mkdirSync(FOLDER, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(result, null, 1)); };
 process.env.PANEL_API ||= path.join(__dirname, "api-lleno.json"); // Con datos en todas las secciones.
 const PERIODIC = /^GET \/api\/(me|servers|servers\/[^/]+\/(state|map)|chat\/unread|chat\/messages|tasks\/mentions|social\/alerts\/count|servers\/[^/]+\/incidents)$|^POST \/api\/(session\/touch|chat\/read)$/;
 const helpers = () => {
@@ -34,7 +35,7 @@ bench("TOQUES", async ({ open }) => {
   const answers = { "GET /api/chatty/channels": { status: 200, body: { enabled: true, max_channels: 10, channels: [{ id: "1", login: "canal_uno", display_name: "Canal Uno", enabled: true }, { id: "2", login: "canal_dos", display_name: "Canal Dos", enabled: true }] } } };
   for (const path of ["present", "matches", "events", "accounts"]) answers["GET /api/chatty/" + path] = nothing;
   const views = (process.env.VISTAS || "social,players,groups,map,events,ranking,tasks,incidents,bans,lists,chat,chatty,sessions,audit,access").split(",");
-  const result = {}, queue = [], errors = [];
+  const result = only ? Object.fromEntries(Object.entries(read(FILE)).filter(([key]) => !only.has(key))) : {}, queue = [], errors = [];
   const start = async (view) => { const p = await open({ width: 390, height: 844, touch: true, answers, init: helpers }); await p.tab(view); await p.page.waitForTimeout(500); return p; };
   const tap = async (p, at) => {
     const spot = await p.page.evaluate((a) => T.aim(a), at); if (!spot) return "no está"; if (!spot.free) return "tapado por " + spot.over;
@@ -67,7 +68,7 @@ bench("TOQUES", async ({ open }) => {
     if (p) await p.close();
   };
   // Repetir solo unas claves: cada una lleva dentro su sección y los pasos.
-  if (only) for (const key of only) { const [view, ...steps] = key.split(" › "); queue.push({ view, steps: steps.map((s) => ({ name: s.slice(0, s.lastIndexOf(" {#")), at: s.slice(s.lastIndexOf(" {") + 2, -1) })) }); }
+  if (only) for (const key of only) { const [view, ...steps] = key.split(" › "); queue.push({ view, steps: steps.map((s) => ({ name: s.slice(0, s.lastIndexOf(" {")), at: s.slice(s.lastIndexOf(" {") + 2, -1) })) }); }
   else for (const view of views) { const p = await start(view); for (const n of pick(await p.page.evaluate(() => T.list()))) queue.push({ view, steps: [n] }); await p.close(); }
   console.log(queue.length + " botones de primer nivel"); let idle = 0; const hands = Number(process.env.A_LA_VEZ || 6);
   await Promise.all(Array.from({ length: hands }, async () => { for (;;) { await work(); idle++; await new Promise((r) => setTimeout(r, 1500)); if (!queue.length && idle >= hands) return; idle--; } }));

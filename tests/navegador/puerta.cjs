@@ -34,7 +34,7 @@ const run = (task) => new Promise((done) => {
     console.log(`${ok ? "bien" : "MAL "}  ${task.name} · ${((Date.now() - start) / 1000).toFixed(1)} s`);
     if (!ok || ALONE.includes(task.name)) console.log(out.trimEnd().replace(/^/gm, "      "));
     // En GitHub, cada fallo sale también en la página de la PR.
-    if (!ok && process.env.GITHUB_ACTIONS) for (const line of out.match(/^FALLO .*$/gm) || ["No ha terminado bien."]) console.log(`::error title=${task.name}${old ? " (Safari 16.4)" : ""}::${line.replace(/^FALLO /, "").replace(/%/g, "%25")}`);
+    if (!ok && process.env.GITHUB_ACTIONS) for (const line of out.match(/^(?:FALLO|FAILED) .*$/gm) || ["No ha terminado bien."]) console.log(`::error title=${task.name}${old ? " (Safari 16.4)" : ""}::${line.replace(/^\w+ /, "").replace(/%/g, "%25")}`);
     if (process.env.SALIDA) { fs.mkdirSync(process.env.SALIDA, { recursive: true }); fs.writeFileSync(path.join(process.env.SALIDA, task.name.replace(/[^\w-]+/g, "_") + ".txt"), out); }
     done(ok);
   };

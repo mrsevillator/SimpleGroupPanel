@@ -5,6 +5,7 @@
 //   node tests/navegador/<prueba>.cjs --viejo           imitando a Safari 16.4 (lo mismo que VIEJO=1)
 // Variables de entorno: UI_SHOTS=<carpeta> guarda capturas. PANEL_STATIC=<carpeta sgpanel/static> prueba otra copia del panel. PANEL_API=<fichero>
 // contesta con otras respuestas grabadas. CHROMIUM_PATH=<ejecutable> usa otro Chromium en vez del que instala Playwright. TROZO=2/3 hace el segundo tercio.
+// TARDE=400 retrasa al azar cada respuesta, de 200 a 400 ms: si algo falla solo así, la prueba no espera a que lleguen los datos.
 "use strict";
 const fs = require("node:fs"), path = require("node:path");
 const { chromium } = require("playwright-core");
@@ -125,6 +126,7 @@ async function bench(name, test) {
       const call = { method, path: url.pathname, search: url.search, body, done: false, at: Date.now() };
       calls.push(call);
       const saved = recorded[key + url.search] || recorded[key] || recorded[Object.keys(recorded).find((k) => k.split("?")[0] === key)];
+      if (process.env.TARDE) await new Promise((r) => setTimeout(r, process.env.TARDE * (.5 + Math.random() / 2)));
       let answer = answers[key];
       if (typeof answer === "function") answer = await answer({ n, url, body, recorded: copy(saved?.body ?? null) });
       if (answer === HANG) return;

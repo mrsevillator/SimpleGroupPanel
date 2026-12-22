@@ -3881,7 +3881,7 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
-let mapFrame = 0, mapError = "", activeTip = null, drag = null;
+let mapFrame = 0, mapError = "", activeTip = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
@@ -4629,8 +4629,10 @@ function zoomMap(factor, point) {
   if (!state.map) return;
   const view = mapView();
   const pivot = point || { x: view.w / 2, y: view.h / 2 };
-  const anchor = worldAt(view, pivot.x, pivot.y);
-  const next = clamp(camera.zoom * factor, 1, 32);
+  placeMap(view, worldAt(view, pivot.x, pivot.y), pivot, camera.zoom * factor);
+}
+function placeMap(view, anchor, pivot, zoom) {
+  const next = clamp(zoom, 1, 32);
   const scale = view.scale * next / camera.zoom;
   camera.zoom = next;
   camera.x = clamp(anchor.x - (pivot.x - view.w / 2) / scale, 0, camera.size);
@@ -4741,6 +4743,7 @@ function drawGrid(ctx, view) {
   const labelX = Math.max(left, 0) + 4;
   ctx.font = "11px " + colors.getPropertyValue("--mono");
   const label = (value, x, y) => {
+    if (h > w && (y < top + 10 || x + ctx.measureText(value).width > Math.min(w, left + side))) return;
     ctx.strokeStyle = gridBackgroundColor; ctx.lineWidth = 3;
     ctx.strokeText(value, x, y);
     ctx.fillStyle = (gridTextColor ??= colors.color); ctx.fillText(value, x, y);
@@ -4835,16 +4838,58 @@ function updateMap(data, error, retryImage) {
   renderDetail();
   scheduleMap();
 }
-function displayTip() {
+function displayTip(view) {
   const tip = $("#map-tip");
   const marker = activeTip && markers.get(activeTip);
-  if (!marker || marker.hidden || state.tab !== "map") { tip.hidden = true; return; }
-  tip.textContent = markerLabel(marker.layer === "flags" ? "flag" : "player", marker.item);
-  tip.hidden = false;
-  const stage = $("#map-stage");
-  const x = parseFloat(marker.style.left), y = parseFloat(marker.style.top);
-  tip.style.left = clamp(x + 14, 4, Math.max(4, stage.clientWidth - tip.offsetWidth - 4)) + "px";
-  tip.style.top = clamp(y - tip.offsetHeight - 8, 4, Math.max(4, stage.clientHeight - tip.offsetHeight - 4)) + "px";
+  if (!marker || marker.hidden || marker.offscreen || state.tab !== "map") {
+    if (!tip.hidden) tip.hidden = true;
+    return;
+  }
+  const text = markerLabel(marker.layer === "flags" ? "flag" : "player", marker.item);
+  if (tip.textContent !== text) tip.textContent = text;
+  if (tip.hidden) tip.hidden = false;
+  view ??= mapView();
+  const { x, y } = project(view, marker.item.x, marker.item.z);
+  tip.style.left = clamp(x + 14, 4, Math.max(4, view.w - tip.offsetWidth - 4)) + "px";
+  tip.style.top = clamp(y - tip.offsetHeight - 8, 4, Math.max(4, view.h - tip.offsetHeight - 4)) + "px";
+}
+function drawMapOverlays(view) {
+  // El desplazamiento es común. Las posiciones dentro de la capa sólo cambian al variar la escala o los datos.
+  const local = { ...view, left: 0, top: 0 };
+  $("#markers").style.transform = `translate3d(${view.left}px, ${view.top}px, 0)`;
+  let enabled = 0;
+  for (const node of markers.values()) {
+    const item = node.item;
+    const visible = layers[node.layer] && (node.layer !== "flags" || !hiddenTiers.has(item.tier));
+    if (node.hidden !== !visible) node.hidden = !visible;
+    if (!visible) continue;
+    enabled++;
+    const { x, y } = project(local, item.x, item.z);
+    // Cambiar [hidden] en cada cruce del borde invalida estilos de todo el panel.
+    const offscreen = x + view.left < 0 || x + view.left > view.w || y + view.top < 0 || y + view.top > view.h;
+    if (node.offscreen !== offscreen) {
+      node.offscreen = offscreen;
+      node.style.display = offscreen ? "none" : "";
+    }
+    if (!offscreen && (node.mapX !== x || node.mapY !== y)) {
+      node.mapX = x;
+      node.mapY = y;
+      node.style.left = x + "px";
+      node.style.top = y + "px";
+    }
+  }
+  if (eventPin) {
+    const pin = $("#event-pin"), pt = project(view, ...pinPosition(eventPin));
+    pin.style.left = pt.x + "px";
+    pin.style.top = pt.y + "px";
+    // La etiqueta cambia de lado cerca del borde para no salirse del lienzo.
+    const label = pin.querySelector(".pin-label");
+    label.style.maxWidth = Math.min(240, Math.max(pt.x, view.w - pt.x) - 24) + "px";
+    pin.classList.toggle("flip-x", pt.x + 24 + label.offsetWidth > view.w && pt.x > view.w / 2);
+    pin.classList.toggle("flip-y", pt.y < 46);
+  }
+  displayTip(view);
+  return enabled;
 }
 function drawMap() {
   const stage = $("#map-stage"), canvas = $("#terrain");
@@ -4857,28 +4902,13 @@ function drawMap() {
   ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
   let enabled = 0;
   const pin = $("#event-pin");
-  pin.hidden = !eventPin || !state.map;
+  const hidePin = !eventPin || !state.map;
+  if (pin.hidden !== hidePin) pin.hidden = hidePin;
   if (state.map) {
     const view = mapView();
     drawGrid(ctx, view);
-    if (eventPin) {
-      const pt = project(view, ...pinPosition(eventPin));
-      pin.style.left = pt.x + "px";
-      pin.style.top = pt.y + "px";
-      // La etiqueta cambia de lado cerca del borde para no salirse del lienzo.
-      const label = pin.querySelector(".pin-label");
-      pin.classList.toggle("flip-x", pt.x + 24 + label.offsetWidth > view.w && pt.x > view.w / 2);
-      pin.classList.toggle("flip-y", pt.y < 46);
-    }
-    for (const node of markers.values()) {
-      const item = node.item;
-      const visible = layers[node.layer] && (node.layer !== "flags" || !hiddenTiers.has(item.tier));
-      if (visible) enabled++;
-      const pt = project(view, item.x, item.z);
-      node.hidden = !visible || pt.x < 0 || pt.x > view.w || pt.y < 0 || pt.y > view.h;
-      if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
-    }
-  }
+    enabled = drawMapOverlays(view);
+  } else displayTip();
   const status = mapError || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
@@ -4886,11 +4916,82 @@ function drawMap() {
   $("#zoom-in").disabled = !state.map || camera.zoom >= 32;
   $("#fit-map").disabled = !state.map;
   $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
-  displayTip();
 }
 function stagePoint(event) {
   const bounds = $("#map-stage").getBoundingClientRect();
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+}
+function setupMapGestures(stage) {
+  const pointers = new Map();
+  let start, moved, tapTarget;
+  function measure() {
+    const [a, b] = pointers.values();
+    if (!b) return { pivot: a, distance: 1 };
+    return {
+      pivot: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+  function beginDrag() {
+    moved = true;
+    activeTip = null;
+    displayTip();
+    stage.focus({ preventScroll: true });
+    stage.classList.add("map-dragging");
+  }
+  function reanchor() {
+    // Al cambiar el número de dedos, se parte de la cámara que dejaron los anteriores.
+    const { pivot, distance } = measure();
+    start = { pivot, distance, zoom: camera.zoom, anchor: worldAt(mapView(), pivot.x, pivot.y) };
+  }
+  stage.addEventListener("pointerdown", (event) => {
+    if (!state.map || event.button !== 0 || pointers.size >= 2) return;
+    stage.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, stagePoint(event));
+    if (pointers.size === 1) {
+      moved = false;
+      tapTarget = event.target.closest("button");
+      if (!tapTarget) stage.focus({ preventScroll: true });
+    } else beginDrag();
+    reanchor();
+  });
+  function move(id, pt) {
+    pointers.set(id, pt);
+    const { pivot, distance } = measure();
+    if (!moved) {
+      if (Math.hypot(pivot.x - start.pivot.x, pivot.y - start.pivot.y) <= 8) return;
+      beginDrag();
+    }
+    placeMap(mapView(), start.anchor, pivot, start.zoom * distance / start.distance);
+  }
+  stage.addEventListener("pointermove", (event) => {
+    if (!state.map) return;
+    const pt = stagePoint(event);
+    if (pointers.has(event.pointerId)) move(event.pointerId, pt);
+    const at = worldAt(mapView(), pt.x, pt.y);
+    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
+    $("#map-coords").firstChild.data = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
+  });
+  function release(event) {
+    if (!pointers.has(event.pointerId)) return;
+    if (state.map && event.type === "pointerup") move(event.pointerId, stagePoint(event));
+    pointers.delete(event.pointerId);
+    if (pointers.size && state.map) reanchor();
+    else {
+      stage.classList.remove("map-dragging");
+      // Tras un arrastre Chromium a veces omite el clic del toque siguiente, incluso sin movimiento.
+      if (state.map && event.type === "pointerup" && !moved && tapTarget?.isConnected) tapTarget.click();
+      tapTarget = null;
+    }
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+  stage.addEventListener("click", (event) => {
+    // El puntero ya se resolvió al soltar. Se conservan el teclado y el click() del toque.
+    if (event.detail) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
 }
 function setupMap() {
   const stage = $("#map-stage");
@@ -4915,25 +5016,7 @@ function setupMap() {
     event.preventDefault();
     zoomMap(event.deltaY < 0 ? 1.2 : 1 / 1.2, stagePoint(event));
   }, { passive: false });
-  stage.addEventListener("pointerdown", (event) => {
-    if (!state.map || drag || event.button !== 0 || event.target.closest("button")) return;
-    stage.focus({ preventScroll: true });
-    stage.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, px: event.clientX, py: event.clientY, x: camera.x, z: camera.z, scale: mapView().scale };
-    stage.classList.add("dragging");
-  });
-  stage.addEventListener("pointermove", (event) => {
-    if (!state.map) return;
-    if (drag && drag.id === event.pointerId) {
-      camera.x = clamp(drag.x - (event.clientX - drag.px) / drag.scale, 0, camera.size);
-      camera.z = clamp(drag.z + (event.clientY - drag.py) / drag.scale, 0, camera.size);
-      scheduleMap();
-    }
-    const pt = stagePoint(event), at = worldAt(mapView(), pt.x, pt.y);
-    const inside = at.x >= 0 && at.z >= 0 && at.x <= camera.size && at.z <= camera.size;
-    $("#map-coords").textContent = inside ? `X ${Math.round(at.x)} · Z ${Math.round(at.z)}` : "X — · Z —";
-  });
-  stage.addEventListener("lostpointercapture", () => { drag = null; stage.classList.remove("dragging"); });
+  setupMapGestures(stage);
   stage.addEventListener("pointerleave", () => { $("#map-coords").textContent = "X — · Z —"; });
   stage.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && activeTip) { activeTip = null; displayTip(); return; }
@@ -4955,7 +5038,7 @@ function setupMap() {
   for (const type of ["pointerover", "focusin", "pointerout", "focusout"]) {
     container.addEventListener(type, (event) => {
       const marker = event.target.closest("[data-marker]");
-      if (!marker || marker.contains(event.relatedTarget)) return;
+      if (!marker || event.pointerType === "touch" || marker.contains(event.relatedTarget)) return;
       activeTip = type === "pointerover" || type === "focusin" ? marker.dataset.marker : null;
       displayTip();
     });

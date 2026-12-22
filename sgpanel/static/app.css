@@ -675,7 +675,7 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .map-layout > .card { margin: 0; }
 .map-layout .card-bar { min-height: 44px; padding-inline: var(--s4); }
 #map-stage {
-  position: relative; isolation: isolate; overflow: hidden; height: clamp(340px, calc(100dvh - 468px), 900px);
+  position: relative; isolation: isolate; overflow: clip; height: clamp(340px, calc(100dvh - 468px), 900px);
   border-color: var(--edge);
   touch-action: none; cursor: grab; background-color: var(--inset);
   background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 12px 12px;
@@ -685,7 +685,7 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
   content: ""; position: absolute; z-index: 4; inset: 0; pointer-events: none;
   border: 2px solid var(--focus); box-shadow: inset 0 0 0 2px var(--bg);
 }
-#map-stage.dragging { cursor: grabbing; }
+#map-stage.map-dragging { cursor: grabbing; }
 #terrain, #markers { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 /* Marcador del evento: color propio (ningún marcador de jugador ni de bandera lo usa),
    la punta del alfiler y el punto central caen sobre la coordenada exacta. */
@@ -738,6 +738,23 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .zoom-tools { display: flex; align-items: center; border: 1px solid var(--edge); border-radius: var(--small-radius); background: var(--inset); }
 .zoom-tools .icon-button { border: 0; background: transparent; min-height: 32px; width: 32px; }
 .zoom-tools output { font: 12px var(--mono); min-width: 46px; text-align: center; }
+.map-actions { display: contents; }
+.map-touch-help { display: none; }
+@media (max-width: 850px), (any-pointer: coarse) {
+  .map-card { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .map-toolbar { display: contents; }
+  #map-stage, .zoom-tools { grid-area: 2 / 1; }
+  .zoom-tools {
+    place-self: end; z-index: 1; margin: 12px; background: var(--surface);
+    box-shadow: var(--shadow); touch-action: manipulation;
+  }
+  .zoom-tools .icon-button { width: 44px; min-height: 44px; }
+  .map-message { bottom: 68px; }
+  .map-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid var(--line); }
+  #fit-map { min-height: 44px; }
+  .map-touch-help { display: inline; }
+  .map-mouse-help { display: none; }
+}
 .coords { margin-left: auto; color: var(--muted); font-size: 12px; }
 .server-events { display: flex; flex-direction: column; min-height: 0; }
 .map-side-tabs { margin: 0; padding-inline: var(--s3); gap: 0; }
@@ -1558,8 +1575,12 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   #chat-send, #chat-new, #chat-older, .mention-options [role=option] { min-height: 44px; }
   .statusline { grid-area: 6 / 1 / 7 / -1; flex-wrap: wrap; padding-block: 7px; gap: 6px 12px; }
   .diagnostics, .map-layout { grid-template-columns: minmax(0, 1fr); }
+  #map-side-events { flex: none; }
   #event-list { height: auto; flex: 0 1 auto; max-height: clamp(220px, 50vh, 480px); }
-  #map-stage { height: clamp(320px, 55vh, 480px); }
+  #event-pin .pin-label { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+  /* El ajuste táctil de Chromium puede atraer al mapa toques a unos 10 px de su borde. */
+  #map-stage { height: clamp(60dvh, 100dvh - 144px, 66dvh); margin-inline: 12px; }
+  .zoom-tools { margin-right: 24px; }
   .coords { margin-left: 0; }
   .toast:not(:empty) { bottom: var(--s4); }
 }

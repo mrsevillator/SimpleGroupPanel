@@ -359,7 +359,7 @@ function syncMobileCounts() {
   for (const badge of $$("#mobile-nav .count, #mobile-views .count")) {
     const button = badge.parentElement, tab = $("#nav-" + button.dataset.view);
     const source = tab.querySelector(".count");
-    badge.hidden = source.hidden;
+    badge.hidden = source.hidden || source.textContent === "0";
     badge.className = source.className;
     badge.textContent = source.textContent;
     if (tab.title) button.setAttribute("aria-label", tab.title);
@@ -5443,7 +5443,10 @@ function setHistoryTime(t, position, follow = true) {
     if (track[mid][0] <= t) lo = mid + 1;
     else hi = mid;
   }
-  const a = track[lo - 1], b = track[lo];
+  let a = track[lo - 1];
+  const b = track[lo], began = h.data.sessions.find((s) => s.start <= t)?.start;
+  // La primera muestra llega unos segundos después de conectarse.
+  if (b && b[0] - t <= 30 && (!a || a[0] < began)) a = b;
   h.trackIndex = lo - 1;
   h.time = t;
   h.route?.highlight();

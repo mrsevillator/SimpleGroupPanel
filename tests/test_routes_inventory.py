@@ -23,7 +23,7 @@ from sgpanel.deps import require_session
 
 from .conftest import make_config
 
-# Copiada de sgpanel/app.py ANTES del refactor (28 pares), no de los routers nuevos.
+# Standalone routes covered by the inventory before the V3 additions.
 EXPECTED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/"),
     ("GET", "/api/audit"),
@@ -32,6 +32,7 @@ EXPECTED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/inventory/classes"),
     ("GET", "/api/map"),
     ("GET", "/api/map/image"),
+    ("GET", "/api/map/loot-tiers/{tier_id}"),
     ("GET", "/api/orders/{order_id}"),
     ("GET", "/api/players/{steam64}/inventory/pending"),
     ("GET", "/api/state"),
@@ -158,6 +159,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/leaderboard"),
     ("GET", "/api/servers/{server_id}/map"),
     ("GET", "/api/servers/{server_id}/map/image"),
+    ("GET", "/api/servers/{server_id}/map/loot-tiers/{tier_id}"),
     ("GET", "/api/servers/{server_id}/me/card"),
     ("GET", "/api/servers/{server_id}/players/{steam64}/cftools"),
     # BRIEF v2.2: nombre y foto de Steam de cualquier jugador de ese servidor.
@@ -290,7 +292,7 @@ def test_app_registers_exactly_the_v2_and_v3_routes(tmp_path: Path):
 
     # Listas ordenadas, no conjuntos: una ruta repetida o una de más/de menos falla aquí.
     assert sorted(actual) == sorted(EXPECTED_ROUTES + V3_ROUTES)
-    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 36 + 21
+    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 37 + 21
 
 
 def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
@@ -304,7 +306,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 157
+    assert len(actual) == len(CENTRAL_ROUTES) == 158
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

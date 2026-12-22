@@ -3856,6 +3856,8 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
+const lootTierLayers = new Map();
+let lootTierCatalog = "";
 let mapFrame = 0, mapError = "", activeTip = null, drag = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
@@ -4634,8 +4636,11 @@ function renderImageStatus() {
     "Para añadir el fondo, configura [map].image en panel.toml o abre el panel con el cliente portable y DayZ instalado." : "";
   notice($("#map-image-note"), note);
 }
-async function readBitmap(path) {
-  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default" });
+async function readBitmap(path, signal) {
+  const response = await fetch(path, {
+    credentials: "same-origin", mode: "same-origin",
+    cache: path.startsWith("/__client/") ? "no-store" : "default", signal,
+  });
   if (server !== panelBoard && path === serverPath("map/image")) {
     if (response.status === 401) expiredSession();
     if (response.status === 403) toast(permissionMessage("Imagen del mapa."), true);
@@ -4695,7 +4700,7 @@ async function prepareImage(configured, retryMissing) {
   if (portableWorld()) await portableImage(version);
   else if (version === background.version) imagePhase("missing");
 }
-function drawGrid(ctx, view) {
+function drawGrid(ctx, view, overlays) {
   const { w, h, left, top, scale } = view;
   const size = camera.size, side = size * scale;
   const colors = getComputedStyle($("#map-stage"));
@@ -4704,6 +4709,7 @@ function drawGrid(ctx, view) {
   ctx.fillStyle = gridBackgroundColor;
   ctx.fillRect(left, top, side, side);
   if (background.bitmap) ctx.drawImage(background.bitmap, left, top, side, side);
+  for (const { bitmap } of overlays) ctx.drawImage(bitmap, left, top, side, side);
   ctx.strokeStyle = colors.borderTopColor;
   ctx.lineWidth = 1;
   ctx.strokeRect(left, top, side, side);
@@ -4788,6 +4794,73 @@ function renderTierLayers() {
     `<label class="layer"><input type="checkbox" data-tier="${esc(tier)}" data-focus="tier:${esc(tier)}"${hiddenTiers.has(tier) ? "" : " checked"}${layers.flags ? "" : " disabled"}><span>Nivel ${esc(tier)}</span><span class="tier-color">${icon("flag")}</span></label>`).join(""));
   $$(".tier-color").forEach((node, i) => { node.style.color = tierColor(tiers[i]); });
 }
+function clearLootTier(layer) {
+  layer.controller?.abort();
+  layer.controller = null;
+  layer.bitmap?.close();
+  layer.bitmap = null;
+}
+function syncLootTierSelectAll() {
+  const control = $("#loot-tier-select-all");
+  const inputs = $$("#loot-tier-layers input[data-loot-tier]");
+  const active = inputs.filter((input) => input.checked).length;
+  control.checked = inputs.length > 0 && active === inputs.length;
+  control.indeterminate = active > 0 && active < inputs.length;
+  control.disabled = inputs.length === 0;
+}
+function syncLootTierLayers(data) {
+  const catalog = data?.loot_tiers;
+  const mismatch = catalog && catalog.world_size !== data.world_size;
+  const tiers = mismatch ? [] : catalog?.tiers || [];
+  const key = JSON.stringify([server?.id || "", data?.world_size, tiers]);
+  if (lootTierCatalog !== key) {
+    lootTierCatalog = key;
+    for (const layer of lootTierLayers.values()) clearLootTier(layer);
+    lootTierLayers.clear();
+    for (const tier of tiers) {
+      lootTierLayers.set(tier.id, { label: tier.label, bitmap: null, controller: null });
+    }
+    put($("#loot-tier-layers"), tiers.map(({ id, label }) =>
+      `<label class="layer"><input type="checkbox" data-loot-tier="${esc(id)}" data-focus="loot-tier:${esc(id)}" aria-controls="map-stage"><span>${esc(label)}</span><i class="loot-tier-swatch" aria-hidden="true"></i></label>`).join(""));
+    for (const input of $$("#loot-tier-layers input[data-loot-tier]")) input.checked = false;
+    $$("#loot-tier-layers .loot-tier-swatch").forEach((swatch, index) => {
+      swatch.style.backgroundColor = tiers[index].color;
+    });
+    syncLootTierSelectAll();
+  }
+  $("#loot-tier-controls").hidden = !catalog;
+  $("#loot-tier-select-all").closest("label").hidden = Boolean(mismatch);
+  notice($("#loot-tier-note"), mismatch ? "Las capas de botín tienen un tamaño distinto al del mundo." : "");
+}
+async function toggleLootTier(input) {
+  const layer = lootTierLayers.get(input.dataset.lootTier);
+  if (!layer) return;
+  clearLootTier(layer);
+  scheduleMap();
+  if (!input.checked) return;
+
+  const controller = new AbortController();
+  layer.controller = controller;
+  try {
+    const path = serverPath("map/loot-tiers/" + encodeURIComponent(input.dataset.lootTier));
+    const { bitmap, status } = await readBitmap(path, controller.signal);
+    if (controller.signal.aborted) { bitmap?.close(); return; }
+    if (!bitmap) {
+      if (status === 401) expiredSession();
+      throw new Error("No se pudo leer la imagen.");
+    }
+    layer.bitmap = bitmap;
+    scheduleMap();
+  } catch {
+    if (!controller.signal.aborted) {
+      input.checked = false;
+      syncLootTierSelectAll();
+      toast("No se pudo cargar la capa de botín " + layer.label + ".", true);
+    }
+  } finally {
+    if (layer.controller === controller) layer.controller = null;
+  }
+}
 function updateMap(data, error, retryImage) {
   if (Boolean(data) !== Boolean(state.map)) {
     for (const button of $$("#event-list .event-locate")) button.disabled = !data;
@@ -4808,6 +4881,7 @@ function updateMap(data, error, retryImage) {
   }
   renderImageStatus();
   renderTierLayers();
+  syncLootTierLayers(data);
   syncTrackedPin();
   renderMapPlayers();
   renderDetail();
@@ -4834,11 +4908,12 @@ function drawMap() {
   ctx.setTransform(dpi, 0, 0, dpi, 0, 0);
   ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
   let enabled = 0;
+  const overlays = [...lootTierLayers.values()].filter((layer) => layer.bitmap);
   const pin = $("#event-pin");
   pin.hidden = !eventPin || !state.map;
   if (state.map) {
     const view = mapView();
-    drawGrid(ctx, view);
+    drawGrid(ctx, view, overlays);
     if (eventPin) {
       const pt = project(view, ...pinPosition(eventPin));
       pin.style.left = pt.x + "px";
@@ -4857,7 +4932,12 @@ function drawMap() {
       if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
     }
   }
-  const status = mapError || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  let status = mapError;
+  if (!status && pin.hidden && !overlays.length) {
+    if (!state.map) status = "Cargando posiciones…";
+    else if (!markers.size) status = "Sin posiciones registradas.";
+    else if (!enabled) status = "Sin marcadores en las capas visibles.";
+  }
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !state.map || camera.zoom <= 1;
@@ -4887,6 +4967,21 @@ function setupMap() {
     }
     renderTierLayers();
     scheduleMap();
+  });
+  $("#loot-tier-layers").addEventListener("change", (event) => {
+    syncLootTierSelectAll();
+    void toggleLootTier(event.target);
+  });
+  $("#loot-tier-select-all").addEventListener("change", (event) => {
+    const checked = event.target.checked;
+    const inputs = $$("#loot-tier-layers input[data-loot-tier]");
+    for (const input of inputs) {
+      if (input.checked !== checked) {
+        input.checked = checked;
+        void toggleLootTier(input);
+      }
+    }
+    syncLootTierSelectAll();
   });
   stage.addEventListener("wheel", (event) => {
     if (!state.map || !event.deltaY) return;

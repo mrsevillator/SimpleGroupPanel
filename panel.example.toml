@@ -43,6 +43,7 @@ mode = "delete"               # delete (defecto, verificado) | alive0 (verificad
 [map]
 world_size = 15360            # tamaño del mundo en metros (Chernarus = 15360)
 image = ""                    # PNG/JPG/WebP que cubra el mundo entero; vacío = solo rejilla
+# loot_tiers = "maps/chernarus-loot/loot-tiers.json" # Optional. Catalog and map must use the same world size.
 
 [incidents]
 # Bandeja de incidencias (V2c). Requiere m_EventsEnabled=true en el mod para el
@@ -136,6 +137,10 @@ key_env = "SGPANEL_CHATTY_KEY"
 # claro no se escribe aquí y va solo en `Authorization: Bearer <token>`.
 # upload_token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
+# Paths are relative to panel.toml. Keys match the map field in [[servers]].
+# [central.loot_tiers]
+# chernarusplus = "maps/chernarus-loot/loot-tiers.json"
+
 # [[servers]] del central (varios servidores). Cada uno puede llevar el UUID que
 # CFTools le asigna; sin esa clave, ese servidor no tiene nada de CFTools y sus
 # rutas responden `configured: false`.
@@ -144,4 +149,6 @@ key_env = "SGPANEL_CHATTY_KEY"
 # [[servers]]
 # id = "nexo-1"
 # name = "Nexo Chernarus"
+# map = "chernarusplus"
+# loot_tiers = "maps/custom-loot/loot-tiers.json" # Optional override for this server.
 # cftools_server_api_id = "00000000-0000-4000-8000-000000000001"

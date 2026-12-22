@@ -41,6 +41,7 @@ from ..deps import (
     require_csrf,
     require_perm,
 )
+from ..routes.map import loot_tier_image
 from ..routes.orders import actor_text
 from ..routes.state import me_payload, strip_positions
 from ..sources.serverlog import CATEGORIES
@@ -1970,6 +1971,8 @@ async def api_server_map(
     # máquina, sino si `[central.maps]` tiene imagen para este servidor.
     doc = dict(doc)
     doc["has_image"] = central.spec.map_image(server.map) is not None
+    loot_tiers = central.spec.map_loot_tiers(server)
+    doc["loot_tiers"] = loot_tiers.public() if loot_tiers else None
     return JSONResponse(doc)
 
 
@@ -1994,6 +1997,17 @@ async def api_server_map_image(
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
     )
+
+
+@router.get("/api/servers/{server_id}/map/loot-tiers/{tier_id}")
+def api_server_map_loot_tier(
+    server_id: str,
+    tier_id: str,
+    request: Request,
+    principal: Principal = Depends(require_perm("map.view")),
+) -> Response:
+    server = _server_or_404(request, server_id)
+    return loot_tier_image(_central(request).spec.map_loot_tiers(server), tier_id)
 
 
 # -- eventos del servidor ----------------------------------------------------

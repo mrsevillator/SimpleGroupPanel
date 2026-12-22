@@ -355,6 +355,12 @@
             <label class="layer"><input type="checkbox" data-layer="offline" checked><span>Desconectados</span><i class="key offline"></i></label>
             <label class="layer"><input type="checkbox" data-layer="unknown" checked><span>Sin confirmar</span><i class="key unknown"></i></label>
           </fieldset>
+          <fieldset id="loot-tier-controls" hidden>
+            <legend>Loot Tiers</legend>
+            <label class="layer tier-select-all"><input type="checkbox" id="loot-tier-select-all" aria-controls="loot-tier-layers"><span>Todos</span></label>
+            <div id="loot-tier-layers"></div>
+            <p id="loot-tier-note" class="meta" role="status" hidden></p>
+          </fieldset>
           <p class="card-note">Los jugadores muestran su última posición ADM. Los puntos desconectados se atenúan con el tiempo.</p>
           <p id="map-image-note" class="card-note" role="status" hidden></p>
         </aside>

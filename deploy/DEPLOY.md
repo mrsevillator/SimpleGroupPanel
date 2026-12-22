@@ -293,7 +293,7 @@ Qué puede tocar la cuenta (y nada más):
 | Ruta | Permiso | Para qué |
 |---|---|---|
 | `C:\SGPanel` | Lectura y ejecución | el `.exe`, los estáticos y `panel.toml` |
-| `C:\SGPanel\panel.toml` | Lectura (explícita) | el instalador V2 le quita la herencia (`icacls /inheritance:r`), así que el permiso de la carpeta no le llega: el script lo concede aparte |
+| `C:\SGPanel\panel.toml` | Lectura (explícita) | el instalador lo deja solo para Administradores y SYSTEM, así que el permiso de la carpeta no le llega: el script lo concede aparte |
 | `C:\SGPanel\data` | Modificar | `panel.db`, `backups\`, `panel.log` |
 | `C:\DayZServer\profiles` | Lectura | `SimpleGroup/config.json`, `SimpleGroup/events/`, `.ADM` |
 | `SimpleGroup/` junto a `players.db` | Lectura | `groups.json`, copias de recuperación y `vehicles.json` del guardado activo |

@@ -87,7 +87,8 @@ jugadores siempre en movimiento, unos 180 MB en 30 días. Si tu `panel.toml` ya 
 
 El instalador cambia el programa y arranca la misma tarea programada con la misma cuenta. **`panel.toml` se queda como
 está**, con una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la versión nueva, dice por qué y se para antes de
-tocar nada. Si al central no lo arranca una tarea programada, añade `-NoTask -NoFirewall` y arráncalo tú.
+tocar nada. Si no puede cambiar el programa, vuelve a arrancar el de antes. Si al central no lo arranca una tarea
+programada, añade `-NoTask -NoFirewall` y arráncalo tú.
 
 **Para volver a una versión anterior, cambia solo `sgpanel-server.exe`.** Los instaladores hasta la 2.0.0a22 escriben
 `panel.toml` desde cero y borrarían tus servidores y agentes.
@@ -413,7 +414,12 @@ Deja `agent.token` legible solo por la cuenta que ejecuta el agente:
 
 ```powershell
 icacls C:\SGPanel-Agent\agent.token /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:R"
+icacls C:\SGPanel-Agent\agent.token /remove:g "*S-1-5-32-545" "*S-1-5-11"
+icacls C:\SGPanel-Agent\agent.token
 ```
+
+La última línea enseña quién puede leerlo: solo SYSTEM y Administradores. La segunda hace falta en Windows Server 2025,
+donde la primera no quita el acceso que tenía el grupo Usuarios por la carpeta.
 
 > **Alternativa al fichero:** la variable de entorno `SGPANEL_AGENT_TOKEN`, que tiene preferencia sobre el
 > fichero.

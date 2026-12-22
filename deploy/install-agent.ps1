@@ -82,7 +82,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$SourceDir = (Resolve-Path $PSScriptRoot).Path
+$SourceDir = $PSScriptRoot
 
 # Valores de la 2.0: se siguen reconociendo para actualizar un agente ya instalado.
 $LegacyInstallDir = "C:\SGPanel-Agent"
@@ -113,17 +113,33 @@ function Write-Utf8NoBom([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
-# Solo Administradores (S-1-5-32-544) y SYSTEM (S-1-5-18); SIDs para no depender del idioma de Windows.
-# Las banderas de herencia (OI)(CI) solo valen en una carpeta: en un fichero dejan la ACL vacía.
-function Set-PrivateAcl([string]$path) {
-    $flags = ""
-    if (Test-Path -LiteralPath $path -PathType Container) { $flags = "(OI)(CI)" }
-    $rights = "${flags}F"
-    & icacls $path /inheritance:r /grant:r "*S-1-5-32-544:$rights" "*S-1-5-18:$rights" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Warn "icacls falló en $path (código $LASTEXITCODE)" }
+# --- Actualizar sin reescribir panel.toml (funciones iguales en los dos instaladores) ---
+
+# Los permisos de un fichero, en SDDL. Sin Get-Acl ni Set-Acl, que fallan en la 5.1 abierta desde
+# PowerShell 7; en la 7, estos métodos están en otra clase.
+function Get-FileSddl([string]$path) {
+    $api = "System.IO.FileSystemAclExtensions" -as [type]
+    if (-not $api) { $api = [IO.File] }
+    return $api::GetAccessControl([IO.FileInfo]$path, "Access").GetSecurityDescriptorSddlForm("Access")
 }
 
-# --- Actualizar sin reescribir panel.toml (funciones iguales en los dos instaladores) ---
+# Deja en un fichero o una carpeta estos permisos y ninguno más. Sin icacls: en Windows Server 2025,
+# `/inheritance:r` convierte en propios los permisos heredados en vez de quitarlos.
+function Set-ExactAcl([string]$path, [string]$sddl) {
+    $kind = if (Test-Path -LiteralPath $path -PathType Container) { "Directory" } else { "File" }
+    $acl = New-Object "Security.AccessControl.${kind}Security"
+    $acl.SetSecurityDescriptorSddlForm($sddl, "Access")
+    $api = "System.IO.FileSystemAclExtensions" -as [type]
+    if (-not $api) { $api = "System.IO.$kind" -as [type] }
+    $api::SetAccessControl((New-Object "IO.${kind}Info" $path), $acl)
+}
+
+# Solo SYSTEM (SY) y Administradores (BA); en una carpeta, también para lo que tenga dentro (OICI).
+function Set-PrivateAcl([string]$path) {
+    $flags = if (Test-Path -LiteralPath $path -PathType Container) { "OICI" } else { "" }
+    try { Set-ExactAcl $path "D:P(A;$flags;FA;;;SY)(A;$flags;FA;;;BA)" }
+    catch { Write-Warn "No he podido limitar los permisos de ${path}: $($_.Exception.Message)" }
+}
 
 # Lo que dice un panel.toml según el propio panel, o $null si no es válido (el motivo sale por pantalla).
 function Read-PanelConfig([string]$exe, [string]$path) {
@@ -139,39 +155,116 @@ function Get-ConfigRole($config, [string]$path) {
     return "standalone"
 }
 
-# Copia panel.toml a su lado y devuelve la ruta; si ya hay una copia igual, vale esa. Lleva la
-# clave de RCon: la copia recibe los permisos del original antes que el contenido.
+# Copia panel.toml a su lado y devuelve la ruta; si ya hay una copia igual, vale esa. Lleva la clave
+# de RCon: tiene los permisos del original, y hasta entonces nadie más la puede abrir.
 function Save-ConfigCopy([string]$path) {
     $bytes = [IO.File]::ReadAllBytes($path)
+    $sddl = Get-FileSddl $path
     foreach ($old in Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter "panel.toml.*.bak") {
-        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($old.FullName)) -ceq [Convert]::ToBase64String($bytes)) { return $old.FullName }
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($old.FullName)) -ceq [Convert]::ToBase64String($bytes)) {
+            Set-ExactAcl $old.FullName $sddl
+            return $old.FullName
+        }
     }
     $copy = "$path.$(Get-Date -Format 'yyyyMMdd-HHmmss').bak"
-    [IO.File]::WriteAllText($copy, "")
-    # Sin Get-Acl, que falla en la 5.1 abierta desde PowerShell 7. En la 7, estos métodos están en otra clase.
-    $api = "System.IO.FileSystemAclExtensions" -as [type]
-    if (-not $api) { $api = [IO.File] }
-    $acl = New-Object Security.AccessControl.FileSecurity
-    $acl.SetSecurityDescriptorSddlForm($api::GetAccessControl([IO.FileInfo]$path, "Access").GetSecurityDescriptorSddlForm("Access"), "Access")
-    $api::SetAccessControl([IO.FileInfo]$copy, $acl)
-    [IO.File]::WriteAllBytes($copy, $bytes)
+    $stream = [IO.File]::Open($copy, "CreateNew", "Write", "None")
+    try {
+        Set-ExactAcl $copy $sddl
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
     return $copy
 }
 
-# La tarea que arranca este exe: la de $TaskName o, si no es esa, la que sea.
+# Los procesos de este exe, por ruta exacta: C:\SGPanel no debe casar con C:\SGPanel2\sgpanel-server.exe.
+function Get-ProgramProcess([string]$exe) {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq "sgpanel-server.exe" -and $_.ExecutablePath -and
+        [string]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), [IO.Path]::GetFullPath($exe), [StringComparison]::OrdinalIgnoreCase)
+    }
+}
+
+function Stop-Program([string]$exe) {
+    foreach ($process in Get-ProgramProcess $exe) {
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $process.ProcessId -Timeout 15 -ErrorAction SilentlyContinue
+        Write-Host "  Detenido $exe (PID $($process.ProcessId))"
+    }
+}
+
+# La tarea que arranca este exe, se llame como se llame, o $null si no hay. Antes la que está en marcha
+# y la última la deshabilitada. Si no está claro quién lo arranca, para: otra tarea lo pondría dos veces.
 function Find-InstalledTask([string]$exe) {
-    @(Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) + @(Get-ScheduledTask -ErrorAction SilentlyContinue) |
-        Where-Object { @($_.Actions | Where-Object { "$($_.Execute) $($_.Arguments)".IndexOf($exe, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) } |
-        Select-Object -First 1
+    $folder = Split-Path -Parent $exe
+    $task = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+        @($_.Actions | Where-Object {
+            $command = "$($_.Execute) $($_.Arguments)".Replace('/', '\')
+            $command.IndexOf($exe, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                ("$($_.WorkingDirectory)".Replace('/', '\').TrimEnd('\') -eq $folder -and $command -match 'sgpanel-server\.exe')
+        })
+    } | Sort-Object { $_.State -ne "Running" }, { $_.State -eq "Disabled" }, { $_.TaskName -ne $TaskName } | Select-Object -First 1
+    if ($task -and $task.State -eq "Disabled") {
+        Stop-Install "La tarea '$($task.TaskName)' arranca $exe, pero está deshabilitada. Habilítala y repite, o pasa -NoTask si ya se arranca de otra forma. No he tocado nada."
+    }
+    if ($task) { return $task }
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Stop-Install "La tarea '$TaskName' no arranca ${exe}. Pasa otro -TaskName, o -NoTask si se arranca de otra forma. No he tocado nada."
+    }
+    if (Get-ProgramProcess $exe) {
+        Stop-Install "$exe está en marcha, pero no encuentro la tarea que lo arranca. Si lo abriste a mano, ciérralo y repite; si lo arranca otra cosa, páralo y repite con -NoTask. No he tocado nada."
+    }
 }
 
 # Para la tarea y espera a que termine: con `IgnoreNew`, arrancarla antes no hace nada.
 function Stop-InstalledTask($task) {
-    $task | Stop-ScheduledTask
+    $task | Stop-ScheduledTask -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 20; $i++) {
         if ((Get-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName).State -ne "Running") { return }
         Start-Sleep -Milliseconds 500
     }
+    Stop-Install "La tarea '$($task.TaskName)' sigue en marcha después de pararla, así que no he cambiado el programa. Párala en el Programador de tareas y repite."
+}
+
+# Deja el programa nuevo al lado del que hay (.new), que sigue en marcha. Si no cabe, no queda a medias.
+function Copy-NewProgram([string]$from, [string]$exe) {
+    try { Copy-Item -LiteralPath $from -Destination "$exe.new" -Force }
+    catch {
+        $why = $_.Exception.Message.Trim()
+        Remove-Item -LiteralPath "$exe.new" -Force -ErrorAction SilentlyContinue
+        Stop-Install "No he podido copiar el programa nuevo: $why No he parado nada: lo que hubiera sigue en marcha."
+    }
+}
+
+# Pone en su sitio el programa nuevo. Si no puede, vuelve el de antes y se arranca otra vez su tarea:
+# un fallo al actualizar no deja el panel parado.
+function Switch-Program([string]$exe, $task) {
+    $old = "$exe.old"
+    try {
+        if (Test-Path -LiteralPath $exe) {
+            # Windows deja cambiar de nombre un programa en marcha, y se rompería. Abrirlo para escribir, no.
+            [IO.File]::Open($exe, "Open", "ReadWrite", "ReadWrite, Delete").Dispose()
+            Set-ExactAcl "$exe.new" (Get-FileSddl $exe)
+            Move-Item -LiteralPath $exe -Destination $old -Force
+        }
+        try { Move-Item -LiteralPath "$exe.new" -Destination $exe }
+        catch {
+            if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $exe }
+            throw
+        }
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    } catch {
+        $why = $_.Exception.Message.Trim()
+        Remove-Item -LiteralPath "$exe.new" -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $exe)) { Stop-Install "No he podido dejar el programa en ${exe}: $why Repite la instalación." }
+        if ($task -and $task.State -eq "Running") { $task | Start-ScheduledTask }
+        Stop-Install "No he podido cambiar ${exe}: $why Sigue el de antes: si está en marcha o algo lo tiene abierto, ciérralo y repite."
+    }
+}
+
+# Dice qué va a cambiar. El instalador se copia a la carpeta del panel, y desde allí no trae programa nuevo.
+function Show-UpdatePlan([string]$dir, [bool]$newProgram) {
+    if ($newProgram) { Write-Step "Ya está instalado en ${dir}: actualizo el programa y dejo panel.toml como está"; return }
+    Write-Step "Ya está instalado en ${dir}: dejo panel.toml como está"
+    Write-Warn "Este instalador está en esa misma carpeta y usa el programa que hay en ella. Para poner otro, descomprime el zip nuevo en otra carpeta y ejecuta el suyo."
 }
 
 # Al actualizar manda panel.toml: los valores que se pasan no se usan, y se dice.
@@ -183,23 +276,6 @@ function Show-UnusedParameters($passed, [string[]]$names) {
 }
 
 # --- Fin de las funciones comunes ---
-
-# Mata SOLO el agente de esta instalación: la ruta del ejecutable tiene que ser exactamente
-# la de $InstallDir. Comparar por prefijo mataba también C:\SGPanel-Agent2 desde
-# C:\SGPanel-Agent.
-function Stop-AgentProcess([string]$installDir) {
-    $target = [IO.Path]::GetFullPath((Join-Path $installDir "sgpanel-server.exe"))
-    $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "sgpanel-server.exe" }
-    foreach ($proc in $procs) {
-        $exePath = $proc.ExecutablePath
-        if (-not $exePath) { continue }
-        if ([string]::Equals([IO.Path]::GetFullPath($exePath), $target, [StringComparison]::OrdinalIgnoreCase)) {
-            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-            Wait-Process -Id $proc.ProcessId -Timeout 15 -ErrorAction SilentlyContinue
-            Write-Host "  Detenido el agente de $installDir (PID $($proc.ProcessId))"
-        }
-    }
-}
 
 function New-AgentToken([string]$exe) {
     foreach ($line in & $exe agent-token) { if ($line -match '^token:\s*(\S+)') { return $Matches[1] } }
@@ -277,7 +353,7 @@ if ($existing -and $existing.ServerId -and $ServerId -and $existing.ServerId -ne
 }
 
 if (-not $TaskName) {
-    if ($InstallDir -eq $LegacyInstallDir) { $TaskName = $LegacyTaskName }
+    if ($InstallDir.TrimEnd('\') -eq $LegacyInstallDir) { $TaskName = $LegacyTaskName }
     else { $TaskName = "${LegacyTaskName}-${ServerId}" }
 }
 if ($Port -le 0) {
@@ -290,13 +366,13 @@ if (-not $AgentId) {
 }
 
 if ($Uninstall) {
-    if (Test-Path -LiteralPath $InstallDir) { $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path }
+    if (Test-Path -LiteralPath $InstallDir) { $InstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath }
     Write-Step "Quitando la tarea '$TaskName'"
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
-    Stop-AgentProcess $InstallDir
+    Stop-Program (Join-Path $InstallDir "sgpanel-server.exe")
     Write-Host "Hecho. $InstallDir se conserva (bórrala a mano si ya no la quieres). Quita también sus bloques del central."
     exit 0
 }
@@ -316,7 +392,7 @@ if ($existing) {
     }
     if (-not $Config -and -not $RewriteConfig) {
         Stop-Install ("$($existing.Path) no es válido (el motivo está arriba). Corrígelo y repite, usa -RotateToken si lo que falla " +
-            "es el token, o -RewriteConfig para escribirlo de nuevo. No he tocado nada.")
+            "es el token, o -RewriteConfig para escribirlo como en una instalación nueva. No he tocado nada.")
     }
 }
 $Keep = $Config -and -not $RewriteConfig
@@ -344,34 +420,33 @@ if (-not $Keep) {
                 "posiciones. Pasa -WorldSize (metros). Conocidos: chernarusplus 15360, enoch 12800, namalsk 12800.")
         }
     }
-    $DayZDir = (Resolve-Path $DayZDir).Path
-    $ProfileDir = (Resolve-Path $ProfileDir).Path
+    $DayZDir = (Resolve-Path -LiteralPath $DayZDir).ProviderPath
+    $ProfileDir = (Resolve-Path -LiteralPath $ProfileDir).ProviderPath
 }
 
 # La carpeta se crea con los parámetros ya validados: si falta -WorldSize (o cualquier otro),
 # el script se para sin dejar una instalación a medias.
 if (-not (Test-Path -LiteralPath $InstallDir)) { New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null }
-$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+$InstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath
 $ConfigPath = Join-Path $InstallDir "panel.toml"
 $TokenPath = Join-Path $InstallDir "agent.token"
 $DataDir = Join-Path $InstallDir "data"
 $Exe = Join-Path $InstallDir "sgpanel-server.exe"
+$SameFolder = $Exe -eq $NewExe
 
 # Al actualizar, la tarea también se queda como está: con su nombre y su cuenta.
 $Task = $null
-if ($Keep -and -not $NoTask) {
+if ($existing -and -not $NoTask) {
     $Task = Find-InstalledTask $Exe
     if ($Task) { $TaskName = $Task.TaskName }
-    elseif (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Stop-Install "La tarea '$TaskName' no arranca ${Exe}. Pasa otro -TaskName, o -NoTask si este agente se arranca de otra forma. No he tocado nada."
-    }
 }
+$NewTask = -not $NoTask -and -not ($Keep -and $Task)
 
 if ($existing) {
     # Si la tarea se registra más abajo, la carpeta se hace privada antes de copiar nada.
-    if (-not $NoTask -and -not $Task) { Set-PrivateAcl $InstallDir }
+    if ($NewTask) { Set-PrivateAcl $InstallDir }
     $copy = Save-ConfigCopy $ConfigPath
-    if ($Keep) { Write-Step "Ya hay un agente en ${InstallDir}: actualizo el programa y dejo panel.toml como está" }
+    if ($Keep) { Show-UpdatePlan $InstallDir (-not $SameFolder) }
     Write-Host "  Copia de panel.toml: $copy"
 }
 if ($Keep) {
@@ -379,45 +454,49 @@ if ($Keep) {
 }
 
 # --- 2. Binario ---
+if (-not $SameFolder) {
+    # Se copia antes de parar el agente: si algo falla, sigue en marcha como estaba.
+    Write-Step "Copiando el agente a $InstallDir"
+    Copy-NewProgram $NewExe $Exe
+}
 if (-not $NoTask) {
     if ($Task) { Stop-InstalledTask $Task }
     elseif (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     }
 }
-if ($InstallDir -ne $SourceDir) {
-    Write-Step "Copiando el agente a $InstallDir"
-    Stop-AgentProcess $InstallDir
-    Copy-Item -LiteralPath $NewExe -Destination $InstallDir -Force
+if (-not $SameFolder) {
+    Stop-Program $Exe
+    Switch-Program $Exe $Task
 }
 
 if (-not $Keep) {
     # --- 3. Rutas del servidor DayZ ---
     Write-Step "Comprobando rutas del servidor DayZ"
     $PlayersDb = Join-Path $DayZDir "mpmissions\$Mission\storage_$InstanceId\players.db"
-    if (-not (Test-Path $PlayersDb)) { Write-Warn "No existe $PlayersDb. ¿Es -Mission la misión del servidor?" }
+    if (-not (Test-Path -LiteralPath $PlayersDb)) { Write-Warn "No existe $PlayersDb. ¿Es -Mission la misión del servidor?" }
     $GroupsJson = Join-Path (Split-Path -Parent $PlayersDb) "SimpleGroup\groups.json"
-    if (-not (Test-Path $GroupsJson)) { Write-Warn "No existe $GroupsJson. Comprueba -Mission e -InstanceId si el guardado ya tiene grupos." }
-    $adm = Get-ChildItem -Path $ProfileDir -Filter *.ADM -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $GroupsJson)) { Write-Warn "No existe $GroupsJson. Comprueba -Mission e -InstanceId si el guardado ya tiene grupos." }
+    $adm = Get-ChildItem -LiteralPath $ProfileDir -Filter *.ADM -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($adm) { Write-Host "  Último .ADM: $($adm.Name)" } else { Write-Warn "No hay .ADM en $ProfileDir. ¿Arranca el servidor con -adminlog?" }
     $heartbeat = Join-Path $ProfileDir "StorageLogger\status.json"
-    if (-not (Test-Path $heartbeat)) { Write-Warn "No existe ${heartbeat}: sin StorageLogger (-servermod) el central verá el servidor como «caído»." }
+    if (-not (Test-Path -LiteralPath $heartbeat)) { Write-Warn "No existe ${heartbeat}: sin StorageLogger (-servermod) el central verá el servidor como «caído»." }
 
     # --- 4. RCon desde la config de BattlEye ---
     Write-Step "Buscando la config de BattlEye"
     $rconPort = 0; $rconPassword = ""
     $cfgCandidates = @()
-    if ($BattlEyeCfg) { $cfgCandidates += $BattlEyeCfg }
+    if ($BattlEyeCfg -and (Test-Path -LiteralPath $BattlEyeCfg)) { $cfgCandidates += $BattlEyeCfg }
+    elseif ($BattlEyeCfg) { $cfgCandidates += @(Resolve-Path $BattlEyeCfg -ErrorAction SilentlyContinue | ForEach-Object { $_.ProviderPath }) }
     foreach ($dir in @((Join-Path $ProfileDir "BattlEye"), (Join-Path $DayZDir "battleye"), $ProfileDir)) {
-        if (Test-Path $dir) {
-            $cfgCandidates += Get-ChildItem -Path $dir -Filter "BEServer_x64*.cfg" -ErrorAction SilentlyContinue |
+        if (Test-Path -LiteralPath $dir) {
+            $cfgCandidates += Get-ChildItem -LiteralPath $dir -Filter "BEServer_x64*.cfg" -ErrorAction SilentlyContinue |
                 Sort-Object @{ Expression = { $_.Name -like "*_active_*" } }, @{ Expression = "LastWriteTime"; Descending = $true } |
                 ForEach-Object { $_.FullName }
         }
     }
     foreach ($cfgFile in $cfgCandidates) {
-        if (-not (Test-Path $cfgFile)) { continue }
-        foreach ($line in Get-Content -Path $cfgFile) {
+        foreach ($line in Get-Content -LiteralPath $cfgFile) {
             if ($line -match '^\s*RConPassword\s+(\S+)') { $rconPassword = $Matches[1] }
             if ($line -match '^\s*RConPort\s+(\d+)') { $rconPort = [int]$Matches[1] }
         }
@@ -429,8 +508,8 @@ if (-not $Keep) {
     # --- 5. Token (se conserva al reinstalar; nunca se imprime) ---
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $token = ""
-    if ((Test-Path $TokenPath) -and -not $RotateToken) {
-        $token = "$(Get-Content -Raw -Path $TokenPath)".Trim()
+    if ((Test-Path -LiteralPath $TokenPath) -and -not $RotateToken) {
+        $token = "$(Get-Content -Raw -LiteralPath $TokenPath)".Trim()
         if ($token.Length -ge 32) { Write-Step "Conservo el token existente (usa -RotateToken para cambiarlo)" } else { $token = "" }
     }
     if (-not $token) {
@@ -486,10 +565,10 @@ $newToken = $null
 # --- 7. Tarea programada (arranca con Windows, como SYSTEM, se reinicia si cae) ---
 $DataDir = $Config.data_dir
 $logPath = Join-Path $DataDir "agent.log"
-if ($Task) {
+if ($Task -and -not $NewTask) {
     Write-Step "Arrancando la tarea '$TaskName' con la cuenta que tenía ($($Task.Principal.UserId))"
     $Task | Start-ScheduledTask
-} elseif (-not $NoTask) {
+} elseif ($NewTask) {
     Write-Step "Registrando la tarea programada '$TaskName'"
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $cmdArgs = '/c ""' + $Exe + '" --config "' + $ConfigPath + '" >> "' + $logPath + '" 2>&1"'

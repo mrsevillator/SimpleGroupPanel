@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,26 @@ def powershell(command: str, **env: str) -> str:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.strip()
+
+
+def shared_functions(script: str) -> str:
+    """Las funciones para actualizar, que los dos instaladores llevan iguales: para probarlas sueltas."""
+    text = (DEPLOY / script).read_text(encoding="utf-8-sig")
+    return text.split("# --- Actualizar sin reescribir panel.toml")[1].split("# --- Fin de las funciones comunes ---")[0]
+
+
+def permissions(path: Path) -> str:
+    """Los permisos en SDDL. Sin Get-Acl: a un usuario normal no le deja mirar dentro de una carpeta privada."""
+    return powershell(
+        "$type = if ([IO.Directory]::Exists($env:TARGET)) { [IO.Directory] } else { [IO.File] };"
+        "$type::GetAccessControl($env:TARGET, 'Access').GetSecurityDescriptorSddlForm('Access')",
+        TARGET=str(path),
+    )
+
+
+def accounts(path: Path) -> set[str]:
+    """Quién tiene algún permiso: `SY` es SYSTEM; `BA`, Administradores; `BU`, Usuarios."""
+    return set(re.findall(r"\(A;[^)]*;;;([^)]+)\)", permissions(path)))
 
 
 def toml(value: object) -> str:

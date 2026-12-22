@@ -11,10 +11,11 @@ import ctypes
 import hashlib
 import json
 import os
-import re
 import shutil
 import socket
+import ssl
 import subprocess
+import threading
 import time
 import urllib.request
 import uuid
@@ -24,13 +25,17 @@ import pytest
 
 from .installer_helpers import (
     DEPLOY,
+    ROOT,
     DayzServer,
+    accounts,
     dayz_server,
     installer_env,
     make_exe,
     needs_powershell,
+    permissions,
     powershell,
     run_installer,
+    shared_functions,
     toml,
     unzipped_release,
 )
@@ -299,9 +304,13 @@ def test_the_panel_config_is_only_rewritten_when_asked(release: Path, server: Da
     assert [copy.read_bytes() for copy in _copies(config)] == [before]
 
 
-def test_a_central_is_never_rewritten_as_a_local_panel(release: Path, server: DayzServer, tmp_path: Path):
+@pytest.mark.parametrize("kind", ["steam", "central"])
+def test_a_panel_behind_caddy_is_never_rewritten_as_a_local_one(
+    release: Path, server: DayzServer, tmp_path: Path, kind: str
+):
+    """El central perdería sus servidores; el otro, la entrada por Steam, y quedaría abierto a internet."""
     folder = tmp_path / "SGPanel"
-    _installed(folder, _central_config())
+    _installed(folder, _steam_config(server) if kind == "steam" else _central_config())
     before = _snapshot(folder)
 
     result = run_installer(
@@ -333,6 +342,30 @@ def test_the_panel_installer_says_which_values_it_does_not_use(release: Path, se
     assert "-RewriteConfig" in result.stdout
 
 
+def test_the_panel_gets_everything_in_the_zip_but_a_config_or_data(server: DayzServer, tmp_path: Path):
+    """Las zonas de botín van junto a `panel.toml`. Lo del dueño no se pisa, aunque haya otro panel junto al zip."""
+    release = unzipped_release(tmp_path / "SGPanel-Server")
+    shutil.copytree(ROOT / "maps" / "chernarus-loot", release / "maps" / "chernarus-loot")
+    (release / "panel.toml").write_text("[server]\n", encoding="ascii")
+    (release / "data").mkdir()
+    (release / "data" / "panel.db").write_bytes(b"los de otro panel")
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    before = config.read_bytes()
+    zones = folder / "maps" / "chernarus-loot" / "loot-tiers.json"
+    zones.parent.mkdir(parents=True)
+    zones.write_text("las de la version anterior", encoding="ascii")
+
+    result = run_installer(release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+
+    assert result.returncode == 0, _output(result)
+    _assert_kept(config, before)
+    assert zones.read_bytes() == (ROOT / "maps" / "chernarus-loot" / "loot-tiers.json").read_bytes()
+    assert (folder / "sgpanel-server.exe").read_bytes() == (release / "sgpanel-server.exe").read_bytes()
+    assert {path.name for path in release.iterdir()} <= {path.name for path in folder.iterdir()}
+    assert not _leftovers(folder)
+
+
 def test_the_copy_is_as_private_as_the_original(release: Path, server: DayzServer, tmp_path: Path):
     """`panel.toml` lleva la clave de RCon y la carpeta la puede leer cualquiera de la máquina."""
     folder = tmp_path / "SGPanel"
@@ -344,13 +377,72 @@ def test_the_copy_is_as_private_as_the_original(release: Path, server: DayzServe
 
     assert result.returncode == 0, _output(result)
     (copy,) = _copies(config)
-    original, copied = (_permissions(path) for path in (config, copy))
+    original, copied = (permissions(path) for path in (config, copy))
     assert "S-1-5-19" in original or ";;;LS)" in original
     assert copied == original
 
 
-def _permissions(path: Path) -> str:
-    return powershell(f"(Get-Acl -LiteralPath '{path}').GetSecurityDescriptorSddlForm('Access')")
+def test_the_new_program_keeps_the_permissions_of_the_old_one(release: Path, server: DayzServer, tmp_path: Path):
+    """Quien solo dejó a los administradores tocar el programa no pierde esa protección al actualizar."""
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    exe = folder / "sgpanel-server.exe"
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    powershell(f"icacls '{exe}' /inheritance:r /grant:r '*{me}:F' '*S-1-5-18:F' '*S-1-5-19:RX' | Out-Null")
+    before = permissions(exe)
+    assert "LS" in accounts(exe)
+
+    result = run_installer(release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+
+    assert result.returncode == 0, _output(result)
+    assert exe.read_bytes() != OLD_EXE and permissions(exe) == before
+    assert permissions(config) != before
+
+
+def test_an_equal_copy_from_before_becomes_as_private_as_the_original(
+    release: Path, server: DayzServer, tmp_path: Path
+):
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    old = folder / "panel.toml.20260101-000000.bak"
+    old.write_bytes(config.read_bytes())
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    powershell(f"icacls '{config}' /inheritance:r /grant:r '*{me}:F' '*S-1-5-18:F' | Out-Null")
+
+    result = run_installer(release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+
+    assert result.returncode == 0, _output(result)
+    assert _copies(config) == [old]
+    assert permissions(old) == permissions(config)
+
+
+def test_nobody_can_open_the_copy_before_it_is_private(release: Path, server: DayzServer, tmp_path: Path):
+    """Quien la abriera aún vacía, antes de que tuviera los permisos, leería después la clave."""
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    seen: list[int] = []
+    finished = threading.Event()
+
+    def watch() -> None:
+        while not seen and not finished.is_set():
+            for name in os.listdir(folder):
+                if name.endswith(".bak"):
+                    try:
+                        with open(folder / name, "rb") as copy:
+                            seen.append(os.fstat(copy.fileno()).st_size)
+                    except PermissionError:  # el instalador la tiene abierta para él solo
+                        pass
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        result = run_installer(release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+    finally:
+        finished.set()
+        watcher.join()
+
+    assert result.returncode == 0, _output(result)
+    assert seen == [len(config.read_bytes())]
 
 
 # -- Agente ------------------------------------------------------------------
@@ -507,44 +599,237 @@ def test_the_agent_installer_says_which_values_it_does_not_use(release: Path, se
 
 def test_both_installers_carry_the_same_update_functions():
     """Van sueltos en el zip, sin un tercer fichero: lo común se copia y tiene que seguir igual."""
-    start, end = "# --- Actualizar sin reescribir panel.toml", "# --- Fin de las funciones comunes ---"
-    panel, agent = (
-        (DEPLOY / name).read_text(encoding="utf-8-sig").split(start)[1].split(end)[0] for name in (PANEL, AGENT)
+    assert "function Save-ConfigCopy" in shared_functions(PANEL)
+    assert shared_functions(PANEL) == shared_functions(AGENT)
+
+
+def _switches(script: str) -> tuple[str, ...]:
+    return ("-NoTask", "-NoFirewall") if script == PANEL else ("-NoTask",)
+
+
+def _config_for(script: str, server: DayzServer) -> str:
+    return _local_config(server) if script == PANEL else _agent_config(server)
+
+
+@pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_a_program_that_cannot_be_replaced_stays_as_it_was(
+    release: Path, server: DayzServer, tmp_path: Path, script: str
+):
+    folder = tmp_path / "SGPanel-Agent-nexo-1"
+    config = _installed(folder, _config_for(script, server), token=TOKEN)
+    before = config.read_bytes()
+    exe = folder / "sgpanel-server.exe"
+
+    with exe.open("rb"):  # como un antivirus: Windows no deja ni borrarlo ni cambiarlo
+        result = run_installer(release / script, *_switches(script), "-InstallDir", folder)
+
+    assert result.returncode == 1, _output(result)
+    assert "Sigue el de antes" in result.stdout
+    assert exe.read_bytes() == OLD_EXE and config.read_bytes() == before
+    assert not _leftovers(folder)
+
+
+@pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_a_new_program_that_cannot_be_copied_leaves_nothing_behind(
+    release: Path, server: DayzServer, tmp_path: Path, script: str
+):
+    """Medio programa en un disco lleno dejaría sin sitio al panel, que sigue en marcha."""
+    folder = tmp_path / "SGPanel-Agent-nexo-1"
+    config = _installed(folder, _config_for(script, server), token=TOKEN)
+    before = config.read_bytes()
+    _unwritable(folder / "sgpanel-server.exe.new")
+
+    result = run_installer(release / script, *_switches(script), "-InstallDir", folder)
+
+    assert result.returncode == 1 and "No he parado nada" in result.stdout, _output(result)
+    assert (folder / "sgpanel-server.exe").read_bytes() == OLD_EXE and config.read_bytes() == before
+    assert not _leftovers(folder)
+
+
+def _unwritable(path: Path) -> None:
+    """Se puede borrar, pero no escribir, ni siendo administrador."""
+    path.write_bytes(b"medio programa")
+    powershell(f"icacls '{path}' /deny '*S-1-1-0:(WD)' | Out-Null")
+
+
+def test_a_running_panel_without_a_task_is_not_changed(release: Path, server: DayzServer, tmp_path: Path):
+    """Con -NoTask no se para nada. Windows deja cambiar de nombre un programa en marcha, y se rompería."""
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    before = config.read_bytes()
+    exe = folder / "sgpanel-server.exe"
+    exe.unlink()
+    make_exe(folder, "sgpanel-server", "code:interact")
+    old = exe.read_bytes()
+
+    running = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        result = run_installer(release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+        assert running.poll() is None
+    finally:
+        running.communicate(timeout=30.0)  # sin entrada, acaba
+
+    assert result.returncode == 1 and "Sigue el de antes" in result.stdout, _output(result)
+    assert exe.read_bytes() == old and config.read_bytes() == before
+    assert not _leftovers(folder)
+
+
+def _leftovers(folder: Path) -> list[Path]:
+    return [path for path in folder.iterdir() if path.suffix in (".new", ".old")]
+
+
+@pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_the_installer_of_the_same_folder_says_it_brings_no_new_program(
+    release: Path, server: DayzServer, tmp_path: Path, script: str
+):
+    """install-windows.ps1 se copia a sí mismo a C:\\SGPanel: desde allí no hay nada que actualizar."""
+    folder = tmp_path / "SGPanel-Agent-nexo-1"
+    config = _installed(folder, _config_for(script, server), token=TOKEN)
+    before = config.read_bytes()
+    for file in release.iterdir():
+        shutil.copy(file, folder / file.name)
+
+    result = run_installer(folder / script, *_switches(script), "-InstallDir", f"{folder}\\")
+
+    assert result.returncode == 0, _output(result)
+    assert "zip nuevo" in result.stdout and "actualizo el programa" not in result.stdout
+    _assert_kept(config, before)
+
+
+@pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_folders_with_brackets_are_not_patterns(tmp_path: Path, script: str):
+    base = tmp_path / "[ES] Nexo"
+    release = unzipped_release(base / "SGPanel-Server [1]")
+    server = dayz_server(base / "DayZServer")
+    (server.profiles / "DayZServer_x64.ADM").write_text("AdminLog\n", encoding="ascii")
+    (server.profiles / "StorageLogger" / "status.json").write_text("{}", encoding="ascii")
+    folder = base / "Panel [2]"
+    arguments = [*_switches(script), "-InstallDir", folder, "-DayZDir", server.dir, "-ProfileDir", server.profiles]
+    if script == PANEL:
+        arguments.append("-PasswordFromStdin")
+    else:
+        arguments += ["-ServerId", "nexo-1", "-CentralUrl", "https://panel.example.duckdns.org"]
+
+    for _ in range(2):
+        result = run_installer(release / script, *arguments, stdin="una-contrasena-larga\n")
+        assert result.returncode == 0, _output(result)
+        assert "No existe" not in result.stdout and "No hay .ADM" not in result.stdout
+    assert 'password = "clave-de-battleye"' in (folder / "panel.toml").read_text(encoding="utf-8")
+    assert len(_copies(folder / "panel.toml")) == 1
+
+
+# Las funciones comunes con un Programador de tareas de mentira: el de verdad está al final, en el CI.
+FAKE_SCHEDULER = """
+$ErrorActionPreference = 'Stop'
+$TaskName = 'SimpleGroupPanel'
+$Tasks = $env:FAKE_TASKS | ConvertFrom-Json
+function Write-Warn([string]$msg) { Write-Host "AVISO: $msg" }
+function Stop-Install([string]$msg) { Write-Host "ERROR: $msg"; exit 1 }
+function Get-ScheduledTask($TaskName, $TaskPath, $ErrorAction) { $Tasks | Where-Object { -not $TaskName -or $_.TaskName -eq $TaskName } }
+function Stop-ScheduledTask { process { Write-Host "parada: $($_.TaskName)" } }
+function Start-ScheduledTask { process { Write-Host "arrancada: $($_.TaskName)" } }
+function Get-CimInstance { [pscustomobject]@{ Name = 'sgpanel-server.exe'; ProcessId = 0; ExecutablePath = $env:FAKE_PROCESS } }
+function Start-Sleep { }
+"""
+EXE = r"C:\SGPanel\sgpanel-server.exe"
+RUN_BY_CMD = {"Execute": "cmd.exe", "Arguments": rf'/c ""{EXE}" --config "C:\SGPanel\panel.toml" >> "C:\SGPanel\data\panel.log" 2>&1"'}
+
+
+def _fake_task(name: str, state: str = "Ready", **action: str) -> dict:
+    return {"TaskName": name, "TaskPath": "\\", "State": state, "Actions": [action or RUN_BY_CMD]}
+
+
+def _with_fake_scheduler(tmp_path: Path, call: str, tasks: list[dict], process: str = "") -> tuple[int, str]:
+    script = tmp_path / "funciones.ps1"
+    script.write_text(FAKE_SCHEDULER + "#" + shared_functions(PANEL) + call, encoding="utf-8-sig")
+    result = run_installer(script, env={"FAKE_TASKS": json.dumps(tasks), "FAKE_PROCESS": process})
+    return result.returncode, _output(result).strip()
+
+
+@pytest.mark.parametrize(
+    ("tasks", "expected"),
+    [
+        ([_fake_task("Otra", Execute="notepad.exe"), _fake_task("SGPanel-Caddy")], "SGPanel-Caddy"),
+        ([_fake_task("Con barras", Execute=EXE.replace("\\", "/"), Arguments="--config C:/SGPanel/panel.toml")], "Con barras"),
+        ([_fake_task("Relativa", Execute="sgpanel-server.exe", WorkingDirectory="C:\\SGPanel\\")], "Relativa"),
+        ([_fake_task("SimpleGroupPanel", "Disabled"), _fake_task("SGPanel-Caddy", "Running")], "SGPanel-Caddy"),
+        ([_fake_task("Copia de seguridad", Execute="copiar.exe", Arguments=EXE), _fake_task("SGPanel-Caddy", "Running")], "SGPanel-Caddy"),
+        ([_fake_task("SGPanel-Caddy"), _fake_task("SimpleGroupPanel")], "SimpleGroupPanel"),
+        ([_fake_task("Un agente", Execute=r"C:\SGPanel-Agent\sgpanel-server.exe", WorkingDirectory=r"C:\SGPanel-Agent")], ""),
+        ([], ""),
+    ],
+)
+def test_the_task_is_the_one_that_starts_this_program(tmp_path: Path, tasks: list[dict], expected: str):
+    assert _with_fake_scheduler(tmp_path, f"(Find-InstalledTask '{EXE}').TaskName", tasks) == (0, expected)
+
+
+@pytest.mark.parametrize(
+    ("tasks", "process", "reason"),
+    [
+        ([_fake_task("SimpleGroupPanel", Execute="notepad.exe")], "", "no arranca"),
+        ([_fake_task("SimpleGroupPanel", "Disabled")], "", "deshabilitada"),
+        # Lo arranca un .bat, un servicio o alguien a mano: registrar otra tarea lo pondría dos veces.
+        ([_fake_task("Arrancar", Execute=r"C:\SGPanel\arrancar.bat")], EXE, "en marcha"),
+    ],
+)
+def test_without_a_clear_task_the_installer_stops(tmp_path: Path, tasks: list[dict], process: str, reason: str):
+    code, output = _with_fake_scheduler(tmp_path, f"Find-InstalledTask '{EXE}'", tasks, process)
+    assert code == 1 and output.startswith("ERROR: ") and reason in output, output
+
+
+def test_a_task_that_does_not_stop_is_an_error(tmp_path: Path):
+    """Con `IgnoreNew`, arrancarla después no haría nada."""
+    code, output = _with_fake_scheduler(
+        tmp_path, f"Stop-InstalledTask (Find-InstalledTask '{EXE}'); 'sigue'", [_fake_task("SimpleGroupPanel", "Running")]
     )
-    assert "function Save-ConfigCopy" in panel
-    assert panel == agent
+    assert code == 1 and "ERROR: " in output and "sigue en marcha" in output, output
+
+
+@pytest.mark.parametrize(("state", "started_again"), [("Running", True), ("Ready", False)])
+def test_if_the_new_program_cannot_take_its_place_the_old_one_comes_back(tmp_path: Path, state: str, started_again: bool):
+    """Con el de antes ya apartado. Y su tarea queda como estaba: en marcha solo si lo estaba."""
+    exe = tmp_path / "sgpanel-server.exe"
+    exe.write_bytes(OLD_EXE)
+    new = tmp_path / "sgpanel-server.exe.new"
+    new.write_bytes(b"el nuevo")
+    with new.open("rb"):  # abierto así, Windows no deja moverlo
+        code, output = _with_fake_scheduler(
+            tmp_path, f"Switch-Program '{exe}' (Find-InstalledTask '{EXE}')", [_fake_task("SimpleGroupPanel", state)]
+        )
+    assert code == 1 and "Sigue el de antes" in output, output
+    assert ("arrancada: SimpleGroupPanel" in output) is started_again
+    assert exe.read_bytes() == OLD_EXE and _leftovers(tmp_path) == [new]
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="hace falta PowerShell 7")
 @pytest.mark.parametrize("script", [PANEL, AGENT])
 def test_updating_from_powershell_7_works_too(release: Path, server: DayzServer, tmp_path: Path, script: str):
     folder = tmp_path / "SGPanel-Agent-nexo-1"
-    config = _installed(folder, _local_config(server) if script == PANEL else _agent_config(server), token=TOKEN)
+    config = _installed(folder, _config_for(script, server), token=TOKEN)
     powershell(f"icacls '{config}' /grant '*S-1-5-19:R' | Out-Null")
     before = config.read_bytes()
-    switches = ("-NoTask", "-NoFirewall") if script == PANEL else ("-NoTask",)
 
-    result = run_installer(release / script, *switches, "-InstallDir", folder, shell=shutil.which("pwsh"))
+    result = run_installer(release / script, *_switches(script), "-InstallDir", folder, shell=shutil.which("pwsh"))
 
     assert result.returncode == 0, _output(result)
     _assert_kept(config, before)
     (copy,) = _copies(config)
-    assert _permissions(copy) == _permissions(config)
+    assert permissions(copy) == permissions(config)
 
 
-# -- install.cmd -------------------------------------------------------------
+# -- install.cmd y uninstall.cmd ---------------------------------------------
 
 
 @pytest.fixture(scope="session")
 def fake_commands(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """`net.exe` y `powershell.exe` de mentira: install.cmd ni pide permisos ni instala nada."""
+    """`net.exe` y `powershell.exe` de mentira: los .cmd ni piden permisos ni instalan nada."""
     folder = tmp_path_factory.mktemp("comandos")
     (folder / "fake_commands.py").write_text(
         "import json, os, sys\n"
         "def net():\n    return int(os.environ['FAKE_NET'])\n"
         "def powershell():\n"
         "    with open(os.environ['FAKE_LOG'], 'w', encoding='utf-8') as log:\n        json.dump({'argv': sys.argv[1:], 'env': dict(os.environ)}, log)\n"
-        "    return 0\n",
+        "    return int(os.environ['FAKE_POWERSHELL'])\n",
         encoding="utf-8",
     )
     make_exe(folder, "net", "fake_commands:net")
@@ -552,17 +837,26 @@ def fake_commands(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return folder
 
 
-def _install_cmd(fake_commands: Path, log: Path, arguments: str, *, admin: bool) -> dict:
-    """Ejecuta `cmd.exe <arguments>` y devuelve con qué argumentos y variables llama install.cmd a PowerShell."""
+def _run_cmd(
+    fake_commands: Path, log: Path, arguments: str, *, admin: bool, answers: str = "", powershell_code: int = 0
+) -> subprocess.CompletedProcess:
+    """Ejecuta `cmd.exe <arguments>`; en `log` queda con qué argumentos y variables llama el .cmd a PowerShell."""
     # Solo se ven los comandos de mentira: los de verdad pedirían permisos de administrador.
     env = {
         **installer_env(), "PATH": str(fake_commands), "PYTHONPATH": str(fake_commands),
-        "FAKE_LOG": str(log), "FAKE_NET": "0" if admin else "2",
+        "FAKE_LOG": str(log), "FAKE_NET": "0" if admin else "2", "FAKE_POWERSHELL": str(powershell_code),
     }
-    result = subprocess.run(
-        f'"{os.environ["COMSPEC"]}" {arguments}', cwd=str(fake_commands), env=env, stdin=subprocess.DEVNULL,
-        capture_output=True, text=True, errors="replace", timeout=60.0,
-    )
+    typed = log.with_suffix(".txt")  # en un fichero: de una tubería, `set /p` solo lee la primera línea
+    typed.write_bytes(answers.encode())
+    with typed.open("rb") as stdin:
+        return subprocess.run(
+            f'"{os.environ["COMSPEC"]}" {arguments}', cwd=str(fake_commands), env=env, stdin=stdin,
+            capture_output=True, text=True, errors="replace", timeout=60.0,
+        )
+
+
+def _install_cmd(fake_commands: Path, log: Path, arguments: str, *, admin: bool, answers: str = "") -> dict:
+    result = _run_cmd(fake_commands, log, arguments, admin=admin, answers=answers)
     assert result.returncode == 0, _output(result)
     return json.loads(log.read_text(encoding="utf-8"))
 
@@ -578,9 +872,15 @@ FAKE_RUNAS = """function Start-Process($Verb, $FilePath, $ArgumentList) {
 
 @pytest.mark.skipif(os.name != "nt", reason="install.cmd es de Windows")
 @pytest.mark.parametrize("admin", [True, False])
-@pytest.mark.parametrize("folder", [r"C:\DayZServer", r"C:\Program Files (x86)\Steam\steamapps\common\DayZServer"])
+@pytest.mark.parametrize(
+    "folder",
+    [r"C:\DayZServer", r"C:\Program Files (x86)\Steam\steamapps\common\DayZServer", r"D:\Juegos & 100% L'Hospitalet\DayZServer"],
+)
 def test_install_cmd_hands_over_the_folders(fake_commands: Path, tmp_path: Path, folder: str, admin: bool):
-    """El paréntesis de «(x86)» cerraba un bloque del .cmd y, al pedir permisos, las carpetas se perdían."""
+    """El paréntesis de «(x86)» cerraba un bloque del .cmd y, al pedir permisos, las carpetas se perdían.
+
+    En la ventana con permisos `net session` puede volver a fallar (sin el servicio «Servidor»): se pedían sin fin.
+    """
     script = tmp_path / "SGPanel-Server (1)" / "install.cmd"
     script.parent.mkdir()
     shutil.copy(DEPLOY / "install.cmd", script)
@@ -591,11 +891,52 @@ def test_install_cmd_hands_over_the_folders(fake_commands: Path, tmp_path: Path,
         own = {name: asked["env"].get(name, "") for name in ("SELF", "DAYZDIR", "PROFILEDIR", "MISSION")}
         arguments = powershell(FAKE_RUNAS + asked["argv"][-1], **own)
 
-    received = _install_cmd(fake_commands, tmp_path / "con-permisos.json", arguments, admin=True)["argv"]
+    received = _install_cmd(fake_commands, tmp_path / "con-permisos.json", arguments, admin=admin)["argv"]
+    assert "-File" in received, "vuelve a pedir permisos"
     assert received[received.index("-File") + 1:] == [
         str(script.parent / "install-windows.ps1"),
         "-DayZDir", folder, "-ProfileDir", folder + r"\profiles", "-Mission", "dayzOffline.chernarusplus",
     ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="install.cmd es de Windows")
+@pytest.mark.skipif(Path("C:/SGPanel/panel.toml").exists(), reason="con un panel instalado no pregunta: actualiza")
+@pytest.mark.parametrize("typed", ["{}", '"{}"', "{}\\", '"{}\\"'])
+def test_install_cmd_understands_a_pasted_folder(fake_commands: Path, tmp_path: Path, typed: str):
+    """«Copiar como ruta de acceso» pone comillas; con ellas o con la barra final, la orden se partía."""
+    script = tmp_path / "install.cmd"
+    shutil.copy(DEPLOY / "install.cmd", script)
+    folder = r"C:\Program Files (x86)\Steam\steamapps\common\DayZServer"
+    answers = "".join(typed.format(path) + "\r\n" for path in (folder, folder + r"\profiles"))
+
+    received = _install_cmd(fake_commands, tmp_path / "orden.json", f'/c ""{script}""', admin=True, answers=answers)["argv"]
+
+    assert received[received.index("-File") + 2:] == [
+        "-DayZDir", folder, "-ProfileDir", folder + r"\profiles", "-Mission", "dayzOffline.chernarusplus",
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uninstall.cmd es de Windows")
+@pytest.mark.parametrize("folder", ["SGPanel", "SGPanel-Server(1)", "L'Hospitalet & 100%"])
+def test_uninstall_cmd_survives_asking_forpermissions(fake_commands: Path, tmp_path: Path, folder: str):
+    script = tmp_path / folder / "uninstall.cmd"
+    script.parent.mkdir()
+    shutil.copy(DEPLOY / "uninstall.cmd", script)
+
+    asked = _install_cmd(fake_commands, tmp_path / "sin-permisos.json", f'/c ""{script}""', admin=False)
+    arguments = powershell(FAKE_RUNAS + asked["argv"][-1], SELF=asked["env"].get("SELF", ""))
+    received = _install_cmd(fake_commands, tmp_path / "con-permisos.json", arguments, admin=False)["argv"]
+
+    assert received[-3:] == ["-File", str(script.parent / "install-windows.ps1"), "-Uninstall"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="los .cmd son de Windows")
+@pytest.mark.parametrize("name", ["install.cmd", "uninstall.cmd"])
+def test_saying_no_to_the_permissions_window_is_an_error(fake_commands: Path, tmp_path: Path, name: str):
+    result = _run_cmd(
+        fake_commands, tmp_path / "orden.json", f'/c ""{DEPLOY / name}""', admin=False, powershell_code=1
+    )
+    assert result.returncode == 1, _output(result)
 
 
 # -- Con la tarea programada de verdad (solo en el CI) -----------------------
@@ -622,9 +963,10 @@ def _free_port() -> int:
 
 def _answers(url: str, seconds: float = 60.0) -> bool:
     limit = time.monotonic() + seconds
+    context = ssl._create_unverified_context() if url.startswith("https:") else None  # el certificado es suyo
     while time.monotonic() < limit:
         try:
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(url, timeout=5, context=context) as response:
                 return response.status == 200
         except OSError:
             time.sleep(0.5)
@@ -671,12 +1013,27 @@ def test_a_running_panel_keeps_its_config_and_the_firewall_follows_the_file(
 
         (copy,) = _copies(config)
         assert copy.read_bytes() == edited
-        assert _permissions(copy) == _permissions(config) == "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)"
+        assert permissions(copy) == permissions(config)
+        assert accounts(copy) == accounts(folder / "data") == accounts(folder / "data" / "panel.db") == {"SY", "BA"}
         assert _task(task) == f"{task}|SYSTEM|Running"
         ports = powershell(f"Get-NetFirewallRule -DisplayName '{rule}' | Get-NetFirewallPortFilter | ForEach-Object LocalPort")
         assert ports == str(new_port)
         remote = powershell(f"Get-NetFirewallRule -DisplayName '{rule}' | Get-NetFirewallAddressFilter | ForEach-Object RemoteAddress")
         assert remote == "192.0.2.7"
+
+        # Si el programa nuevo no se puede copiar, el panel ni se para.
+        process = powershell("(Get-Process sgpanel-server).Id")
+        _unwritable(folder / "sgpanel-server.exe.new")
+        blocked = run_installer(release / PANEL, *arguments)
+        assert blocked.returncode == 1 and "No he parado nada" in blocked.stdout, _output(blocked)
+        assert powershell("(Get-Process sgpanel-server).Id") == process
+
+        # Y si algo no deja cambiar el que hay, no se queda parado: arranca otra vez el de antes.
+        with (folder / "sgpanel-server.exe").open("rb"):
+            blocked = run_installer(release / PANEL, *arguments)
+        assert blocked.returncode == 1 and "Sigue el de antes" in blocked.stdout, _output(blocked)
+        assert _task(task) == f"{task}|SYSTEM|Running"
+        assert _answers(f"https://127.0.0.1:{new_port}/login"), _log(folder)
 
         # Si el dueño quitó la regla, actualizar no vuelve a abrir el puerto. Y sin -TaskName vale la tarea que hay.
         powershell(f"Remove-NetFirewallRule -DisplayName '{rule}'")
@@ -766,12 +1123,13 @@ def test_a_running_agent_keeps_its_config_and_its_task(release: Path, server: Da
         (copy,) = _copies(config)
         assert copy.read_bytes() == edited
         assert "/healthz: ok=True" in again.stdout
-        # Sin -TaskName no aparece una segunda tarea para el mismo agente.
-        names = powershell(
-            "Get-ScheduledTask | Where-Object { $_.Actions.Arguments -like '*SGPanel-Agent-nexo-1*' } | ForEach-Object TaskName"
-        )
-        assert names == task
-        users = re.findall(r"\(A;[^)]*;;;([^)]+)\)", _permissions(copy))
-        assert sorted(set(users)) == ["BA", "SY"]
+        assert all(accounts(path) == {"SY", "BA"} for path in (folder, copy, config, folder / "agent.token"))
+        # Sin -TaskName no aparece una segunda tarea para el mismo agente, ni al escribir panel.toml de nuevo.
+        tasks = "Get-ScheduledTask | Where-Object { $_.Actions.Arguments -like '*SGPanel-Agent-nexo-1*' } | ForEach-Object TaskName"
+        assert powershell(tasks) == task
+        rewritten = run_installer(release / AGENT, *arguments, "-RewriteConfig")
+        assert rewritten.returncode == 0, _output(rewritten) + _log(folder)
+        assert b"publish_seconds = 12" not in config.read_bytes()
+        assert powershell(tasks) == task and _task(task) == f"{task}|SYSTEM|Running"
     finally:
         run_installer(release / AGENT, "-InstallDir", folder, "-TaskName", task, "-Uninstall")

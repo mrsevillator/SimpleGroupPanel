@@ -17,6 +17,7 @@ SimpleGroup Panel — servidor (Windows)
 10. Desinstalar = uninstall.cmd; también conserva panel.toml y data\.
 11. El instalador añade la regla de firewall local; si hay router, abre allí TCP 8443.
 12. Con -NoTask -NoFirewall (PowerShell) se instala sin tocar tarea ni firewall. Con
-    -RewriteConfig se escribe panel.toml de nuevo: solo conserva la contraseña.
+    -RewriteConfig se escribe panel.toml de nuevo y solo se conserva la contraseña; no
+    vale para un central ni para un panel detrás de Caddy.
 13. install.cmd también actualiza un central que esté en C:\SGPanel. Los pasos están en
     INSTALAR-2.0.md.

@@ -1844,7 +1844,7 @@
       if (outside(menu)) menu.open = false;
     }
   }
-  document.addEventListener("click", closeMenus); // En iPhone, tocar una zona vacía no genera click.
+  document.addEventListener("pointerdown", closeMenus); // En iPhone, tocar una zona vacía no genera click.
   document.addEventListener("focusin", closeMenus);
   root.addEventListener("keydown", (event) => {
     const share = event.target.closest(".social-share")?.querySelector('[aria-expanded="true"]');

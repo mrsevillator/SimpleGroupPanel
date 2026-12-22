@@ -2361,4 +2361,3 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   #mobile-views { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   #mobile-views button { min-height: 46px; gap: 2px; }
 }
-:root { --rotura: light-dark(#fff, #000); }

@@ -21,12 +21,15 @@ Decisiones de robustez:
   últimos 30 días (por la fecha del nombre) y se borran los más antiguos con
   sus offsets. Las filas de `events` no se borran (historial).
 - Sin carpeta `events/`: estado `missing`, sin error.
+- `poll` lo llaman dos hilos del agente (las incidencias y cada foto): un lock
+  los ordena y un fichero que no ha crecido no se vuelve a leer.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +42,20 @@ FILE_PREFIX = "events-"
 FILE_SUFFIX = ".jsonl"
 FILE_DATE_FORMAT = "%Y%m%d"
 RETENTION_DAYS = 30
+
+#: Tipos que cuentan la historia de un grupo y de su bandera, con su autor. Son
+#: los que el agente manda al central (`docs/AGENT-PROTOCOL.md`, `mod_events`).
+GROUP_TYPES = (
+    "group_created",
+    "group_renamed",
+    "group_dissolved",
+    "member_added",
+    "member_removed",
+    "leader_changed",
+    "flag_upgraded",
+    "flag_raised",
+    "flag_lowered",
+)
 
 SKIPPED_KEY = "events_skipped"
 
@@ -89,7 +106,7 @@ def file_date(name: str) -> dt.date | None:
         return None
 
 
-def _parse_time(value: Any) -> float | None:
+def parse_time(value: Any) -> float | None:
     """ISO-8601 -> epoch UTC. Acepta `Z` y horas con desplazamiento."""
     if not isinstance(value, str) or not value.strip():
         return None
@@ -124,6 +141,11 @@ def parse_event_line(raw: str) -> EventRow | None:
         doc = json.loads(text)
     except ValueError:
         return None
+    return parse_event(doc)
+
+
+def parse_event(doc: Any) -> EventRow | None:
+    """Valida un evento ya descodificado. None = no tiene la forma del contrato."""
     if not isinstance(doc, dict):
         return None
     version = doc.get("v")
@@ -132,7 +154,7 @@ def parse_event_line(raw: str) -> EventRow | None:
     kind = doc.get("type")
     if not isinstance(kind, str) or not kind.strip():
         return None
-    at = _parse_time(doc.get("t"))
+    at = parse_time(doc.get("t"))
     if at is None:
         return None
     uid = _clean_str(doc, "uid")
@@ -140,6 +162,14 @@ def parse_event_line(raw: str) -> EventRow | None:
     if uid is None or grp is None:
         return None
     return EventRow(t=str(doc.get("t")), at=at, kind=kind.strip(), uid=uid, grp=grp, payload=doc)
+
+
+def _split_cursor(cursor: str) -> tuple[str, int]:
+    """`events-AAAAMMDD.jsonl:offset` -> `(fichero, offset)`; el principio si no encaja."""
+    name, _, offset = cursor.rpartition(":")
+    if file_date(name) is None or not (offset.isascii() and offset.isdigit()):
+        return "", -1
+    return name, int(offset)
 
 
 def _kv_int(db_path: str | Path, key: str) -> int:
@@ -164,6 +194,7 @@ class EventsTailer:
         self.state_db = Path(state_db) if state_db else None
         self.retention_days = max(1, int(retention_days))
         self._now = now_fn or time.time
+        self._lock = threading.Lock()
         self._offsets: dict[str, int] = {}
         if self.state_db:
             try:  # idempotente: permite usarlo sin un `Panel` delante
@@ -237,7 +268,24 @@ class EventsTailer:
 
     # -- tail -------------------------------------------------------------
     def poll(self, now: float | None = None) -> EventsState:
-        now = self._now() if now is None else now
+        with self._lock:
+            return self._poll(self._now() if now is None else now)
+
+    def group_events(self, after: str, limit: int) -> tuple[list[dict[str, Any]], str]:
+        """Eventos de grupo ya leídos posteriores a `after`, y el cursor nuevo.
+
+        El cursor es la posición de la última línea mirada (`fichero:offset`), sea
+        del tipo que sea: sigue valiendo aunque se borre `panel.db`. "" = el principio.
+        """
+        if self.state_db is None:
+            return [], after
+        name, pos = _split_cursor(after)
+        with self._lock:  # nunca con un fichero a medio leer
+            rows, end = audit.events_after(self.state_db, GROUP_TYPES, name, pos, limit=limit)
+        items = [json.loads(row["payload"]) for row in rows]
+        return items, after if end is None else f"{end[0]}:{end[1]}"
+
+    def _poll(self, now: float) -> EventsState:
         directory = events_dir(self.profile_dir)
         if directory is None or not directory.is_dir():
             state = EventsState(status="missing", directory=directory, skipped=self.skipped)
@@ -274,9 +322,11 @@ class EventsTailer:
 
     def _ingest_file(self, path: Path) -> None:
         name = path.name
-        data = path.read_bytes()
         offset = self._offset(name)
-        if len(data) < offset:
+        size = path.stat().st_size
+        if size == offset:
+            return
+        if size < offset:
             # Truncado o reescrito: los offsets antiguos ya no valen.
             if self.state_db:
                 try:
@@ -287,7 +337,9 @@ class EventsTailer:
             self._set_offset(name, 0)
 
         chunk_start = offset
-        chunk = data[offset:]
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read()
         cut = chunk.rfind(b"\n")
         if cut < 0:
             return  # nada completo todavía (línea a medio escribir)

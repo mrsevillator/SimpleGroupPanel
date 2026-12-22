@@ -4,11 +4,12 @@ Contrato de `GET /api/servers/{id}/group-history` (permiso `players.view`):
 
 - `items`, del más nuevo al más viejo: `id`, `at`, `not_before`, `kind`,
   `group_id`, `group_name`, `steam64`, `name` y `data`.
-- `next_before`: el `id` que hay que mandar en `before` para la página siguiente.
+- `next_before`: lo que hay que mandar en `before` para la página siguiente.
 - `started_at`: desde cuándo se guarda el historial de ese servidor.
 
-El mod solo escribe el estado actual de cada grupo, así que «quién echó a quién»
-o «quién subió la bandera» no salen de aquí.
+Una foto solo tiene el estado de cada grupo, así que «quién echó a quién» o «quién
+subió la bandera» no salen de aquí: los cuenta el registro del mod
+(`test_group_history_mod.py`).
 """
 
 from __future__ import annotations
@@ -322,7 +323,7 @@ def test_it_says_since_when_there_is_history(bench: Bench):
 
 
 @pytest.mark.parametrize(
-    "query", ["steam64=123", "limit=0", "limit=-1", "before=abc", "before=0", "group_id=" + "g" * 201]
+    "query", ["steam64=123", "limit=0", "limit=-1", "before=abc", "before=7", "group_id=" + "g" * 201]
 )
 def test_bad_parameters_are_a_400(bench: Bench, query: str):
     response = bench.client.get(f"{URL}?{query}")

@@ -110,7 +110,7 @@ def test_snapshot_ok_returns_events_cursor(tmp_path: Path):
     with central_client(cfg, principal("players.view")) as client:
         response = client.post("/agent/v1/snapshot", json=body, headers=bearer(TOKEN_A))
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "events_cursor": "batch-1"}
+    assert response.json() == {"ok": True, "events_cursor": "batch-1", "mod_events_cursor": ""}
     # Las rutas del agente no reparten cookie CSRF (no usan cookies).
     assert "set-cookie" not in {key.lower() for key in response.headers}
 

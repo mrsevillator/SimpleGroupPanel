@@ -518,9 +518,21 @@ class PlayerHistory:
             "other": {"steam64": victim_steam, "name": victim_name},
         }
 
-    def _group_text(self, kind: str, name: str, actor: dict[str, str] | None) -> str:
-        """El cambio contado desde el jugador; `actor` es su protagonista si no es él."""
+    def _group_text(
+        self, kind: str, name: str, actor: dict[str, str] | None, by: Any = None
+    ) -> str:
+        """El cambio contado desde el jugador; `actor` es su protagonista si no es él.
+
+        `by` es quien lo hizo, si no fue el protagonista: otro jugador o `admin`.
+        """
         group = f'grupo "{name}"' if name else "grupo"
+        if kind == "left" and actor is not None:
+            who = f'a "{actor["name"]}"' if actor["name"] else "a un miembro"
+            return f"expulsó {who} del {group}"
+        if kind == "left" and by == "admin":
+            return f"fue expulsado del {group} por un administrador"
+        if kind == "left" and isinstance(by, dict):
+            return f"fue expulsado del {group}" + (f' por "{by["name"]}"' if by["name"] else "")
         if actor is not None and kind == "leader":
             now = f'; ahora es "{actor["name"]}"' if actor["name"] else ""
             return f"dejó de ser el líder del {group}{now}"
@@ -531,6 +543,7 @@ class PlayerHistory:
             "left": f"salió del {group}",
             "created": f"creó el {group}",
             "dissolved": f"se disolvió el {group}",
+            "destroyed": f"destruyó la bandera del {group}",
             "leader": f"es ahora el líder del {group}",
         }.get(kind, kind)
 
@@ -574,6 +587,16 @@ class PlayerHistory:
                     item.get("group_name") or data.get("group_name") or data.get("name") or ""
                 )
                 actor = {key: str(item.get(key) or "") for key in ("steam64", "name")}
+                by = data.get("by")
+                if isinstance(by, dict):
+                    by = {key: str(by.get(key) or "") for key in ("steam64", "name")}
+                    if by["steam64"] == actor["steam64"]:
+                        by = None
+                told = kind
+                if kind == "dissolved" and data.get("reason") in ("leader_destroy", "flag_deleted"):
+                    # La bandera la puede tirar alguien de fuera: no es que se disuelva su grupo.
+                    if isinstance(by, dict) and by["steam64"] == steam64:
+                        told = "destroyed"
                 event = {
                     "t": t,
                     "kind": kind,
@@ -581,18 +604,21 @@ class PlayerHistory:
                     "role": "self",
                     "important": True,
                     "text": self._group_text(
-                        kind, group_name, None if actor["steam64"] == steam64 else actor
+                        told, group_name, None if actor["steam64"] == steam64 else actor, by
                     ),
                     "pos": None,
                     "group": {"id": group_id, "name": group_name},
                 }
-                if kind == "leader" and actor["steam64"] not in ("", steam64):
+                if kind in ("leader", "left") and actor["steam64"] not in ("", steam64):
                     event["other"] = actor
+                elif kind == "left" and isinstance(by, dict):
+                    event["other"] = by
                 out.append(event)
             next_before = page.get("next_before")
             if not items or next_before is None or next_before == before:
                 break
             before = next_before
+        out.reverse()  # vienen del más nuevo al más viejo: así el mismo segundo no se da la vuelta
         out.sort(key=lambda event: event["t"])
         return out
 

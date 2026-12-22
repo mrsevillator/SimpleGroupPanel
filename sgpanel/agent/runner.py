@@ -204,6 +204,9 @@ class AgentRunner:
         )
         # Cursor de eventos que el central confirmó (o el local si no dijo nada).
         self.events_cursor: str | None = None
+        # Hasta dónde tiene el central los eventos de grupo del mod ("" = ninguno).
+        # None = no los ha pedido (un central anterior): no se le mandan.
+        self.mod_events_cursor: str | None = None
         self._pending_results: list[dict[str, Any]] = []
         self._failures = 0
         self._unauthorized = False
@@ -234,7 +237,9 @@ class AgentRunner:
     # -- snapshot ---------------------------------------------------------
     def publish_once(self) -> bool:
         """Un snapshot. True si el central lo aceptó (2xx)."""
-        body = self.builder.build(self.panel, self.agent, after=self.events_cursor)
+        body = self.builder.build(
+            self.panel, self.agent, after=self.events_cursor, mod_after=self.mod_events_cursor
+        )
         try:
             response = self.transport.request(
                 "POST",
@@ -259,6 +264,8 @@ class AgentRunner:
         # Contrato: el siguiente `events.after` sale de `events_cursor`; si el
         # central no lo manda, se usa el cursor local del propio snapshot.
         self.events_cursor = cursor if isinstance(cursor, str) and cursor else body["events"]["cursor"]
+        mod_cursor = data.get("mod_events_cursor") if isinstance(data, dict) else None
+        self.mod_events_cursor = mod_cursor if isinstance(mod_cursor, str) else None
         self.status.published()
         return True
 

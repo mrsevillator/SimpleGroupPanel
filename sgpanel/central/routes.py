@@ -334,6 +334,8 @@ def _fill_state(
         fresh=central.store.is_fresh(server_id, stamp),
     )
     state["incidents"] = central.store.incident_counts(server_id)
+    # Un evento del mod puede completar el historial sin que cambie ningún grupo.
+    state["group_history_rev"] = central.history.revision(server_id)
     status = central.server_status(server_id)
     state["server_id"] = server_id
     state["server_name"] = status["name"]

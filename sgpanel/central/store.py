@@ -376,6 +376,15 @@ class Store:
             return stored
 
     # -- lectura ----------------------------------------------------------
+    def photo(self, server_id: str) -> dict[str, Any] | None:
+        """Última foto tal cual está guardada, sin copiar: solo para leer.
+
+        Cada foto nueva sustituye a la anterior entera, así que quien la esté leyendo
+        no ve cambios a medias. Quien necesite modificarla, que pida `latest`.
+        """
+        with self._lock:
+            return self._snapshots.get(server_id)
+
     def latest(self, server_id: str) -> dict[str, Any] | None:
         """Última foto del servidor (copia), o None si no hay ninguna."""
         with self._lock:
@@ -392,7 +401,7 @@ class Store:
         return out
 
     def age_seconds(self, server_id: str, now: float) -> float | None:
-        snap = self.latest(server_id)
+        snap = self.photo(server_id)
         if snap is None:
             return None
         return max(0.0, float(now) - float(snap["received_at"]))
@@ -412,7 +421,7 @@ class Store:
         for server in self.spec.servers:
             if not self.is_fresh(server.id, now):
                 continue
-            snap = self.latest(server.id)
+            snap = self.photo(server.id)
             if snap is None:
                 continue
             state = snap.get("state") or {}
@@ -587,7 +596,7 @@ class Store:
         """Steam64 con `online: true` en la foto **fresca** de ese servidor."""
         if not self.is_fresh(server_id, now):
             return set()
-        snap = self.latest(server_id)
+        snap = self.photo(server_id)
         state = (snap or {}).get("state") or {}
         online: set[str] = set()
         for player in state.get("players") or []:

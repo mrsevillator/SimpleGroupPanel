@@ -11,6 +11,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -249,6 +250,7 @@ def test_the_panel_installer_updates_a_panel_behind_caddy_without_rewriting_it(
     assert result.returncode == 0, _output(result)
     _assert_kept(config, before)
     assert "-DayZDir, -ProfileDir, -Mission:" in result.stdout, "no dice que esos valores no se usan"
+    assert "-RewriteConfig" not in result.stdout, "propone lo que luego niega"
 
 
 def test_updating_the_panel_needs_no_parameters_nor_password(release: Path, server: DayzServer, tmp_path: Path):
@@ -304,23 +306,28 @@ def test_the_panel_config_is_only_rewritten_when_asked(release: Path, server: Da
     assert [copy.read_bytes() for copy in _copies(config)] == [before]
 
 
+@pytest.mark.parametrize("broken", [False, True], ids=["valido", "roto"])
 @pytest.mark.parametrize("kind", ["steam", "central"])
 def test_a_panel_behind_caddy_is_never_rewritten_as_a_local_one(
-    release: Path, server: DayzServer, tmp_path: Path, kind: str
+    release: Path, server: DayzServer, tmp_path: Path, kind: str, broken: bool
 ):
     """El central perdería sus servidores; el otro, la entrada por Steam, y quedaría abierto a internet."""
     folder = tmp_path / "SGPanel"
-    _installed(folder, _steam_config(server) if kind == "steam" else _central_config())
+    text = _steam_config(server) if kind == "steam" else _central_config()
+    _installed(folder, text + "\nesto no es toml\n" if broken else text)
     before = _snapshot(folder)
+    arguments = ("-NoTask", "-NoFirewall", "-InstallDir", folder, "-DayZDir", server.dir, "-ProfileDir", server.profiles)
 
     result = run_installer(
-        release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder,
-        "-DayZDir", server.dir, "-ProfileDir", server.profiles, "-RewriteConfig",
-        "-PasswordFromStdin", stdin="una-contrasena-larga\n",
+        release / PANEL, *arguments, "-RewriteConfig", "-PasswordFromStdin", stdin="una-contrasena-larga\n"
     )
 
     assert result.returncode == 1, _output(result)
     assert "Repite sin -RewriteConfig" in _output(result)
+    if broken:  # y sin esa opción, tampoco la propone
+        result = run_installer(release / PANEL, *arguments)
+        assert result.returncode == 1 and "TOML" in _output(result), _output(result)
+        assert "-RewriteConfig" not in _output(result)
     assert _snapshot(folder) == before
 
 
@@ -612,6 +619,39 @@ def _config_for(script: str, server: DayzServer) -> str:
 
 
 @pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_an_update_says_when_any_user_can_open_the_secrets(
+    release: Path, server: DayzServer, tmp_path: Path, script: str
+):
+    """Así quedaba en Windows Server 2025. Los permisos no se tocan, pero la orden que da los arregla."""
+    folder = tmp_path / "SGPanel-Agent-nexo-1"
+    config = _installed(folder, _config_for(script, server), token=TOKEN)
+    secrets = [config, folder / "data", folder / "data" / "panel.db", folder / "agent.token"]
+    update = (release / script, *_switches(script), "-InstallDir", folder)
+    # Lo heredado no lo puso el instalador, y esa orden no lo quitaría.
+    powershell(f"icacls '{tmp_path}' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null")
+    result = run_installer(*update)
+    assert "BU" in accounts(config)
+    assert result.returncode == 0 and "icacls" not in result.stdout, _output(result)
+    assert "solo Administradores" not in result.stdout, "no es verdad"
+    powershell(f"icacls '{tmp_path}' /remove:g '*S-1-5-32-545' | Out-Null")
+
+    for path in [config, folder / "data"] if script == PANEL else [folder]:
+        inherit = "(OI)(CI)" if path.is_dir() else ""
+        powershell(f"icacls '{path}' /grant '*S-1-5-32-545:{inherit}RX' '*S-1-5-11:{inherit}M' | Out-Null")
+    result = run_installer(*update)
+    assert result.returncode == 0, _output(result)
+    assert {"BU", "AU"} <= accounts(config), "actualizar no cambia permisos"
+    commands = re.findall("icacls .*", result.stdout)
+    assert len(commands) == (2 if script == PANEL else 1), _output(result)
+    for command in commands:
+        powershell(command)
+
+    (copy,) = _copies(config)
+    assert not any({"BU", "AU"} & accounts(path) for path in (copy, *secrets))
+    assert "icacls" not in run_installer(*update).stdout
+
+
+@pytest.mark.parametrize("script", [PANEL, AGENT])
 def test_a_program_that_cannot_be_replaced_stays_as_it_was(
     release: Path, server: DayzServer, tmp_path: Path, script: str
 ):
@@ -785,6 +825,11 @@ def test_a_task_that_does_not_stop_is_an_error(tmp_path: Path):
     assert code == 1 and "ERROR: " in output and "sigue en marcha" in output, output
 
 
+def test_permissions_that_cannot_be_read_do_not_stop_the_update(tmp_path: Path):
+    call = f"function Get-ExactAcl {{ throw 'acceso denegado' }}; Show-OpenToUsers @('{tmp_path}'); 'sigue'"
+    assert _with_fake_scheduler(tmp_path, call, []) == (0, "sigue")
+
+
 @pytest.mark.parametrize(("state", "started_again"), [("Running", True), ("Ready", False)])
 def test_if_the_new_program_cannot_take_its_place_the_old_one_comes_back(tmp_path: Path, state: str, started_again: bool):
     """Con el de antes ya apartado. Y su tarea queda como estaba: en marcha solo si lo estaba."""
@@ -807,11 +852,14 @@ def test_updating_from_powershell_7_works_too(release: Path, server: DayzServer,
     folder = tmp_path / "SGPanel-Agent-nexo-1"
     config = _installed(folder, _config_for(script, server), token=TOKEN)
     powershell(f"icacls '{config}' /grant '*S-1-5-19:R' | Out-Null")
+    opened = folder / "data" if script == PANEL else folder
+    powershell(f"icacls '{opened}' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null")
     before = config.read_bytes()
 
     result = run_installer(release / script, *_switches(script), "-InstallDir", folder, shell=shutil.which("pwsh"))
 
     assert result.returncode == 0, _output(result)
+    assert f'icacls "{opened}" /remove:g' in result.stdout, _output(result)
     _assert_kept(config, before)
     (copy,) = _copies(config)
     assert permissions(copy) == permissions(config)

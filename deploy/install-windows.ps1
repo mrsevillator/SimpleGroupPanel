@@ -67,12 +67,13 @@ function Write-Utf8NoBom([string]$path, [string]$text) {
 
 # --- Actualizar sin reescribir panel.toml (funciones iguales en los dos instaladores) ---
 
-# Los permisos de un fichero, en SDDL. Sin Get-Acl ni Set-Acl, que fallan en la 5.1 abierta desde
-# PowerShell 7; en la 7, estos métodos están en otra clase.
-function Get-FileSddl([string]$path) {
+# Los permisos de un fichero o una carpeta, en SDDL. Sin Get-Acl ni Set-Acl, que fallan en la 5.1 abierta
+# desde PowerShell 7; en la 7, estos métodos están en otra clase.
+function Get-ExactAcl([string]$path) {
+    $kind = if (Test-Path -LiteralPath $path -PathType Container) { "Directory" } else { "File" }
     $api = "System.IO.FileSystemAclExtensions" -as [type]
-    if (-not $api) { $api = [IO.File] }
-    return $api::GetAccessControl([IO.FileInfo]$path, "Access").GetSecurityDescriptorSddlForm("Access")
+    if (-not $api) { $api = "System.IO.$kind" -as [type] }
+    return $api::GetAccessControl((New-Object "IO.${kind}Info" $path), "Access").GetSecurityDescriptorSddlForm("Access")
 }
 
 # Deja en un fichero o una carpeta estos permisos y ninguno más. Sin icacls: en Windows Server 2025,
@@ -111,7 +112,7 @@ function Get-ConfigRole($config, [string]$path) {
 # de RCon: tiene los permisos del original, y hasta entonces nadie más la puede abrir.
 function Save-ConfigCopy([string]$path) {
     $bytes = [IO.File]::ReadAllBytes($path)
-    $sddl = Get-FileSddl $path
+    $sddl = Get-ExactAcl $path
     foreach ($old in Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter "panel.toml.*.bak") {
         if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($old.FullName)) -ceq [Convert]::ToBase64String($bytes)) {
             Set-ExactAcl $old.FullName $sddl
@@ -194,7 +195,7 @@ function Switch-Program([string]$exe, $task) {
         if (Test-Path -LiteralPath $exe) {
             # Windows deja cambiar de nombre un programa en marcha, y se rompería. Abrirlo para escribir, no.
             [IO.File]::Open($exe, "Open", "ReadWrite", "ReadWrite, Delete").Dispose()
-            Set-ExactAcl "$exe.new" (Get-FileSddl $exe)
+            Set-ExactAcl "$exe.new" (Get-ExactAcl $exe)
             Move-Item -LiteralPath $exe -Destination $old -Force
         }
         try { Move-Item -LiteralPath "$exe.new" -Destination $exe }
@@ -220,10 +221,23 @@ function Show-UpdatePlan([string]$dir, [bool]$newProgram) {
 }
 
 # Al actualizar manda panel.toml: los valores que se pasan no se usan, y se dice.
-function Show-UnusedParameters($passed, [string[]]$names) {
+function Show-UnusedParameters($passed, [string[]]$names, [bool]$canRewrite) {
     $unused = @($names | Where-Object { $passed.ContainsKey($_) } | ForEach-Object { "-$_" })
     if ($unused) {
-        Write-Warn "No uso $($unused -join ', '): vale lo que dice panel.toml. Para cambiarlo, edítalo y reinicia la tarea, o repite con -RewriteConfig para escribirlo de nuevo."
+        $or = if ($canRewrite) { ", o repite con -RewriteConfig para escribirlo de nuevo" }
+        Write-Warn "No uso $($unused -join ', '): vale lo que dice panel.toml. Para cambiarlo, edítalo y reinicia la tarea$or."
+    }
+}
+
+# Avisa si los demás usuarios del equipo tienen permiso propio (no heredado) para abrir esto: así lo dejaban
+# los instaladores de antes en Windows Server 2025. Actualizar no cambia permisos: dice cómo quitarlo.
+function Show-OpenToUsers([string[]]$paths) {
+    foreach ($path in $paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
+        try { $sddl = Get-ExactAcl $path } catch { continue }  # si no se dejan ni leer, no están abiertos a todos
+        if ($sddl -notmatch '\(A;(OI|CI|NP|IO)*;[^;]*;;;(BU|AU)\)') { continue }
+        $target = if (Test-Path -LiteralPath $path -PathType Container) { $path } else { "$path*" }  # con sus copias
+        Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. Para quitárselo, en una consola de administrador:"
+        Write-Host "  icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`""
     }
 }
 
@@ -335,14 +349,14 @@ if (Test-Path -LiteralPath $ConfigPath) {
     if ($role -eq "agent") {
         Stop-Install "En $InstallDir hay un agente, no un panel: se actualiza con install-agent.ps1. No he tocado nada."
     }
-    if ($role -eq "central" -and $RewriteConfig) {
-        Stop-Install "En $InstallDir hay un central y -RewriteConfig borraría sus servidores y agentes. Repite sin -RewriteConfig. No he tocado nada."
-    }
-    if ($Config.tls -eq "proxy" -and $RewriteConfig) {
-        Stop-Install "El panel de $InstallDir está detrás de Caddy y -RewriteConfig lo dejaría sin él: con contraseña y abierto a internet. Repite sin -RewriteConfig. No he tocado nada."
-    }
+    # Lo que se perdería al escribirlo de nuevo como un panel local. Si no es válido, se busca en el texto.
+    $behindCaddy = $Config.tls -eq "proxy" -or [IO.File]::ReadAllText($ConfigPath) -match '(?m)^\s*tls\s*=\s*["'']proxy["'']'
+    $loses = if ($role -eq "central") { "hay un central y -RewriteConfig borraría sus servidores y agentes" }
+        elseif ($behindCaddy) { "hay un panel detrás de Caddy y -RewriteConfig lo dejaría con contraseña y abierto a internet" }
+    if ($loses -and $RewriteConfig) { Stop-Install "En $InstallDir $loses. Repite sin -RewriteConfig. No he tocado nada." }
     if (-not $Config -and -not $RewriteConfig) {
-        Stop-Install "$ConfigPath no es válido (el motivo está arriba). Corrígelo y repite, o usa -RewriteConfig para escribirlo como en una instalación nueva. No he tocado nada."
+        $or = if (-not $loses) { ", o usa -RewriteConfig para escribirlo como en una instalación nueva" }
+        Stop-Install "$ConfigPath no es válido (el motivo está arriba). Corrígelo y repite$or. No he tocado nada."
     }
 }
 $Keep = $Config -and -not $RewriteConfig
@@ -370,7 +384,10 @@ if (Test-Path -LiteralPath $ConfigPath) {
     if ($Keep) { Show-UpdatePlan $InstallDir (-not $SameFolder) }
     Write-Host "  Copia de panel.toml: $copy"
 }
-if ($Keep) { Show-UnusedParameters $PSBoundParameters @("DayZDir", "ProfileDir", "Mission", "InstanceId", "Port", "BattlEyeCfg") }
+if ($Keep) {
+    Show-UnusedParameters $PSBoundParameters @("DayZDir", "ProfileDir", "Mission", "InstanceId", "Port", "BattlEyeCfg") (-not $loses)
+    Show-OpenToUsers @($ConfigPath, $Config.data_dir)
+}
 
 # --- 2. Copia del binario a la carpeta de instalación ---
 if (-not $SameFolder) {

@@ -65,6 +65,18 @@ def test_index_has_the_chatty_view_and_loads_it(tmp_path: Path):
     assert "no aparece. Una coincidencia de nick no prueba nada" in html
 
 
+def test_the_match_history_is_the_second_block():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    view = html.split('id="tab-chatty"', 1)[1].split("</section>", 1)[0]
+    assert re.findall(r'<article[^>]* aria-labelledby="chatty-([a-z]+)-title"', view) == [
+        "channels",
+        "matches",
+        "accounts",
+        "present",
+        "feed",
+    ]
+
+
 def test_app_js_registers_chatty_right_after_chat():
     source = (STATIC / "app.js").read_text(encoding="utf-8")
     lines = source.splitlines()

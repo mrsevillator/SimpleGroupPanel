@@ -607,6 +607,33 @@
         <p id="chatty-channels-empty" class="card-note" hidden></p>
       </article>
 
+      <article class="card" aria-labelledby="chatty-matches-title">
+        <div class="card-bar">
+          <h2 id="chatty-matches-title"><span data-icon="alert"></span>Historial de coincidencias</h2>
+          <span class="meta">Últimos 30 días · Hasta 1.000 coincidencias, las más recientes primero</span>
+        </div>
+        <div class="query-bar">
+          <div class="chatty-picker">
+            <button type="button" class="button" id="chatty-matches-channel" aria-labelledby="chatty-matches-channel chatty-matches-title" aria-expanded="false" aria-controls="chatty-matches-options" disabled>Canales: Todos</button>
+            <div class="chatty-options" id="chatty-matches-options" role="group" aria-label="Canales de coincidencias" hidden></div>
+          </div>
+          <label class="chatty-match-type">Tipo
+            <select id="chatty-matches-kind" disabled>
+              <option value="">Todos</option>
+              <option value="sniping">Stream sniping</option>
+              <option value="possible">Posible</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Coincidencias de nick" tabindex="0">
+          <table aria-label="Coincidencias de nick entre presentes y jugadores">
+            <thead><tr><th scope="col">Tipo</th><th scope="col">Canal</th><th scope="col">Espectador</th><th scope="col">Jugador</th><th scope="col">Origen del nick</th><th scope="col">Puntuación</th><th scope="col">Servidor</th><th scope="col">Última vez</th><th scope="col">Incidencia</th></tr></thead>
+            <tbody id="chatty-matches-body"><tr><td class="empty" colspan="9">Cargando coincidencias…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="card-note">«Stream sniping» indica que el jugador y el streamer coincidieron en el mismo servidor. «Posible» registra el parecido sin emitir un aviso. Incluso si los nombres son idénticos tras normalizarlos, la coincidencia por sí sola no prueba nada.</p>
+      </article>
+
       <article class="card" id="chatty-accounts-card" aria-labelledby="chatty-accounts-title" hidden>
         <div class="card-bar">
           <h2 id="chatty-accounts-title"><span data-icon="key"></span>Cuentas de Twitch</h2>
@@ -680,33 +707,6 @@
           <span id="chatty-feed-error" class="error-text" role="alert" hidden></span>
           <button type="button" class="button" id="chatty-feed-more">Cargar más</button>
         </div>
-      </article>
-
-      <article class="card" aria-labelledby="chatty-matches-title">
-        <div class="card-bar">
-          <h2 id="chatty-matches-title"><span data-icon="alert"></span>Historial de coincidencias</h2>
-          <span class="meta">Últimos 30 días · Hasta 1.000 coincidencias, las más recientes primero</span>
-        </div>
-        <div class="query-bar">
-          <div class="chatty-picker">
-            <button type="button" class="button" id="chatty-matches-channel" aria-labelledby="chatty-matches-channel chatty-matches-title" aria-expanded="false" aria-controls="chatty-matches-options" disabled>Canales: Todos</button>
-            <div class="chatty-options" id="chatty-matches-options" role="group" aria-label="Canales de coincidencias" hidden></div>
-          </div>
-          <label class="chatty-match-type">Tipo
-            <select id="chatty-matches-kind" disabled>
-              <option value="">Todos</option>
-              <option value="sniping">Stream sniping</option>
-              <option value="possible">Posible</option>
-            </select>
-          </label>
-        </div>
-        <div class="table-wrap" role="region" aria-label="Coincidencias de nick" tabindex="0">
-          <table aria-label="Coincidencias de nick entre presentes y jugadores">
-            <thead><tr><th scope="col">Tipo</th><th scope="col">Canal</th><th scope="col">Espectador</th><th scope="col">Jugador</th><th scope="col">Origen del nick</th><th scope="col">Puntuación</th><th scope="col">Servidor</th><th scope="col">Última vez</th><th scope="col">Incidencia</th></tr></thead>
-            <tbody id="chatty-matches-body"><tr><td class="empty" colspan="9">Cargando coincidencias…</td></tr></tbody>
-          </table>
-        </div>
-        <p class="card-note">«Stream sniping» indica que el jugador y el streamer coincidieron en el mismo servidor. «Posible» registra el parecido sin emitir un aviso. Incluso si los nombres son idénticos tras normalizarlos, la coincidencia por sí sola no prueba nada.</p>
       </article>
     </section>
 

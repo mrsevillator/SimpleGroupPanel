@@ -169,6 +169,7 @@ function selectServer(id, loadTasks = true) {
   }
   if (server !== panelBoard) syncGroupsTab();
   state.error = state.filter = $("#search").value = "";
+  $("#groups-search").value = $("#groups-tier").value = "";
   notice($("#state-error"), "");
   notice($("#bans-status"), "");
   setCount("#guid-count", null);
@@ -918,21 +919,46 @@ const noStorage = '<span class="storage-missing">Sin recuento del mod</span>';
 function groupStorage(group) {
   return state.data?.storage_meta?.available === true ? group.storage : null;
 }
-function renderGroups() {
+function renderGroupRows() {
   const groups = state.data?.groups;
-  setCount("#groups-count", groups?.length);
-  const rows = groups?.map((g) => {
+  const query = $("#groups-search").value;
+  const needle = searchText(query.trim());
+  const tier = $("#groups-tier").value;
+  const matches = (value) => searchText(value).includes(needle);
+  const visible = groups?.filter((g) =>
+    (!tier || String(g.tier) === tier) && (!needle ||
+      [g.name, g.id, g.leader_name, g.leader_uid].some(matches) ||
+      g.members?.some((member) => matches(member.name) || matches(member.steam64))));
+  const count = $("#groups-count");
+  const summary = !groups ? "—" : needle || tier ?
+    `${number.format(visible.length)} de ${number.format(groups.length)}` : number.format(groups.length);
+  if (count.textContent !== summary) count.textContent = summary;
+  $("#groups-clear").disabled = !query && !tier;
+  const onlineKnown = onlineListKnown();
+  const rows = visible?.map((g) => {
     const storage = groupStorage(g);
     return `<tr data-group="${esc(g.id)}">
     <td><button class="row-link" data-focus="group:${esc(g.id)}">${esc(g.name || g.id)}</button><span class="secondary">${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span></td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
-    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
+    <td class="num">${esc(g.member_count)}</td><td class="num">${onlineKnown ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
     <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(position(g.flag_position))}</td></tr>`;
   }).join("");
-  const groupState = state.data?.health.groups;
-  const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
-  put($("#groups-body"), rows || empty(server ? 8 : 9, state.error || unreadable ? "No se pudieron leer los grupos." : groups ? "Sin grupos registrados." : "Cargando grupos…", !!state.error || unreadable));
+  const unreadable = ["unreadable", "missing"].includes(state.data?.health?.groups?.status);
+  const failed = !!state.error || unreadable;
+  const message = failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" :
+    groups.length ? "Ningún grupo coincide con los filtros." : "Sin grupos registrados.";
+  put($("#groups-body"), rows || empty(server ? 8 : 9, message, failed));
+}
+function renderGroups() {
+  const select = $("#groups-tier"), tier = select.value;
+  const tiers = new Set((state.data?.groups || []).map((group) => group.tier).filter(Number.isInteger));
+  // Mantener el nivel elegido si desaparece de la siguiente foto.
+  if (tier) tiers.add(Number(tier));
+  put(select, '<option value="">Todos</option>' + [...tiers].sort((a, b) => a - b).map((level) =>
+    `<option value="${level}">${number.format(level)}</option>`).join(""));
+  select.value = tier;
+  renderGroupRows();
   const cfg = state.data?.config;
   put($("#modconfig"), cfg?.available ? Object.entries(configLabels).filter(([key]) => key in cfg).map(([key, label]) =>
     `<div><dt>${label}</dt><dd>${esc(Array.isArray(cfg[key]) ? cfg[key].join(" / ") : cfg[key])}</dd></div>`).join("") : "");
@@ -6970,6 +6996,14 @@ function setup() {
   orientTabs();
   narrow.addEventListener("change", orientTabs);
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
+  $("#groups-search").addEventListener("input", renderGroupRows);
+  $("#groups-tier").addEventListener("change", renderGroups);
+  $("#groups-clear").addEventListener("click", () => {
+    const search = $("#groups-search");
+    search.value = $("#groups-tier").value = "";
+    search.focus();
+    renderGroups();
+  });
   for (const [body, key] of [["#players-body", "player"], ["#groups-body", "group"]]) {
     $(body).addEventListener("click", (event) => {
       if (event.target.closest("[data-card], a[href]")) return;

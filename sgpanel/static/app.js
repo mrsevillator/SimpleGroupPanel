@@ -1190,7 +1190,8 @@ function syncGroupHistory(node, id = "") {
   }
   node.hidden = false;
   if (!state.data && log.signature !== undefined) return;
-  const signature = JSON.stringify(id ? groupSignature(snapshotGroups.get(id)) ?? null : state.data.groups.map(groupSignature));
+  const groups = id ? groupSignature(snapshotGroups.get(id)) : state.data.groups.map(groupSignature);
+  const signature = JSON.stringify([state.data?.group_history_rev, groups]);
   if (signature === log.signature) return;
   log.signature = signature;
   if (log.loading) log.changed = true;
@@ -1205,21 +1206,24 @@ async function loadGroupHistory(log, before = null) {
   log.loading = true;
   node.setAttribute("aria-busy", "true");
   if (!log.items.length) renderGroupPaging(log);
-  const previous = log.items.at(-1)?.id;
+  const addedIds = before != null ? new Set() : null;
   try {
     const query = String(params); // URLSearchParams.size no existe antes de Safari 17.
     const data = await request(serverPath("group-history") + (query && "?" + query));
     if (node.groupLog !== log) return;
     if (!Array.isArray(data.items) || (data.server_id != null && data.server_id !== log.server)) throw new Error();
-    // Una subida de bandera puede prolongar el mismo evento. Conservamos las páginas antiguas y su cursor.
     const items = new Map(log.items.map((item) => [item.id, item]));
+    const overlaps = data.items.some((item) => items.has(item.id));
     for (const item of data.items) {
-      if (!id || item.group_id === id) items.set(item.id, item);
+      if (id && item.group_id !== id) continue;
+      if (addedIds && !items.has(item.id)) addedIds.add(item.id);
+      items.set(item.id, item);
     }
-    if (before != null || !log.items.length || data.next_before == null || data.next_before > log.items[0].id) {
+    // Solo conservamos el cursor anterior si la primera página enlaza con lo cargado.
+    if (before != null || !overlaps || data.next_before == null) {
       log.before = data.next_before;
     }
-    log.items = [...items.values()].sort((a, b) => b.id - a.id);
+    log.items = [...items.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.id - a.id);
     log.started = data.started_at;
     log.error = null;
   } catch (error) {
@@ -1233,13 +1237,13 @@ async function loadGroupHistory(log, before = null) {
   log.loading = false;
   node.removeAttribute("aria-busy");
   renderGroupEvents(log);
-  renderGroupPaging(log, previous);
+  renderGroupPaging(log, addedIds);
   if (log.changed) {
     log.changed = false;
     loadGroupHistory(log);
   }
 }
-function renderGroupPaging(log, previous) {
+function renderGroupPaging(log, addedIds) {
   const { node, error, items, started, before } = log;
   const controls = node.querySelector(".group-paging");
   const focused = controls.contains(document.activeElement);
@@ -1251,21 +1255,28 @@ function renderGroupPaging(log, previous) {
   else if (before != null) html = `<button type="button" class="button" id="${node.id}-more">${icon("chevron")}Ver más cambios</button>`;
   put(controls, html);
   if (focused) {
-    const added = error ? null : $$("[data-event-id]", node).find((row) => previous == null || Number(row.dataset.eventId) < previous);
+    const added = addedIds && !error ? $$("[data-event-id]", node).find((row) => addedIds.has(Number(row.dataset.eventId))) : null;
     const target = added?.closest("details:not([open])")?.querySelector("summary") || added;
     (target || controls.querySelector("button") || node.querySelector("h2, h3")).focus();
   }
 }
+function provisionalGroupName(name) {
+  return typeof name === "string" && name.startsWith("#TEMP#");
+}
+function historyGroupName(name) {
+  return provisionalGroupName(name) ? "Grupo sin nombre" : name;
+}
 function matchesGroupEvent(item, needle) {
   const d = item.data;
-  return groupMatches(needle, item.group_name, item.group_id, item.name, item.steam64,
+  return groupMatches(needle, historyGroupName(item.group_name), item.group_id, item.name, item.steam64, d.by?.name, d.by?.steam64,
     d.from?.name, d.from?.steam64, d.leader?.name, d.leader?.steam64) ||
-    (item.kind === "renamed" && groupMatches(needle, d.from, d.to)) ||
+    (item.kind === "renamed" && groupMatches(needle, historyGroupName(d.from), historyGroupName(d.to))) ||
     d.members?.some((m) => groupMatches(needle, m.name, m.steam64));
 }
 function groupChange(item, key) {
   const d = item.data;
   const player = (m, role = "player") => playerLink(m.steam64, m.name || m.steam64 || "Sin nombre", key + ":" + role);
+  const actor = validSteam(d.by?.steam64) ? player(d.by, "by") : "";
   const flag = d.flag_expires_at ? " · Caduca el " + cfTime(d.flag_expires_at) : "";
   switch (item.kind) {
     case "first_seen":
@@ -1274,24 +1285,57 @@ function groupChange(item, key) {
       const created = item.kind === "created", dissolved = item.kind === "dissolved";
       const leader = d.leader;
       const members = d.members?.filter((m) => m.steam64 !== leader?.steam64) || [];
-      const what = created ? player(item) + " puso la bandera y creó el grupo." :
-        dissolved ? "Se disolvió el grupo." : "El grupo ya existía al iniciar el registro.";
+      let what = "El grupo ya existía al iniciar el registro.";
+      if (created) {
+        what = d.how === "claimed" ? (actor || player(item)) + " reclamó una bandera abandonada y creó el grupo." :
+          player(item) + " puso la bandera y creó el grupo.";
+      } else if (dissolved) {
+        what = "Se disolvió el grupo.";
+        if (d.reason === "leader_destroy" && actor) what = actor + " destruyó la bandera y disolvió el grupo.";
+        else if (d.reason === "admin") what = "Un administrador disolvió el grupo.";
+        else if (d.reason === "flag_deleted") what = "Se disolvió el grupo: su bandera caducó o la destruyeron.";
+        else if (d.reason === "orphan" || d.reason === "stale") what = "Se disolvió el grupo: ya no tenía bandera.";
+        else if (d.reason === "last_member") what = "Se disolvió el grupo al quedarse sin miembros.";
+      }
       const team = [!created && leader && "Líder · " + player(leader, "leader"),
         members.length && "Miembros · " + members.map((m, i) => player(m, i)).join(", ")].filter(Boolean).join(" · ");
       return [created ? "flag" : dissolved ? "close" : "clock",
         what + '<span class="secondary">Nivel ' + esc(d.tier ?? "—") + flag + "</span>" + (team ? '<span class="secondary">' + team + "</span>" : "")];
     }
     case "joined": return ["plus", player(item) + " entró en el grupo."];
-    case "left": return ["minus", player(item) + " salió del grupo."];
+    case "left":
+      if (d.by === "admin") return ["minus", "Un administrador sacó a " + player(item) + " del grupo."];
+      if (d.reason === "kicked") return ["minus", (actor ? actor + " expulsó a " : "Expulsaron a ") + player(item) + " del grupo."];
+      return ["minus", player(item) + " salió del grupo."];
     case "leader": {
       const previous = d.from?.steam64 || d.from?.name ? player(d.from, "previous") : "";
       if (!item.steam64 && !item.name) return ["user", "El grupo se quedó sin líder." + (previous ? " Antes lo era " + previous + "." : "")];
+      if (d.reason === "transferred" && previous) return ["user", previous + " cedió el liderazgo a " + player(item) + "."];
       return ["user", player(item) + " es ahora líder del grupo" + (previous ? " en lugar de " + previous : "") + "."];
     }
-    case "renamed": return ["rename", `El nombre cambió de «${esc(d.from)}» a «${esc(d.to)}».`];
-    case "tier": return ["layers", `La bandera ${d.to > d.from ? "subió" : "bajó"} del nivel ${esc(d.from)} al ${esc(d.to)}.`];
-    case "flag_raised": return ["raise", "Subieron la bandera. Caduca el " + cfTime(d.to) + "."];
-    case "flag_lowered": return ["lower", "Bajaron la bandera. Caduca el " + cfTime(d.to) + "."];
+    case "renamed": {
+      const name = "«" + esc(historyGroupName(d.to)) + "».";
+      if (d.from === "" || provisionalGroupName(d.from)) {
+        return ["rename", (actor ? actor + " le puso nombre al grupo: " : "El grupo ya tiene nombre: ") + name];
+      }
+      return ["rename", `El nombre cambió de «${esc(d.from)}» a ${name}`];
+    }
+    case "tier": {
+      const change = actor ? actor + " mejoró la bandera" : "La bandera " + (d.to > d.from ? "subió" : "bajó");
+      return ["layers", `${change} del nivel ${esc(d.from)} al ${esc(d.to)}.`];
+    }
+    case "flag_raised":
+    case "flag_lowered": {
+      const raised = item.kind === "flag_raised", verb = raised ? "subió" : "bajó";
+      let change = raised ? "Subieron la bandera" : "Bajaron la bandera";
+      if (actor || d.by === "system") {
+        change = actor ? `${actor} ${verb} la bandera` : "La bandera " + verb;
+        if ([d.percent_from, d.percent_to].every((n) => Number.isFinite(n) && n >= 0 && n <= 100)) {
+          change += ` del ${d.percent_from}\u00a0% al ${d.percent_to}\u00a0%`;
+        }
+      }
+      return [raised ? "raise" : "lower", change + "." + (d.to ? " Caduca el " + cfTime(d.to) + "." : "")];
+    }
     default: return ["log", "Cambio en el grupo · " + esc(item.kind)];
   }
 }
@@ -1336,7 +1380,7 @@ function renderGroupEvents(log) {
     for (const event of batch) {
       const key = node.id + ":" + event.id;
       const [glyph, sentence] = groupChange(event, key);
-      const link = id ? "" : groupLink(event.group_id, event.group_name, key);
+      const link = id ? "" : groupLink(event.group_id, historyGroupName(event.group_name), key);
       html += `<div class="group-change" tabindex="-1" data-kind="${esc(event.kind)}" data-event-id="${esc(event.id)}" data-focus="row:${esc(key)}">
         <span class="group-symbol">${icon(glyph)}</span><div class="group-story">${link}<p>${sentence}</p></div>${first ? "" : groupEventTime(event)}</div>`;
     }

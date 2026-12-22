@@ -94,6 +94,8 @@ SEVERITY = {
     # otro servidor o sin saber dónde juega el streamer son silenciosas (`info`).
     "stream_sniping_suspect": "warning",
     "stream_sniping_possible": "info",
+    # Máximo de jugadores por grupo conectados a la vez (regla del central).
+    "group_online_limit": "critical",
 }
 
 SEVERITY_VALUES = ("critical", "warning", "info")
@@ -156,7 +158,7 @@ def entity_json(kind: str, key: str) -> dict[str, Any]:
     if kind == "player":
         return {"kind": "player", "steam64": value.split("@", 1)[0]}
     if kind == "group":
-        return {"kind": "group", "id": value}
+        return {"kind": "group", "id": value.split("@", 1)[0]}
     return {"kind": "mod", "id": "mod"}
 
 

@@ -50,6 +50,8 @@ image = ""                    # PNG/JPG/WebP que cubra el mundo entero; vacío =
 build_blocked_per_day = 20    # colocaciones bloqueadas (construir, desplegar) de un jugador y día UTC
 drop_blocked_per_day = 60     # objetos soltados en sitio prohibido de un jugador y día UTC
 flag_expiry_hours = 24        # aviso si la bandera caduca en menos de estas horas sin nadie online
+group_online_max = 4          # alerta si más de estos miembros del mismo grupo están conectados (0 apaga la regla)
+group_online_minutes = 5      # durante estos minutos seguidos
 interval_seconds = 30         # cada cuánto se evalúan las reglas
 
 [ratelimit]

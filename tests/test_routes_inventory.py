@@ -4,7 +4,7 @@ Congela el contrato de V2 (`feat/v2c-panel`): la app registra exactamente las 28
 rutas (método, ruta) que tenía `sgpanel/app.py` antes de partirla en routers,
 y los cinco routers de V3 (rutas de §7) están registrados.
 
-Desde el Panel 2.0 congela también la lista del **modo central** (156 pares): es
+Desde el Panel 2.0 congela también la lista del **modo central** (158 pares): es
 otra app, con las rutas globales, las propias del central y las del agente.
 """
 
@@ -154,6 +154,8 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/cftools/bans-online"),
     ("GET", "/api/servers/{server_id}/cftools/info"),
     ("GET", "/api/servers/{server_id}/commands/{command_id}"),
+    # Historial de los grupos del mod.
+    ("GET", "/api/servers/{server_id}/group-history"),
     ("GET", "/api/servers/{server_id}/incidents"),
     ("GET", "/api/servers/{server_id}/leaderboard"),
     ("GET", "/api/servers/{server_id}/map"),
@@ -304,7 +306,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 157
+    assert len(actual) == len(CENTRAL_ROUTES) == 158
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

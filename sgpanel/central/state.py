@@ -23,7 +23,7 @@ from typing import Any, Callable
 from .. import audit, incidents, names, sessions, tls, users
 from ..auth import AuthService
 from ..config import Config
-from . import store as store_mod
+from . import group_limit, store as store_mod
 from .chat import BOT_ID, BOT_NAME, ChatStore
 from .chatty import ChattyStore
 from .chatty_capture import ChattyService
@@ -31,6 +31,7 @@ from .chatty_twitch import ChattyAccounts
 from .cftools import CftoolsClient
 from .commands import CommandQueue
 from .config import CentralSpec
+from .history import HistoryStore
 from .identities import CftoolsIdentities
 from .icons import IconStore
 from .inventory import RefreshOrders
@@ -99,6 +100,8 @@ class Central:
         audit.init_db(cfg.db_path)
         self.auth = AuthService(cfg.db_path, cfg.auth)
         self.store = Store(cfg.db_path, spec, clock=self.clock)
+        # Historial de los grupos: la foto anterior y los cambios en tablas propias.
+        self.history = HistoryStore(cfg.db_path, clock=self.clock)
         self.commands = CommandQueue(spec, clock=self.clock)
         # BRIEF v2.1 §2: última orden de foto por jugador y límite de 30 s.
         self.inventory = RefreshOrders(clock=self.clock)
@@ -138,12 +141,28 @@ class Central:
         )
         self.fingerprint = _fingerprint(cfg)
 
+    # -- ingesta de fotos del agente --------------------------------------
+    def ingest_snapshot(self, payload: dict[str, Any]) -> str | None:
+        """Guarda la foto, anota su historial de grupos y devuelve el cursor.
+
+        Un fallo del historial se registra pero nunca rechaza la foto.
+        """
+        cursor = self.store.apply_snapshot(payload)
+        server_id = str(payload.get("server_id") or "").strip()
+        raw_state = payload.get("state")
+        state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        try:
+            self.history.record(server_id, state, self.clock())
+        except Exception:  # noqa: BLE001 - el historial no puede rechazar una foto
+            logger.exception("Grupos: falló el registro del historial")
+        return cursor
+
     # -- lateral ----------------------------------------------------------
     def server_status(self, server_id: str, now: float | None = None) -> dict[str, Any]:
         """Estado de un servidor según la tabla del contrato (`unknown`…`online`)."""
         moment = float(self.clock() if now is None else now)
         server = self.spec.server(server_id)
-        snap = self.store.latest(server_id)
+        snap = self.store.photo(server_id)
         base: dict[str, Any] = {
             "id": server_id,
             "name": "" if server is None else server.name,
@@ -223,7 +242,7 @@ class Central:
         """
         out: dict[str, str] = {}
         for server in self.spec.servers:
-            snap = self.store.latest(server.id) or {}
+            snap = self.store.photo(server.id) or {}
             state = snap.get("state") if isinstance(snap, dict) else None
             players = state.get("players") if isinstance(state, dict) else None
             for player in players or []:
@@ -276,7 +295,7 @@ class Central:
         conectados, se mira a los miembros de `state.groups`. Un servidor sin
         foto o un Steam64 ausente dan `""` (nunca se inventa).
         """
-        snap = self.store.latest(server_id) or {}
+        snap = self.store.photo(server_id) or {}
         state = snap.get("state") if isinstance(snap, dict) else None
         if not isinstance(state, dict):
             return ""
@@ -505,6 +524,11 @@ class Central:
             summary["chatty"] = self.chatty.evaluate(moment)
         except Exception:  # noqa: BLE001 - Chatty no puede tumbar la bandeja
             logger.exception("Chatty: falló el ciclo de reglas")
+        # Máximo de jugadores por grupo conectados a la vez.
+        try:
+            summary["group_limit"] = group_limit.evaluate(self.cfg, self.store, moment)
+        except Exception:  # noqa: BLE001 - una regla no puede tumbar las demás
+            logger.exception("Grupos: falló el ciclo de la alerta de máximo")
         return summary
 
     # -- mantenimiento (el `lifespan` de create_app lo llama igual) --------

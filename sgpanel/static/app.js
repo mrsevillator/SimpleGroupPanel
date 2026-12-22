@@ -5,6 +5,7 @@ const CF_POLL_MS = 60000;
 const CHAT_POLL_MS = 3000;
 const TASK_POLL_MS = 20000;
 const SERVER_POLL_MS = 5000;
+const STALE_MS = 60000;
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const state = { me: null, data: null, health: null, error: "", tab: "", filter: "", selected: null, bans: null, bansRcon: null, map: null };
@@ -83,6 +84,7 @@ async function loadServers(me = state.me) {
     location.reload();
     throw new Error("El servidor seleccionado ya no está disponible.");
   }
+  const changed = server && selected && server.last_snapshot_at !== selected.last_snapshot_at;
   server = selected || servers[0];
   for (const s of servers) {
     if (s.status !== "online" || !me.perms.includes("players.view")) fpsHistory.delete(s.id);
@@ -90,6 +92,7 @@ async function loadServers(me = state.me) {
   }
   renderServers(me);
   globalSearch.refresh();
+  if (changed) refresh();
 }
 let pollingServers = false;
 async function pollServers() {
@@ -148,6 +151,7 @@ function selectServer(id, loadTasks = true) {
   if (!selected || server.id === id) return;
   globalSearch.close();
   const scopeChanged = server === panelBoard || selected === panelBoard;
+  serverVersion++;
   server = selected;
   try { localStorage.setItem("sgp-server", id); } catch { /* La selección sigue activa en esta página. */ }
   // Invalidar también las respuestas e imágenes que estén en vuelo, incluso entre mapas iguales.
@@ -156,6 +160,9 @@ function selectServer(id, loadTasks = true) {
     $("#tab-" + name).removeAttribute("aria-busy");
   }
   state.data = state.health = state.bans = state.bansRcon = state.selected = null;
+  $("#group-query").value = "";
+  clearGroupHistory($("#groups-history"));
+  clearGroupHistory($("#group-history"));
   clearProfiles(document);
   resetServerViews();
   clearOwnPicker();
@@ -471,6 +478,9 @@ const icons = {
   minus: '<path d="M5 12h14"/>', plus: '<path d="M5 12h14m-7-7v14"/>',
   fit: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>',
   flag: '<path d="M5 22V3h14l-3 5 3 5H7v9z"/>',
+  rename: '<path d="m4 16 12-12 4 4L8 20H4zm10-10 4 4"/>',
+  raise: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
+  lower: '<path d="M12 4v16m-7-7 7 7 7-7"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
 };
@@ -570,15 +580,21 @@ function reloadAccount(me) {
 }
 async function request(path, body, method = body === undefined ? "GET" : "POST", signal) {
   const options = { credentials: "same-origin", headers: { Accept: "application/json" }, signal };
+  if (method === "GET" && !signal) {
+    const frequent = /^\/api\/(?:me|servers|(?:servers\/[^/]+\/)?(?:state|map))(?:\?|$)/.test(path);
+    options.signal = globalThis.AbortSignal?.timeout(frequent ? 20000 : 45000);
+  }
   if (method !== "GET") {
     options.method = method;
     options.headers["Content-Type"] = "application/json";
     options.headers["X-CSRF-Token"] = csrfToken();
     if (body !== undefined) options.body = JSON.stringify(body);
   }
+  const networkError = () => new Error(options.signal?.reason?.name === "TimeoutError" ?
+    "El panel tardó demasiado en responder." : "No se pudo contactar con el panel.");
   let response;
   try { response = await fetch(path, options); }
-  catch { throw new Error("No se pudo contactar con el panel."); }
+  catch { throw networkError(); }
   if (response.status === 401) {
     expiredSession();
     throw Object.assign(new Error("La sesión ha caducado."), { status: 401 });
@@ -588,7 +604,11 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
     (method === "POST" && /^\/api\/servers\/[^/]+\/(?:whitelist|priority)$/.test(path)) ||
     (method === "DELETE" && /^\/api\/(?:servers\/[^/]+\/(?:whitelist|priority)|cftools\/bans)\/[^/]+$/.test(path))
   )) return;
-  const payload = await response.json().catch(() => null);
+  const payload = await response.json().catch(error => {
+    // Un corte durante la descarga puede llegar después de las cabeceras HTTP 200.
+    if (response.ok && (options.signal?.aborted || error instanceof TypeError)) throw networkError();
+    return null;
+  });
   const optionalProfile = method === "GET" && /^\/api\/servers\/[^/]+\/players\/\d+\/(?:cftools|identity)$/.test(path);
   const centralInventory = server && /^\/api\/servers\/[^/]+\/players\/\d+\/inventory(?:\/snapshot)?$/.test(path);
   if (centralInventory && method === "POST" && response.status === 202 && payload?.order_id && payload.ok !== false) return payload;
@@ -721,6 +741,7 @@ function onlineBadge(online, since) {
 // Cada sondeo retira los contadores de quienes ya no están en línea.
 function updateOnlineTimes() {
   for (const node of document.querySelectorAll("[data-online-since]")) {
+    if (state.tab !== "players" && node.closest("#players-body")) continue;
     const text = onlineLabel(node.dataset.onlineSince);
     if (text && node.textContent !== text) node.textContent = text;
   }
@@ -864,9 +885,11 @@ function renderHealth() {
 }
 
 function playerKey(player) { return player.uid || player.steam64; }
-const snapshotPlayers = new Map(), steamByUid = new Map();
+const snapshotPlayers = new Map(), steamByUid = new Map(), snapshotGroups = new Map();
 const playerSearch = new WeakMap();
 function indexPlayers() {
+  snapshotGroups.clear();
+  for (const group of state.data?.groups || []) snapshotGroups.set(group.id, group);
   snapshotPlayers.clear();
   steamByUid.clear();
   for (const player of state.data?.players || []) {
@@ -950,8 +973,7 @@ function invalidateServerBans() {
   cancelServerBans();
   serverBanChecks.clear();
   $("#server-bans").hidden = true;
-  if (allowedView("players")) renderPlayers();
-  if (state.tab === "players") loadServerBans();
+  if (state.tab === "players") { renderPlayers(); loadServerBans(); }
 }
 async function loadServerBans() {
   if (state.tab !== "players" || !server || server.status === "unknown" || !allowedView("players") || !has("players.ban")) return;
@@ -1006,10 +1028,10 @@ function renderPlayers() {
         esc(p.name || "Personaje sin identificar") + '<span class="sr-only"> · ' + esc(unidentifiedHint) + '</span>'}${banMark}</td>
       <td class="mono steam-id">${identified ? steamProfileLink(p.steam64, "player-steam:" + key) : "Pendiente"}</td>
       <td data-label="Conexión">${onlineBadge(onlineOf(p), p.online_since)}</td>
-      ${groupsOn ? `<td data-label="Grupo">${esc(p.group_name || "—")}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
+      ${groupsOn ? `<td data-label="Grupo">${playerGroupLink(p.group_id, p.group_name || "—", "player-group:" + key)}<span class="secondary">${esc(roleNames[p.role])}</span></td>` : ""}
       <td data-label="Personaje">${p.alive == null ? "—" : p.alive ? "Vivo" : "Muerto / nuevo"}</td>
       <td data-label="Último evento">${esc(eventLabel)}${event ? '<span class="secondary mono">' + localTime(event.at) + "</span>" : ""}</td>
-      <td class="mono" data-label="Posición">${esc(position(event?.position))}</td></tr>`;
+      <td class="mono" data-label="Posición">${esc(position(p.live_position ?? event?.position))}${p.live_position ? " " + badge("En vivo", "good") : ""}</td></tr>`;
   });
   const body = $("#players-body");
   if (rows?.length) { putPlayerRows(body, rows, needle); return; }
@@ -1017,7 +1039,7 @@ function renderPlayers() {
   playerRows.observer?.disconnect();
   const direct = !server && canOpenCard(needle) ?
     `<tr><td class="empty" colspan="${columns}">` + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
-  put(body, direct || empty(columns, state.error ? "No se pudo cargar el directorio." : !data ? "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !!state.error));
+  put(body, direct || empty(columns, !data ? state.error ? "No se pudo cargar el directorio." : "Cargando jugadores…" : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !data && !!state.error));
 }
 // El directorio se pinta por tandas. Con miles de jugadores, maquetar todas las filas en cada
 // tecla del buscador bloqueaba la página (3000 filas: ~0,7-1 s por pulsación, casi todo estilo y
@@ -1039,7 +1061,7 @@ function putPlayerRows(body, rows, needle) {
 }
 function watchPlayerRows(body) {
   playerRows.observer ??= new IntersectionObserver((entries) => {
-    if (!entries.some((entry) => entry.isIntersecting)) return;
+    if (state.tab !== "players" || !entries.some((entry) => entry.isIntersecting)) return;
     const { rows, shown } = playerRows, more = rows.slice(shown, shown + PLAYER_BATCH).join("");
     playerRows.shown = Math.min(rows.length, shown + PLAYER_BATCH);
     body.insertAdjacentHTML("beforeend", more);
@@ -1062,30 +1084,216 @@ const noStorage = '<span class="storage-missing">Sin recuento del mod</span>';
 function groupStorage(group) {
   return state.data?.storage_meta?.available === true ? group.storage : null;
 }
+function groupLink(id, label, focus) {
+  if (!id || !allowedView("groups")) return esc(label);
+  return `<button type="button" class="row-link" data-group-card="${esc(id)}" data-focus="${esc(focus)}" aria-haspopup="dialog">${esc(label || id)}</button>`;
+}
+function playerGroupLink(id, label, focus) {
+  return snapshotGroups.has(id) ? groupLink(id, label, focus) : esc(label);
+}
+function groupMatches(needle, ...values) {
+  return values.some((value) => searchText(value).includes(needle));
+}
 function renderGroups() {
-  const groups = state.data?.groups;
-  setCount("#groups-count", groups?.length);
+  const groups = state.data?.groups, needle = searchText($("#group-query").value).trim();
+  let visible = 0;
   const rows = groups?.map((g) => {
+    let match = "";
+    if (needle && !groupMatches(needle, g.name, g.id)) {
+      const members = g.members.filter((m) => groupMatches(needle, m.name, m.steam64));
+      if (!members.length) return "";
+      match = '<span class="group-match">Coincide con ' + members.map((m) => esc(m.name || m.steam64)).join(", ") + "</span>";
+    }
+    visible++;
     const storage = groupStorage(g);
     return `<tr data-group="${esc(g.id)}">
-    <td><button class="row-link" data-focus="group:${esc(g.id)}">${esc(g.name || g.id)}</button><span class="secondary">${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span></td>
+    <td>${groupLink(g.id, g.name, "group:" + g.id)}<span class="secondary">${g.leader_uid ? playerLink(g.leader_uid, g.leader_name, "leader:" + g.id) : esc(g.leader_name || "Sin líder")}</span>${match}</td>
     ${server ? "" : '<td class="num">' + (storage ? reading(storage.deployed_total) : noStorage) + "</td>"}
     <td class="num">${esc(g.member_count)}</td><td class="num">${onlineListKnown() ? esc(g.members_online) : "—"}</td>
     <td class="num">${esc(g.tier)}</td><td class="num">${esc(g.deployed_count)} / ${esc(g.deploy_limit ?? "—")}</td>
     <td class="num">${esc(g.garden_plot_count)}</td><td class="num">${esc(g.vehicles)}</td><td class="mono">${esc(position(g.flag_position))}</td></tr>`;
   }).join("");
+  put($("#groups-count"), groups ? number.format(visible) + " de " + number.format(groups.length) : "—");
   const groupState = state.data?.health.groups;
   const unreadable = groupState && ["unreadable", "missing"].includes(groupState.status);
-  put($("#groups-body"), rows || empty(server ? 8 : 9, state.error || unreadable ? "No se pudieron leer los grupos." : groups ? "Sin grupos registrados." : "Cargando grupos…", !!state.error || unreadable));
+  const failed = (!groups && !!state.error) || unreadable;
+  put($("#groups-body"), rows || empty(server ? 8 : 9, failed ? "No se pudieron leer los grupos." : !groups ? "Cargando grupos…" : needle ? "Ningún grupo coincide con la búsqueda." : "Sin grupos registrados.", failed));
   const cfg = state.data?.config;
   put($("#modconfig"), cfg?.available ? Object.entries(configLabels).filter(([key]) => key in cfg).map(([key, label]) =>
     `<div><dt>${label}</dt><dd>${esc(Array.isArray(cfg[key]) ? cfg[key].join(" / ") : cfg[key])}</dd></div>`).join("") : "");
   $("#config-note").textContent = cfg?.available ? "Los cambios en config.json se aplican al reiniciar el servidor." : cfg?.error || (state.error ? "Configuración sin actualizar." : "Cargando configuración…");
 }
+// Solo estos cambios de la foto producen eventos. Conectarse y desconectarse no cambia el grupo.
+function groupSignature(g) {
+  return g && [g.id, g.name, g.leader_uid, g.tier, g.flag_expires_at, g.members.map((m) => m.steam64).sort()];
+}
+function clearGroupHistory(node) {
+  if (!node.groupLog) return;
+  node.groupLog = null;
+  node.hidden = true;
+  node.removeAttribute("aria-busy");
+  put(node.querySelector(".group-events"), "");
+  put(node.querySelector(".group-paging"), "");
+}
+function syncGroupHistory(node, id = "") {
+  if (!server || !allowedView("groups")) return clearGroupHistory(node);
+  if (!id && !state.data?.groups) return;
+  let log = node.groupLog;
+  if (!log || log.id !== id || log.server !== server.id) {
+    clearGroupHistory(node);
+    log = node.groupLog = { node, server: server.id, id, items: [], before: null };
+    node.hidden = false;
+  }
+  if (!state.data && log.signature !== undefined) return;
+  const signature = JSON.stringify(id ? groupSignature(snapshotGroups.get(id)) ?? null : state.data.groups.map(groupSignature));
+  if (signature === log.signature) return;
+  log.signature = signature;
+  if (log.loading) log.changed = true;
+  else loadGroupHistory(log);
+}
+async function loadGroupHistory(log, before = null) {
+  const { node, id } = log;
+  if (log.loading || node.groupLog !== log || log.server !== server?.id || !allowedView("groups")) return;
+  const params = new URLSearchParams();
+  if (id) params.set("group_id", id);
+  if (before != null) params.set("before", before);
+  log.loading = true;
+  node.setAttribute("aria-busy", "true");
+  if (!log.items.length) renderGroupPaging(log);
+  const previous = log.items.at(-1)?.id;
+  try {
+    const data = await request(serverPath("group-history") + (params.size ? "?" + params : ""));
+    if (node.groupLog !== log) return;
+    if (!Array.isArray(data.items) || (data.server_id != null && data.server_id !== log.server)) throw new Error();
+    // Una subida de bandera puede prolongar el mismo evento. Conservamos las páginas antiguas y su cursor.
+    const items = new Map(log.items.map((item) => [item.id, item]));
+    for (const item of data.items) {
+      if (!id || item.group_id === id) items.set(item.id, item);
+    }
+    if (before != null || !log.items.length || data.next_before == null || data.next_before > log.items[0].id) {
+      log.before = data.next_before;
+    }
+    log.items = [...items.values()].sort((a, b) => b.id - a.id);
+    log.started = data.started_at;
+    log.error = null;
+  } catch (error) {
+    if (node.groupLog !== log) return;
+    log.error = { status: error.status, before };
+    if ([401, 403, 404].includes(error.status)) {
+      log.items = [];
+      log.before = null;
+    }
+  }
+  log.loading = false;
+  node.removeAttribute("aria-busy");
+  renderGroupEvents(log);
+  renderGroupPaging(log, previous);
+  if (log.changed) {
+    log.changed = false;
+    loadGroupHistory(log);
+  }
+}
+function renderGroupPaging(log, previous) {
+  const { node, error, items, started, before } = log;
+  const controls = node.querySelector(".group-paging");
+  const focused = controls.contains(document.activeElement);
+  let html = "";
+  if (error?.status === 404) html = "Este servidor no ofrece historial de grupos.";
+  else if (error) html = `No se pudo cargar el historial. <button class="button" type="button" id="${node.id}-retry">${icon("refresh")}Reintentar</button>`;
+  else if (log.loading) html = "Cargando historial…";
+  else if (!items.length) html = "<span>No hay cambios registrados" + (started ? " desde " + localTime(started) : "") + ".</span>";
+  else if (before != null) html = `<button type="button" class="button" id="${node.id}-more">${icon("chevron")}Ver más cambios</button>`;
+  put(controls, html);
+  if (focused) {
+    const added = error ? null : $$("[data-event-id]", node).find((row) => previous == null || Number(row.dataset.eventId) < previous);
+    const target = added?.closest("details:not([open])")?.querySelector("summary") || added;
+    (target || controls.querySelector("button") || node.querySelector("h2, h3")).focus();
+  }
+}
+function matchesGroupEvent(item, needle) {
+  const d = item.data;
+  return groupMatches(needle, item.group_name, item.group_id, item.name, item.steam64,
+    d.from?.name, d.from?.steam64, d.leader?.name, d.leader?.steam64) ||
+    (item.kind === "renamed" && groupMatches(needle, d.from, d.to)) ||
+    d.members?.some((m) => groupMatches(needle, m.name, m.steam64));
+}
+function groupChange(item, key) {
+  const d = item.data;
+  const player = (m, role = "player") => playerLink(m.steam64, m.name || m.steam64 || "Sin nombre", key + ":" + role);
+  const flag = d.flag_expires_at ? " · Caduca el " + cfTime(d.flag_expires_at) : "";
+  switch (item.kind) {
+    case "first_seen":
+    case "created":
+    case "dissolved": {
+      const created = item.kind === "created", dissolved = item.kind === "dissolved";
+      const leader = d.leader;
+      const members = d.members?.filter((m) => m.steam64 !== leader?.steam64) || [];
+      const what = created ? player(item) + " puso la bandera y creó el grupo." :
+        dissolved ? "Se disolvió el grupo." : "El grupo ya existía al iniciar el registro.";
+      const team = [!created && leader && "Líder · " + player(leader, "leader"),
+        members.length && "Miembros · " + members.map((m, i) => player(m, i)).join(", ")].filter(Boolean).join(" · ");
+      return [created ? "flag" : dissolved ? "close" : "clock",
+        what + '<span class="secondary">Nivel ' + esc(d.tier ?? "—") + flag + "</span>" + (team ? '<span class="secondary">' + team + "</span>" : "")];
+    }
+    case "joined": return ["plus", player(item) + " entró en el grupo."];
+    case "left": return ["minus", player(item) + " salió del grupo."];
+    case "leader": return ["user", player(item) + " es ahora líder del grupo en lugar de " + player(d.from, "previous") + "."];
+    case "renamed": return ["rename", `El nombre cambió de «${esc(d.from)}» a «${esc(d.to)}».`];
+    case "tier": return ["layers", `La bandera ${d.to > d.from ? "subió" : "bajó"} del nivel ${esc(d.from)} al ${esc(d.to)}.`];
+    case "flag_raised": return ["raise", "Subieron la bandera. Caduca el " + cfTime(d.to) + "."];
+    case "flag_lowered": return ["lower", "Bajaron la bandera. Caduca el " + cfTime(d.to) + "."];
+    default: return ["log", "Cambio en el grupo · " + esc(item.kind)];
+  }
+}
+function groupEventTime(item) {
+  const time = item.not_before ? `<span>entre ${localTime(item.not_before)}</span> <span>y ${localTime(item.at)}</span>` : localTime(item.at, eventClock.format);
+  return '<span class="group-when">' + time + "</span>";
+}
+function renderGroupEvents(log) {
+  const { node, id, items } = log;
+  const list = node.querySelector(".group-events");
+  const needle = !id && searchText($("#group-query").value).trim();
+  const entries = [], initial = new Map();
+  for (const item of items) {
+    if (!id && item.kind === "first_seen") {
+      if (!initial.has(item.at)) {
+        initial.set(item.at, []);
+        entries.push(initial.get(item.at));
+      }
+      initial.get(item.at).push(item);
+    } else entries.push([item]);
+  }
+  let day = "", html = "";
+  for (const entry of entries) {
+    const batch = needle ? entry.filter((event) => matchesGroupEvent(event, needle)) : entry;
+    if (!batch.length) continue;
+    const item = batch[0], date = entryDate.format(timestamp(item.at));
+    if (day !== date) {
+      day = date;
+      html += `<h4 class="group-day">${esc(day)}</h4>`;
+    }
+    const first = !id && item.kind === "first_seen";
+    if (first) {
+      const open = needle || $$("details[open]", list).some((el) => el.dataset.at === item.at);
+      const found = needle ? " · " + batch.length + (batch.length === 1 ? " coincidencia" : " coincidencias") : "";
+      html += `<details data-at="${esc(item.at)}"${open ? " open" : ""}><summary data-focus="initial:${esc(item.at)}">Al iniciar el registro había ${entry.length} ${entry.length === 1 ? "grupo" : "grupos"}${found}${groupEventTime(item)}</summary>`;
+    }
+    for (const event of batch) {
+      const key = node.id + ":" + event.id;
+      const [glyph, sentence] = groupChange(event, key);
+      const link = id ? "" : groupLink(event.group_id, event.group_name, key);
+      html += `<div class="group-change" tabindex="-1" data-kind="${esc(event.kind)}" data-event-id="${esc(event.id)}" data-focus="row:${esc(key)}">
+        <span class="group-symbol">${icon(glyph)}</span><div class="group-story">${link}<p>${sentence}</p></div>${first ? "" : groupEventTime(event)}</div>`;
+    }
+    if (first) html += "</details>";
+  }
+  put(list, html || (items.length ? '<p class="card-note">Ningún cambio coincide con la búsqueda en el historial cargado.</p>' : ""));
+}
 const incidentRules = {
   mod_read_only: "Mod en solo lectura", save_failed: "Fallo de guardado",
   build_blocked_daily: "Colocaciones bloqueadas", drop_blocked_daily: "Objetos soltados bloqueados",
   flag_expiring: "Bandera próxima a caducar",
+  group_online_limit: "Máximo de jugadores por grupo",
   panel_while_playing: "Conectado al panel y jugando", panel_while_playing_recent: "Entró al juego tras salir del panel",
   stream_sniping_suspect: "Stream sniping (mismo servidor)",
   stream_sniping_possible: "Posible stream sniping (silenciosa)",
@@ -1144,8 +1352,10 @@ function incidentEntity(item) {
     return { type: "Jugador", name: player?.name || item.evidence?.player_name, id: steam, key: canOpenCard(steam) ? steam : null };
   }
   if (entity.kind === "group") {
-    const group = state.data?.groups.find((g) => g.id === entity.id);
-    return { type: "Grupo", name: group?.name || item.evidence?.group_name || entity.id, id: entity.id, key: group?.id };
+    const id = entity.id || item.evidence?.group_id;
+    const group = snapshotGroups.get(id);
+    const key = allowedView("groups") && (group || (server && item.rule === "group_online_limit")) ? id : null;
+    return { type: "Grupo", name: group?.name || item.evidence?.group_name || id, id, key };
   }
   return { type: "Mod", name: "SimpleGroup" };
 }
@@ -1162,7 +1372,7 @@ function incidentRows(data) {
   return data.incidents.map((item) => {
     // El GET central puede traer la evidencia de Chatty como JSON en texto, el POST como objeto.
     if (item.source === "central" && typeof item.evidence === "string" &&
-        ["stream_sniping_suspect", "stream_sniping_possible"].includes(item.rule)) {
+        ["stream_sniping_suspect", "stream_sniping_possible", "group_online_limit"].includes(item.rule)) {
       try { return { ...item, evidence: JSON.parse(item.evidence) }; }
       catch { return item; } // Conservar los datos originales para «Ver datos».
     }
@@ -1188,7 +1398,7 @@ function renderIncidentRows(incidents) {
     const count = item.rule === "save_failed" ? item.evidence?.count :
       ["build_blocked_daily", "drop_blocked_daily"].includes(item.rule) ? item.evidence?.total : null;
     const groupLink = item.entity.kind === "group" && entity.key;
-    const entityName = groupLink ? `<button type="button" class="row-link" data-incident-group="${esc(entity.key)}" data-focus="incident-group:${esc(key)}" aria-haspopup="dialog">${esc(entity.name)}</button>` :
+    const entityName = groupLink ? `<button type="button" class="row-link" data-incident-group="${esc(entity.key)}" data-group-card="${esc(entity.key)}" data-focus="incident-group:${esc(key)}" aria-haspopup="dialog">${esc(entity.name)}</button>` :
       playerLink(item.entity.kind === "player" ? entity.id : null, entity.name, "incident-player:" + key);
     return `<tr data-incident="${esc(item.id)}" data-source="${esc(item.source)}"><td>${incidentSeverity(item.severity)}</td>
       <td><button class="row-link" aria-haspopup="dialog" data-focus="incident:${esc(key)}">${esc(incidentRules[item.rule] || item.rule)}</button>${item.rule === "panel_while_playing" ? "" : '<span class="secondary">' + linkedIds(item.title, "incident-title:" + key) + "</span>"}</td>
@@ -1228,6 +1438,13 @@ function incidentEvidence(item) {
   const e = item.evidence;
   let fields = [];
   switch (item.rule) {
+    case "group_online_limit": {
+      const members = Array.isArray(e.members) ? e.members : [];
+      return facts([["Conectados", e.online], ["Máximo permitido", e.limit], ["Desde", e.since, false, localTime],
+        ["Pico de conectados", e.peak], ["Umbral de tiempo", reading(e.minutes) + " min"], ["Comprobado", e.checked_at, false, localTime]]) +
+        '<h4>Miembros conectados</h4><ul class="group-online">' + members.map((m) =>
+          "<li>" + playerLink(m.steam64, m.name || m.steam64, "limit:" + item.id + ":" + m.steam64) + "</li>").join("") + "</ul>";
+    }
     case "panel_while_playing": {
       const health = { ok: "Disponible", missing: "Ausente", stale: "Sin actualizar", unavailable: unavailable, error: "Error" };
       return facts([["Inicio del solape", e.overlap?.first_iso || unavailable, false, localTime], ["Última coincidencia", e.overlap?.last_iso || unavailable, false, localTime],
@@ -1513,7 +1730,7 @@ function groupDetail(g) {
       ["Nivel", g.tier], ["Desplegables", g.deployed_count + " / " + (g.deploy_limit ?? "—")], ["Parcelas", g.garden_plot_count],
       ["Vehículos protegidos", g.vehicles], ["Bandera (X, altura, Z)", position(g.flag_position), true]]) +
     (server ? "" : '<section class="group-storage" aria-labelledby="storage-title">' + storageDetail(g) + "</section>") +
-    `<h3>Miembros del grupo</h3><ul class="member-list">${members || '<li class="muted">Sin miembros.</li>'}</ul>
+    `<div class="group-members-heading"><h3>Miembros del grupo</h3>${server && allowedView("groups") ? '<button type="button" class="button" id="jump-group-history">' + icon("clock") + 'Ver historial</button>' : ""}</div><ul class="member-list">${members || '<li class="muted">Sin miembros.</li>'}</ul>
       ${!server && has("groups.manage") ? '<h3>Administración del grupo</h3><div class="actions">' + actionButton("dissolve", "Disolver grupo", g.id, gate) + "</div>" : ""}
       ${has("groups.manage") && gate ? '<p class="secondary">' + esc(gate) + "</p>" : ""}`;
 }
@@ -1651,12 +1868,15 @@ function cardActions(card) {
 }
 function characterSummary(card) {
   const g = card.group, s = card.stats;
-  const group = g ? facts([["Nombre", g.name || unavailable], ["Rol", roleNames[g.role] || g.role || unavailable], ["Nivel", g.tier ?? unavailable], ["ID", g.id || unavailable, true]]) : missingBlock;
+  const player = snapshotPlayers.get(card.steam64);
+  const point = player && Object.hasOwn(player, "live_position") ?
+    cardBlock(positionLabel(player), "map", positionText(player)) : "";
+  const group = g ? facts([["Nombre", g.name || unavailable, false, (name) => playerGroupLink(g.id, name, "card-group:" + card.steam64)], ["Rol", roleNames[g.role] || g.role || unavailable], ["Nivel", g.tier ?? unavailable], ["ID", g.id || unavailable, true]]) : missingBlock;
   const stats = s ? facts([["Conexiones en 30 días", s.connections_30d ?? unavailable], ["Tiempo en 30 días", s.played_seconds_30d == null ? unavailable : age(s.played_seconds_30d)],
     ["Tiempo total", s.played_seconds_total == null ? unavailable : age(s.played_seconds_total)], ["Primer registro", s.first_seen || unavailable, false, localTime], ["Última actividad", s.last_seen || unavailable, false, localTime],
     ["Nombres registrados", s.names?.join(", ") || unavailable]]) +
     '<p class="coverage">' + (s.coverage_since != null ? "Sin datos antes de " + localTime(s.coverage_since) : "Inicio de cobertura no disponible.") + "</p>" : missingBlock;
-  return '<div class="character-grid">' + cardBlock("Última desconexión", "map", disconnectBlock(card)) + cardBlock("Grupo", "layers", group) +
+  return '<div class="character-grid">' + point + cardBlock("Última desconexión", "map", disconnectBlock(card)) + cardBlock("Grupo", "layers", group) +
     (Object.hasOwn(card, "equipment") ? cardBlock("Equipo guardado", "backpack", savedEquipment(card.equipment)) : "") +
     cardBlock("Estadísticas", "pulse", stats) + (card.admin ? cardAdmin(card.admin) : "") + "</div>" + cardActions(card);
 }
@@ -2163,6 +2383,18 @@ function editTeamNotes(opener, { steam64, notes }) {
   };
   showDialog(dialog, opener);
 }
+function positionLabel(player) {
+  if (!Object.hasOwn(player, "live_position")) return "Posición del evento";
+  return player.live_position ? "Posición · En vivo" : "Posición del último evento";
+}
+function positionText(player) {
+  const coords = player.live_position ?? player.last_event?.position;
+  const [x, z, altitude] = Array.isArray(coords) ? coords : [];
+  return Number.isFinite(x) && Number.isFinite(z) ?
+    `<h3 class="profile-xy mono"><span>X ${number.format(x)}</span><span>Z ${number.format(z)}</span></h3>` +
+      (Number.isFinite(altitude) ? `<p>Altura · ${number.format(altitude)} m</p>` : "") :
+    "<h3>No disponible</h3>" + (player.steam64 !== state.me.steam64 && !has("map.view") ? "<p>Se necesita permiso para ver el mapa.</p>" : "");
+}
 function snapshotProfile(player, account) {
   const steam = account?.steam64 || player.steam64;
   const focus = (account ? "account:" : "player:") + steam;
@@ -2170,17 +2402,12 @@ function snapshotProfile(player, account) {
   const name = characterName(steam, player.name, player.dayz_name, player.steam_name);
   const life = player.alive == null ? "" : player.alive ? badge("Vivo", "good") : badge("Muerto", "bad");
   const role = Object.hasOwn(roleNames, player.role) ? roleNames[player.role] : player.role;
-  const group = [role, player.group_name].filter(Boolean).join(" de ");
+  const group = [esc(role), player.group_name && playerGroupLink(player.group_id, player.group_name, focus + "-group")].filter(Boolean).join(" de ");
   const online = state.data ? onlineOf(player) : player.online;
   const connectionText = online == null ? `<h3 class="unverified">${icon("alert")}Sin verificar</h3>
     <p>RCon no ha podido confirmar si ${account && !account.alt ? "estás" : "el jugador está"} en línea.</p>` :
     `<h3>${online ? "En línea" : "Desconectado"}</h3>`;
   const event = player.last_event, activity = snapshotEvent(event);
-  const [x, z, altitude] = Array.isArray(event?.position) ? event.position : [];
-  const positionText = Number.isFinite(x) && Number.isFinite(z) ?
-    `<h3 class="profile-xy mono"><span>X ${number.format(x)}</span><span>Z ${number.format(z)}</span></h3>` +
-      (Number.isFinite(altitude) ? `<p>Altura · ${number.format(altitude)} m</p>` : "") :
-    "<h3>No disponible</h3>" + (steam !== state.me.steam64 && !has("map.view") ? "<p>Se necesita permiso para ver el mapa.</p>" : "");
   const shortcut = cftoolsButton(steam);
   const actions = account ? "" : entryShortcuts(steam) + actionButton("ban", "Banear", steam) + actionButton("kick", "Echar del servidor", steam);
   return `<div class="profile-card">
@@ -2191,13 +2418,13 @@ function snapshotProfile(player, account) {
         <div class="profile-name"><h2${account ? "" : ' id="detail-title"'}>${esc(name)}</h2>${life}</div>
         ${profileAlias(player.notes)}
         ${profileSteam(steam, focus + "-link")}
-        ${group ? `<p>${icon("layers")}${esc(group)}</p>` : ""}</div>
+        ${group ? `<p>${icon("layers")}<span>${group}</span></p>` : ""}</div>
     </header>
     <div class="profile-facts">
       <section><span class="profile-label">${icon("pulse")}Conexión actual</span>${connectionText}</section>
       <section><span class="profile-label">${icon("clock")}Último evento</span><h3>${esc(activity.label)}</h3>
         ${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}${event?.at != null ? `<p>${snapshotTime(event.at)}</p>` : ""}</section>
-      <section><span class="profile-label">${icon("map")}Posición del evento</span>${positionText}</section>
+      <section><span class="profile-label">${icon("map")}${positionLabel(player)}</span>${positionText(player)}</section>
     </div>
     <div class="cf-status" role="status"></div>
     ${teamNotes(player, focus)}
@@ -2320,6 +2547,7 @@ function renderDetail() {
   const selected = state.selected;
   if (!selected) return;
   const { kind, id } = selected;
+  if (kind !== "group") clearGroupHistory($("#group-history"));
   const centralPlayer = server && kind === "player" && canOpenCard(id);
   const card = centralPlayer ? snapshotPlayers.get(id) : selected.card;
   $("#detail-kind").textContent = kind === "group" ? "Ficha de grupo" : server ? "Ficha de jugador" : "Ficha de personaje";
@@ -2357,8 +2585,16 @@ function renderDetail() {
   if (!card) {
     if (server) clearProfiles($("#detail"));
     $("#detail").classList.remove("inventory-open");
-    const g = kind === "group" && state.data?.groups.find((item) => item.id === id);
+    const g = kind === "group" && snapshotGroups.get(id);
     const flag = kind === "group" && state.map?.flags.find((item) => item.group_id === id);
+    if (kind === "group") {
+      if (g) selected.name = g.name || g.id;
+      syncGroupHistory($("#group-history"), id);
+      if (!g && server && selected.name && state.data && !["missing", "unreadable"].includes(state.health?.groups?.status)) {
+        put($("#detail-overview"), `<h2 id="detail-title">${esc(selected.name)}</h2><p class="secondary mono">${esc(id)}</p>${badge("Grupo disuelto")}`);
+        return;
+      }
+    }
     const fallback = kind === "group" ? "Grupo no disponible" : server ? "Jugador no disponible en la última foto." : selected.error || "Cargando personaje…";
     put($("#detail-overview"), g ? groupDetail(g) : flag ? '<h2 id="detail-title">' + esc(flag.name) + "</h2>" + facts([["Nivel", flag.tier], ["Miembros", flag.members], ["Bandera", "X " + flag.x + " · Z " + flag.z]]) : '<h2 id="detail-title" role="status">' + esc(fallback) + "</h2>");
     return;
@@ -2415,12 +2651,15 @@ function openDetail(kind, id, opener, returnFocus = opener) {
     return;
   }
   if ($("#detail").open && opener?.closest("#incident-detail")) $("#incident-detail").close();
+  const switching = $("#detail").open;
   $("#detail").append($("#detail-body"));
-  let name = opener?.matches("[data-card]") ? opener.textContent : opener?.item?.name;
+  let name = opener?.matches("[data-card], [data-group-card]") ? opener.textContent : opener?.item?.name;
+  if (kind === "group" && opener === $("#incident-profile") && inbox.detail) name = incidentEntity(inbox.detail).name;
   if (opener?.matches("mark > [data-card]")) name = name.replace(/^@/, "");
   state.selected = { kind, id, entry, name };
   renderDetail();
   showDialog($("#detail"), returnFocus);
+  if (switching) $("#detail-close").focus({ preventScroll: true });
   $("#detail").scrollTop = 0;
   if (kind === "player") loadCard(state.selected);
 }
@@ -2435,7 +2674,8 @@ function renderIncidentDetail(item, problem = "") {
   $("#incident-title").textContent = incidentRules[item.rule] || item.rule;
   notice($("#incident-description"), item.rule === "panel_while_playing" ? "" : item.title);
   const summary = [[entity.type, entity.name || "Sin nombre", false, (name) =>
-    item.entity.kind === "player" ? playerLink(entity.id, name, "incident-entity:" + item.id) : esc(name)]];
+    item.entity.kind === "player" ? playerLink(entity.id, name, "incident-entity:" + item.id) :
+      item.entity.kind === "group" && entity.key ? groupLink(entity.key, name, "incident-entity:" + item.id) : esc(name)]];
   if (item.entity.kind === "player" && entity.id) summary.push(["Steam64", entity.id, true, steamProfileLink]);
   else if (entity.id && entity.name !== entity.id) summary.push(["ID de grupo", entity.id, true]);
   summary.push(["Primera vez", item, false, (row) => incidentTime(row, true)], ["Última vez", item, false, (row) => incidentTime(row, false)]);
@@ -3983,7 +4223,7 @@ const layers = { flags: true, online: true, offline: true, unknown: true };
 const hiddenTiers = new Set();
 const markers = new Map();
 const background = { configured: null, version: 0, bitmap: null, phase: "idle", retry: 0 };
-let mapFrame = 0, mapError = "", activeTip = null, drag = null;
+let mapFrame = 0, mapError = null, activeTip = null, drag = null;
 let eventPin = null, pendingEventPin = null;
 const eventCategories = {
   connection: ["Conexiones", "Conexión", "good"], disconnection: ["Desconexiones", "Desconexión"], death: ["Muertes", "Muerte", "bad"],
@@ -4211,7 +4451,7 @@ function renderMapPlayers() {
     const layer = playerLayer(p), button = row.firstElementChild;
     button.querySelector("i").className = "key " + layer;
     button.querySelector(".map-player-name").textContent = p.name || "Sin nombre";
-    button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · hace ${age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
+    button.querySelector(".map-player-meta").textContent = `${playerStatus(p)} · ${p.live ? "En vivo" : "hace " + age(p.age_seconds)} · ${Math.round(p.x)}, ${Math.round(p.z)}`;
     const located = eventPin?.player === key;
     row.classList.toggle("located", located);
     if (located) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
@@ -4226,7 +4466,7 @@ function renderMapPlayers() {
     if (focused) mapPlayerRows.get(focused)?.firstElementChild.focus({ preventScroll: true });
   }
   list.hidden = !rows.length;
-  notice($("#map-players-status"), !state.map ? (mapError || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
+  notice($("#map-players-status"), !state.map ? (mapMessage() || "Cargando posiciones…") : !players.length ? "Sin posiciones registradas." :
     !rows.length ? "Ningún jugador coincide con la búsqueda." :
     query || onlineOnly ? `${number.format(rows.length)} de ${number.format(players.length)} jugadores` : "");
 }
@@ -4759,7 +4999,7 @@ function renderImageStatus() {
   notice($("#map-image-note"), note);
 }
 async function readBitmap(path) {
-  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default" });
+  const response = await fetch(path, { credentials: "same-origin", mode: "same-origin", cache: path.startsWith("/__client/") ? "no-store" : "default", signal: AbortSignal.timeout(45000) });
   if (server !== panelBoard && path === serverPath("map/image")) {
     if (response.status === 401) expiredSession();
     if (response.status === 403) toast(permissionMessage("Imagen del mapa."), true);
@@ -4874,8 +5114,8 @@ function playerLayer(p) { return p.online === null ? "unknown" : p.online ? "onl
 function markerLabel(kind, item) {
   const coordinates = `X ${Math.round(item.x)} · Z ${Math.round(item.z)}`;
   if (kind === "flag") return `${item.name || "Bandera"} · Nivel ${item.tier}\n${item.members} miembros · ${item.online_members == null ? "conexión sin confirmar" : item.online_members + " en línea"}\n${coordinates}`;
-  const status = item.online == null ? "Sin confirmar" : item.online ? "En línea" : "Desconectado";
-  return `${item.name || "Sin nombre"} · ${status}\nÚltimo registro hace ${age(item.age_seconds)}\n${coordinates}`;
+  const source = item.live ? "En vivo" : "Último registro hace " + age(item.age_seconds);
+  return `${item.name || "Sin nombre"} · ${playerStatus(item)}\n${source}\n${coordinates}`;
 }
 function syncMarkers(data) {
   const seen = new Set();
@@ -4912,12 +5152,31 @@ function renderTierLayers() {
     `<label class="layer"><input type="checkbox" data-tier="${esc(tier)}" data-focus="tier:${esc(tier)}"${hiddenTiers.has(tier) ? "" : " checked"}${layers.flags ? "" : " disabled"}><span>Nivel ${esc(tier)}</span><span class="tier-color">${icon("flag")}</span></label>`).join(""));
   $$(".tier-color").forEach((node, i) => { node.style.color = tierColor(tiers[i]); });
 }
+function mapMessage() {
+  if (!mapError) return "";
+  return state.map ? staleMessage(mapAt, "las posiciones") : "No se pudo cargar el mapa. " + mapError.message;
+}
 function updateMap(data, error, retryImage) {
+  const recovering = !!mapError;
+  mapError = error;
+  const stale = error && state.map && canKeep(error, mapAt);
+  $("#map-status").classList.toggle("warn", !!stale);
+  if (stale) {
+    notice($("#map-status"), mapMessage());
+    return;
+  }
+  if (data) {
+    mapAt = performance.now();
+    if (!pendingEventPin && JSON.stringify(data) === JSON.stringify(state.map)) {
+      if (state.tab === "map") prepareImage(data.has_image, retryImage);
+      if (recovering) scheduleMap();
+      return;
+    }
+  }
   if (Boolean(data) !== Boolean(state.map)) {
     for (const button of $$("#event-list .event-locate")) button.disabled = !data;
   }
   state.map = data;
-  mapError = error ? "No se pudo cargar el mapa. " + error.message : "";
   $("#world-size").textContent = data ? "Mundo de " + number.format(data.world_size / 1000) + " km por lado" : "";
   if (data) {
     if (camera.size !== data.world_size) { camera.size = data.world_size; fitMap(); }
@@ -4928,6 +5187,7 @@ function updateMap(data, error, retryImage) {
     syncMarkers(data);
     if (state.tab === "map") prepareImage(data.has_image, retryImage);
   } else {
+    if (eventPin?.player) clearEventPin();
     syncMarkers({ flags: [], players: [] });
   }
   renderImageStatus();
@@ -4981,7 +5241,7 @@ function drawMap() {
       if (!node.hidden) { node.style.left = pt.x + "px"; node.style.top = pt.y + "px"; }
     }
   }
-  const status = mapError || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  const status = mapMessage() || (!pin.hidden ? "" : !state.map ? "Cargando posiciones…" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !state.map || camera.zoom <= 1;
@@ -6382,6 +6642,7 @@ async function loadView(name, force = false) {
   if (name === "social") return window.Social?.load(force);
   if (name === "chatty") return window.Chatty?.load(force);
   if (name === "events") return loadEventHistory();
+  if (name === "groups") return syncGroupHistory($("#groups-history"));
   if (!Object.hasOwn(viewRequests, name)) return;
   if (name === "self" && !server) return;
   if (name === "tasks" && !taskBoard.canLoad()) return;
@@ -6405,7 +6666,7 @@ async function loadView(name, force = false) {
   }
   const sequence = ++viewRequests[name];
   panel.setAttribute("aria-busy", "true");
-  const eventsLoad = name === "map" ? loadServerEvents(sequence) : null;
+  if (name === "map") loadServerEvents(sequence);
   try {
     if (name === "tasks") return await taskBoard.load(sequence);
     if (name === "ranking") return await loadRanking(sequence, poll.controller.signal);
@@ -6478,12 +6739,50 @@ async function loadView(name, force = false) {
       } else if (inbox.detail) renderIncidentDetail(inbox.detail, "Detalle sin actualizar. " + error.message);
     }
   } finally {
-    if (eventsLoad) await eventsLoad;
     if (sequence === viewRequests[name]) {
       panel.removeAttribute("aria-busy");
       if (name === "tasks") globalSearch.refresh();
       if (poll?.dirty && state.tab === name) loadView(name);
     }
+  }
+}
+let stateAt = 0, mapAt = 0, serverVersion = 0, refreshTimer;
+function canKeep(error, at) {
+  return (!error.status || error.status >= 500) && performance.now() - at < STALE_MS;
+}
+function staleMessage(at, what = "los datos") {
+  return "No se pudieron actualizar " + what + ". Datos de hace " + age((performance.now() - at) / 1000) + ".";
+}
+function renderStateError() {
+  const stale = state.error && state.health;
+  const node = $("#state-error");
+  node.classList.toggle("warn", !!stale);
+  notice(node, stale ? staleMessage(stateAt) : state.error);
+}
+function renderDirectory() {
+  if (state.tab === "players") renderPlayers();
+  if (state.tab === "groups") renderGroups();
+}
+function publishState() {
+  if (allowedView("players")) indexPlayers();
+  syncGroupsTab();
+  renderDirectory();
+  renderHealth();
+  globalSearch.refresh();
+  renderIncidentCounts();
+  renderDetail();
+}
+function updateStaleData() {
+  if (state.error && state.health) {
+    if (performance.now() - stateAt >= STALE_MS) {
+      state.data = state.health = null;
+      publishState();
+    }
+    renderStateError();
+  }
+  if (mapError && state.map) {
+    if (canKeep(mapError, mapAt)) notice($("#map-status"), mapMessage());
+    else updateMap(null, mapError, false);
   }
 }
 let refreshing = false, refreshAgain = false, retryBackground = false;
@@ -6497,11 +6796,14 @@ async function refresh(retryImage = false) {
   try {
     do {
       refreshAgain = false;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(refresh, POLL_MS);
       const retryMissingImage = retryBackground;
       retryBackground = false;
-      let requestedId;
+      const version = serverVersion, previous = state.data;
       try {
         const me = await request("/api/me");
+        if (version !== serverVersion) continue;
         if (state.me && accountAccess(me) !== accountAccess(state.me)) {
           // Descarta también las fichas y los diálogos abiertos con los permisos anteriores.
           reloadAccount(me);
@@ -6514,37 +6816,37 @@ async function refresh(retryImage = false) {
           state.me = me;
           renderAccountIdentity(me);
         }
-        requestedId = server?.id;
         if (server === panelBoard || server?.status === "unknown") {
           state.data = state.health = null;
         } else {
           const snapshot = await request(serverPath("state"));
-          if (requestedId !== server?.id) continue;
+          if (version !== serverVersion) continue;
           const fullState = !Object.hasOwn(snapshot, "me");
           if (fullState !== has("players.view")) { reloadAccount(); return; }
-          state.data = fullState ? snapshot : null;
-          state.health = snapshot.health;
+          stateAt = performance.now();
+          if (!fullState || JSON.stringify(snapshot) !== JSON.stringify(state.data)) {
+            state.data = fullState ? snapshot : null;
+            state.health = snapshot.health;
+          }
         }
         state.error = "";
       } catch (error) {
-        if (requestedId && requestedId !== server?.id) continue;
-        state.data = null; state.health = null; state.error = error.message;
+        if (version !== serverVersion) continue;
+        if (!canKeep(error, stateAt)) state.data = state.health = null;
+        state.error = error.message;
       }
-      notice($("#state-error"), state.error);
-      if (!state.me) { $("#startup-status").hidden = true; return; }
+      renderStateError();
+      if (!state.me) { $("#startup-status").hidden = true; continue; }
       // Panel local y centrales anteriores: el latido solo mide el servidor seleccionado.
       if (server !== panelBoard && (!server || !Object.hasOwn(server, "fps"))) {
         const heartbeat = state.health?.server;
         const live = has("players.view") && (!server || server.status === "online") && heartbeat?.status === "online";
         sampleFps(server?.id ?? null, live ? heartbeat.fps_avg : null, POLL_MS);
       }
-      syncGroupsTab();
       if (server && server !== panelBoard) loadGameClock(retryMissingImage);
-      renderHealth();
-      if (allowedView("players")) { indexPlayers(); renderPlayers(); renderGroups(); }
+      if (!state.data || state.data !== previous) publishState();
+      else renderDetail();
       loadServerBans();
-      globalSearch.refresh();
-      renderIncidentCounts(); renderDetail();
       if (!server) await refreshInventoryOrders();
       // Tareas tiene su propio intervalo de 20 s.
       const loading = state.tab === "tasks" && !retryMissingImage ? null : loadView(state.tab, retryMissingImage);
@@ -6578,6 +6880,7 @@ function switchTab(name, load = true) {
     $("#detail").append($("#detail-body"));
   }
   state.tab = name;
+  renderDirectory();
   taskBoard.schedule();
   syncEventLink();
   const interval = cfPolling[name] ? CF_POLL_MS : name === "chat" ? CHAT_POLL_MS : name === "tasks" ? TASK_POLL_MS : POLL_MS;
@@ -7047,9 +7350,7 @@ function setup() {
     if (button) openMatchIncident(button);
   });
   $("#incidents-body").addEventListener("click", (event) => {
-    if (event.target.closest("[data-card], a[href]")) return;
-    const group = event.target.closest("[data-incident-group]");
-    if (group) { openDetail("group", group.dataset.incidentGroup, group); return; }
+    if (event.target.closest("[data-card], [data-group-card], a[href]")) return;
     const row = event.target.closest("tr[data-incident]");
     if (!row) return;
     const item = inbox.rows.find((entry) => String(entry.id) === row.dataset.incident && (entry.source || "") === row.dataset.source);
@@ -7103,11 +7404,30 @@ function setup() {
   });
   setupMobileNavigation();
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
+  const groupQuery = $("#group-query");
+  function filterGroups() {
+    renderGroups();
+    const log = $("#groups-history").groupLog;
+    if (log) renderGroupEvents(log);
+  }
+  groupQuery.addEventListener("input", filterGroups);
+  groupQuery.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !groupQuery.value) return;
+    event.preventDefault();
+    groupQuery.value = "";
+    filterGroups();
+  });
+  for (const node of $$(".group-log")) {
+    node.querySelector(".group-paging").addEventListener("click", (event) => {
+      const log = node.groupLog;
+      if (log && event.target.closest("button")) loadGroupHistory(log, log.error ? log.error.before : log.before);
+    });
+  }
   for (const [body, key] of [["#players-body", "player"], ["#groups-body", "group"]]) {
     $(body).addEventListener("click", (event) => {
-      if (event.target.closest("[data-card], a[href]")) return;
+      if (event.target.closest("[data-card], [data-group-card], a[href]")) return;
       const row = event.target.closest("tr[data-" + key + "]");
-      const button = row?.querySelector("button");
+      const button = row?.querySelector(key === "player" ? "[data-card]" : "[data-group-card]");
       if (button) openDetail(key, button.dataset.card || row.dataset[key], button);
     });
   }
@@ -7116,6 +7436,12 @@ function setup() {
     if (button) unban(button.dataset.unban, button);
   });
   $("#detail-body").addEventListener("click", (event) => {
+    if (event.target.closest("#jump-group-history")) {
+      const heading = $("#group-history-title");
+      heading.focus();
+      heading.scrollIntoView({ block: "start" });
+      return;
+    }
     const link = event.target.closest("[data-card-incident]");
     if (!link) { detailAction(event); return; }
     const item = state.selected?.card?.admin?.incidents?.find((row) => row.id === Number(link.dataset.cardIncident));
@@ -7143,6 +7469,8 @@ function setup() {
     }
     const cftools = event.target.closest("button[data-cftools]");
     if (cftools) { openCftools(cftools); return; }
+    const group = event.target.closest("button[data-group-card]");
+    if (group && allowedView("groups")) { openDetail("group", group.dataset.groupCard, group); return; }
     const link = event.target.closest("button[data-card]");
     if (link) openDetail("player", link.dataset.card, link);
   });
@@ -7163,9 +7491,17 @@ function setup() {
       if (dialog.open) return; // Un cierre anterior puede llegar después de reabrir la ficha.
       if (dialog === $("#detail")) {
         if (server) clearProfiles(dialog);
+        clearGroupHistory($("#group-history"));
         state.selected = null;
         put($("#detail-overview"), "");
-        if (!server && state.tab === "self") { selectOwnCard(); loadCard(state.selected); }
+        if (!server && state.tab === "self") {
+          selectOwnCard();
+          // La ficha local comparte el cuerpo del diálogo. Su enlace vuelve a estar visible al llegar la tarjeta.
+          const own = state.selected, opener = dialog.opener;
+          loadCard(own).then(() => {
+            if (state.selected === own && opener?.matches("[data-group-card]") && document.activeElement === $("#nav-self")) recoverFocus(opener);
+          });
+        }
       }
       if (dialog === $("#incident-detail")) inbox.detail = null;
       if (dialog === $("#action-dialog")) action = null;
@@ -7247,7 +7583,9 @@ function setup() {
   }
   setupMap();
   refresh();
-  setInterval(refresh, POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  window.addEventListener("online", () => refresh());
+  setInterval(updateStaleData, 1000);
   setInterval(updateInventoryAge, 1000);
   setInterval(updateOnlineTimes, 20000);
 }

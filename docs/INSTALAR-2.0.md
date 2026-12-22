@@ -55,6 +55,10 @@ command_wait_seconds = 15
 command_ttl_seconds = 60     # una orden que ningún agente recoge en 60 s caduca
 events_retention_days = 14
 
+[incidents]
+group_online_max = 4     # alerta si más de estos miembros del mismo grupo están conectados (0 apaga la regla)
+group_online_minutes = 5 # durante estos minutos seguidos
+
 # Un bloque por servidor DayZ…
 [[servers]]
 id = "nexo-1"

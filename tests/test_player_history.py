@@ -583,6 +583,41 @@ def test_group_changes_are_part_of_the_history(bench: Bench) -> None:
     assert joined["group"] == {"id": lobos["id"], "name": "Los Lobos"}
 
 
+def test_who_leads_or_creates_a_group_is_told_from_each_side(bench: Bench) -> None:
+    ana, berto = member(1, "Ana"), member(2, "Berto")
+    t0 = bench.clock()
+    bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(t0), connected(t0, BERTO)])
+    for leader in (1, 2):
+        bench.clock.advance(30)
+        bench.photo(here(ANA, 1000.0, 2000.0), groups=[group_row([ana, berto], leader=leader)])
+
+    def told(steam64: str) -> list[tuple[str, dict[str, str] | None]]:
+        events = bench.history(steam64)["events"]
+        return [(e["text"], e.get("other")) for e in events if e["category"] == "group"]
+
+    assert told(ANA) == [
+        ('creó el grupo "Los Lobos"', None),
+        (
+            'dejó de ser el líder del grupo "Los Lobos"; ahora es "Berto"',
+            {"steam64": BERTO, "name": "Berto"},
+        ),
+    ]
+    assert told(BERTO) == [
+        ('se unió al grupo "Los Lobos", recién creado', None),
+        ('es ahora el líder del grupo "Los Lobos"', None),
+    ]
+
+
+def test_a_name_that_looks_like_a_steam_id_does_not_borrow_a_history(bench: Bench) -> None:
+    impostor = member(3, ANA)  # Eva se llama como el Steam64 de Ana.
+    t0 = bench.clock()
+    bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(t0)])
+    for groups in ([group_row([impostor])], [group_row([impostor, member(2)], leader=2)], []):
+        bench.clock.advance(30)
+        bench.photo(here(ANA, 1000.0, 2000.0), groups=groups)
+    assert kinds(bench.history()) == ["connected"]
+
+
 def test_being_in_a_group_from_before_is_not_an_event(bench: Bench) -> None:
     t0 = bench.clock()
     bench.photo(

@@ -518,14 +518,20 @@ class PlayerHistory:
             "other": {"steam64": victim_steam, "name": victim_name},
         }
 
-    def _group_text(self, kind: str, name: str) -> str:
-        label = f'"{name}"' if name else ""
+    def _group_text(self, kind: str, name: str, actor: dict[str, str] | None) -> str:
+        """El cambio contado desde el jugador; `actor` es su protagonista si no es él."""
+        group = f'grupo "{name}"' if name else "grupo"
+        if actor is not None and kind == "leader":
+            now = f'; ahora es "{actor["name"]}"' if actor["name"] else ""
+            return f"dejó de ser el líder del {group}{now}"
+        if actor is not None and kind == "created":
+            return f"se unió al {group}, recién creado"
         return {
-            "joined": f"se unió al grupo {label}".strip(),
-            "left": f"salió del grupo {label}".strip(),
-            "created": f"creó el grupo {label}".strip(),
-            "dissolved": f"se disolvió el grupo {label}".strip(),
-            "leader": f"es ahora el líder del grupo {label}".strip(),
+            "joined": f"se unió al {group}",
+            "left": f"salió del {group}",
+            "created": f"creó el {group}",
+            "dissolved": f"se disolvió el {group}",
+            "leader": f"es ahora el líder del {group}",
         }.get(kind, kind)
 
     def _group_events(
@@ -567,18 +573,22 @@ class PlayerHistory:
                 group_name = str(
                     item.get("group_name") or data.get("group_name") or data.get("name") or ""
                 )
-                out.append(
-                    {
-                        "t": t,
-                        "kind": kind,
-                        "category": "group",
-                        "role": "self",
-                        "important": True,
-                        "text": self._group_text(kind, group_name),
-                        "pos": None,
-                        "group": {"id": group_id, "name": group_name},
-                    }
-                )
+                actor = {key: str(item.get(key) or "") for key in ("steam64", "name")}
+                event = {
+                    "t": t,
+                    "kind": kind,
+                    "category": "group",
+                    "role": "self",
+                    "important": True,
+                    "text": self._group_text(
+                        kind, group_name, None if actor["steam64"] == steam64 else actor
+                    ),
+                    "pos": None,
+                    "group": {"id": group_id, "name": group_name},
+                }
+                if kind == "leader" and actor["steam64"] not in ("", steam64):
+                    event["other"] = actor
+                out.append(event)
             next_before = page.get("next_before")
             if not items or next_before is None or next_before == before:
                 break

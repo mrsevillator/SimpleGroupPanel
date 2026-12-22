@@ -240,7 +240,11 @@ function syncGroupsTab() {
   const tab = $("#nav-groups");
   if (!tab) return;
   const focused = document.activeElement === tab;
-  tab.hidden = $('[data-shortcut="groups"]').hidden = !allowedView("groups");
+  const hidden = !allowedView("groups");
+  if (tab.hidden !== hidden) {
+    tab.hidden = $('[data-shortcut="groups"]').hidden = hidden;
+    renderMobileNavigation();
+  }
   if (tab.hidden && state.tab === "groups") {
     switchTab("players", false);
     if (focused) $("#nav-players").focus();
@@ -313,6 +317,7 @@ function renderNavigation() {
   }).join("");
   put($(".tabs"), nav);
   bindTabs($$(".tab"), (button) => switchTab(button.dataset.tab));
+  renderMobileNavigation();
   if (permittedView("tasks")) taskBoard.renderMentionCount();
   if (allowedView("social")) window.Social?.renderAlertCount();
   $("#global-search").disabled = $("#search-toggle").disabled = $("#quick-search").hidden = false;
@@ -326,6 +331,103 @@ function renderNavigation() {
     "<div><dt>Buscar en el panel</dt><dd><kbd>/</kbd>, <kbd>Ctrl</kbd> + <kbd>K</kbd> o <kbd>⌘</kbd> + <kbd>K</kbd></dd></div>" +
     "<div><dt>Mostrar atajos</dt><dd><kbd>?</kbd></dd></div>");
 }
+const mobileScreen = matchMedia("(max-width: 850px)");
+function markMobileView() {
+  for (const button of $$("#mobile-nav [data-view], #mobile-views [data-view]")) {
+    if (button.dataset.view === state.tab) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  if (state.tab) $("#tab-" + state.tab + " .view-title").append($("#server-note"), $("#state-error"));
+  const more = $("#mobile-more");
+  if ($("#mobile-nav [aria-current][data-view]")) more.removeAttribute("aria-current");
+  else more.setAttribute("aria-current", "page");
+}
+
+function syncMobileCounts() {
+  if (!mobileScreen.matches) return;
+  for (const badge of $$("#mobile-nav .count, #mobile-views .count")) {
+    const button = badge.parentElement, tab = $("#nav-" + button.dataset.view);
+    const source = tab.querySelector(".count");
+    badge.hidden = source.hidden;
+    badge.className = source.className;
+    badge.textContent = source.textContent;
+    if (tab.title) button.setAttribute("aria-label", tab.title);
+  }
+}
+
+function renderMobileNavigation() {
+  if (!mobileScreen.matches) return;
+  const nav = $("#mobile-nav"), more = $("#mobile-more"), sheet = $("#mobile-views");
+  const tabs = $$(".tab:not([hidden])");
+  const priority = ["players", "map", "incidents", "chat"];
+  const first = priority.map((name) => tabs.find((tab) => tab.dataset.tab === name)).filter(Boolean);
+  const quick = [...first, ...tabs.filter((tab) => !first.includes(tab))].slice(0, 4);
+  function buttonFor(tab) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.view = tab.dataset.tab;
+    button.setAttribute("aria-controls", tab.getAttribute("aria-controls"));
+    for (const child of tab.childNodes) button.append(child.cloneNode(true));
+    button.querySelector(".count")?.removeAttribute("id");
+    return button;
+  }
+  nav.replaceChildren(...quick.map(buttonFor), more);
+  sheet.replaceChildren(...tabs.map(buttonFor));
+  syncMobileCounts();
+  markMobileView();
+}
+
+function setupMobileNavigation() {
+  const sheet = $("#mobile-sections"), more = $("#mobile-more");
+  const toggle = $("#server-toggle");
+  let counts;
+  function layout() {
+    toggle.setAttribute("aria-expanded", "false");
+    if (mobileScreen.matches) {
+      $("#mobile-tools").append($("#open-health"), $("#refresh"), $(".theme-switch"));
+      $("#mobile-account").append($(".operator"));
+      $("#servers-title").after($("#game-clock"));
+      // Los sondeos de avisos son independientes. Actualizar solo las cifras conserva el foco.
+      counts ??= new MutationObserver(syncMobileCounts);
+      counts.observe($(".tabs"), {
+        subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "class", "aria-label"],
+      });
+      renderMobileNavigation();
+    } else if (counts) {
+      counts.disconnect();
+      sheet.close();
+      $(".top-actions").prepend($("#open-health"));
+      $(".top-actions").append($("#refresh"));
+      $(".topbar").append($(".theme-switch"));
+      $(".shell").before($(".operator"));
+      $(".scope").append($("#game-clock"));
+      $("#workspace").prepend($("#server-note"), $("#state-error"));
+    }
+    renderIncidentCounts();
+  }
+  layout();
+  mobileScreen.addEventListener("change", layout);
+  more.addEventListener("click", () => {
+    toggle.setAttribute("aria-expanded", "false");
+    more.focus({ preventScroll: true });
+    sheet.showModal();
+    sheet.scrollTop = 0;
+  });
+  sheet.addEventListener("click", (event) => {
+    if (event.target !== sheet) return;
+    const rect = sheet.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) sheet.close();
+  });
+  for (const nav of [$("#mobile-nav"), $("#mobile-views")]) {
+    nav.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-view]");
+      if (!button || !allowedView(button.dataset.view)) return;
+      sheet.close();
+      switchTab(button.dataset.view);
+    });
+  }
+}
+
 const icons = {
   repost: '<path d="m16 2 4 4-4 4M4 13V9a3 3 0 0 1 3-3h13M8 22l-4-4 4-4m12-3v4a3 3 0 0 1-3 3H4"/>',
   social: '<circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>',
@@ -1030,7 +1132,7 @@ function renderIncidentCounts() {
   $("#nav-incidents").setAttribute("aria-label", label);
   $("#nav-incidents").title = label;
   $("#open-incidents").setAttribute("aria-label", label);
-  $("#header-incidents-count").textContent = open;
+  $("#header-incidents-count").textContent = mobileScreen.matches ? (total == null ? "—" : number.format(total)) : open;
   $("#header-critical").hidden = !critical;
   $("#header-critical").textContent = breakdown;
 }
@@ -4487,7 +4589,7 @@ async function copyEventText(text) {
 function setupEventHistory() {
   const categories = $("#events-categories"), player = $("#events-player"), search = $("#events-search");
   addEventCategories(categories, "events-body", "events-count-", false);
-  const compact = matchMedia("(max-width: 700px)");
+  const compact = mobileScreen;
   const layout = () => { $("#events-filters").open = !compact.matches; };
   layout();
   compact.addEventListener("change", layout);
@@ -6488,8 +6590,14 @@ function switchTab(name, load = true) {
     const active = button.dataset.tab === name;
     button.setAttribute("aria-selected", String(active));
     button.tabIndex = active ? 0 : -1;
-    if (active && $(".tabs").getAttribute("aria-orientation") === "horizontal") {
-      button.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+  if (mobileScreen.matches) {
+    markMobileView();
+    if (load) {
+      $("#server-toggle").setAttribute("aria-expanded", "false");
+      const heading = $("#tab-" + name + " h1");
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
     }
   }
   if (load) window.scrollTo(0, 0);
@@ -6526,7 +6634,7 @@ function bindTabs(tabs, activate) {
 // en su vista filtrada. Los grupos sin filtro propio se amplían aquí.
 const globalSearch = (() => {
   const panel = $("#search-panel"), input = $("#global-search"), toggle = $("#search-toggle");
-  const dialog = $("#search-dialog"), mobile = matchMedia("(max-width: 720px)");
+  const dialog = $("#search-dialog"), mobile = mobileScreen;
   const popup = $("#search-popup"), list = $("#search-results"), status = $("#search-status");
   const clear = $("#search-clear"), note = $("#search-note"), expanded = new Set();
   let opener, timer, options = [], active = -1, askedForTasks = false, moving = false;
@@ -6844,7 +6952,12 @@ function setup() {
   toggle.addEventListener("click", () => {
     const open = toggle.getAttribute("aria-expanded") !== "true";
     toggle.setAttribute("aria-expanded", String(open));
-    if (open) $("#server-list [aria-current=true]")?.focus({ preventScroll: true });
+    if (open) ($("#server-list [aria-current=true]") || $("#server-list button"))?.focus({ preventScroll: true });
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (toggle.getAttribute("aria-expanded") === "true" && !event.target.closest("#server-toggle, #server-panel")) {
+      toggle.setAttribute("aria-expanded", "false");
+    }
   });
   $("#server-panel").addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !toggle.getClientRects().length) return;
@@ -6923,7 +7036,7 @@ function setup() {
     $("#incident-severity").value = "";
     resetIncidentRows();
     switchTab("incidents");
-    open.focus();
+    if (!mobileScreen.matches) open.focus();
   });
   $(".incident-filters").addEventListener("change", () => {
     resetIncidentRows();
@@ -6988,13 +7101,7 @@ function setup() {
     const item = event.target.closest("button[data-inventory-item]");
     if (item) selectInventoryItem(Number(item.dataset.inventoryItem), item);
   });
-  const narrow = matchMedia("(max-width: 850px)");
-  const orientTabs = () => {
-    $(".tabs").setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
-    toggle.setAttribute("aria-expanded", "false");
-  };
-  orientTabs();
-  narrow.addEventListener("change", orientTabs);
+  setupMobileNavigation();
   $("#search").addEventListener("input", (event) => { state.filter = event.target.value; renderPlayers(); });
   for (const [body, key] of [["#players-body", "player"], ["#groups-body", "group"]]) {
     $(body).addEventListener("click", (event) => {
@@ -7067,7 +7174,7 @@ function setup() {
       if (document.activeElement === document.body) {
         const parent = $("dialog[open]");
         const filter = dialog === $("#incident-detail") && state.tab === "incidents" && $("#incident-states input:checked");
-        (parent?.querySelector("[data-close]") || filter || $("#nav-" + state.tab)).focus({ preventScroll: true });
+        (parent?.querySelector("[data-close]") || filter || (mobileScreen.matches ? $("#mobile-more") : $("#nav-" + state.tab))).focus({ preventScroll: true });
       }
     });
   }

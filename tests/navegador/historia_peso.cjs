@@ -5,7 +5,7 @@
 //   node tests/navegador/historia_peso.cjs "uno · tiempo"    solo esa parte
 "use strict";
 const { bench } = require("./banco.cjs");
-const { medidor, suma: total } = require("./medida.cjs");
+const { medidor, suma: total, mejorDe } = require("./medida.cjs");
 const DIAS = 30, PUNTOS = 667, HOY = Date.parse("2026-12-22T08:00:00Z") / 1000;
 const steam = (n) => "7656119" + String(n).padStart(10, "0");
 
@@ -87,22 +87,16 @@ bench("PESO DE LA HISTORIA", async ({ open, part }) => {
   for (const dos of [false, true]) {
     const quien = dos ? "dos" : "uno", comparando = dos ? " comparando" : "";
     let p; // La abre la primera parte que toque; con «Todas» puesto, vale para las demás.
-    const conTodas = async () => { p ??= await abrir(open, dos); if (!await p.page.locator(TODAS + "[aria-current=true]").count()) await elegir(p, TODAS); return p; };
+    const nueva = async () => { await p?.close(); p = await abrir(open, dos); };
+    const conTodas = async (repite) => { if (repite || !p) await nueva(); if (!await p.page.locator(TODAS + "[aria-current=true]").count()) await elegir(p, TODAS); };
 
     await part(quien + " · elegir", async (check) => {
-      // Lo que estorba el equipo solo puede sumar: si se pasa del límite se repite, y vale la mejor de tres. Cada vez, en una página recién abierta: la segunda
-      // vez en la misma, el navegador ya tiene el código compilado y tarda menos que en el móvil de quien acaba de entrar.
-      const intentos = [], mejor = (k) => Math.min(...intentos.map((ms) => ms[k]));
-      do {
-        await p?.close();
-        p = await abrir(open, dos);
-        intentos.push([
-          max(await tareas(p.page, () => elegir(p, "#history-sessions button:not([data-session=all]):nth-last-child(2)"))),
-          max(await tareas(p.page, () => elegir(p, TODAS))),
-        ]);
-      } while (intentos.length < 3 && Math.max(mejor(0), mejor(1)) >= 100);
-      const una = mejor(0), todas = mejor(1);
-      console.log(`elegir${comparando}: una sesión, ${una} ms seguidos; todas, ${todas} (máximo 100)${intentos.length > 1 ? "; intentos: " + intentos.map((ms) => ms.join(" y ")).join(", ") : ""}`);
+      const [una, todas] = await mejorDe([100, 100], async () => {
+        await nueva();
+        const una = max(await tareas(p.page, () => elegir(p, "#history-sessions button:not([data-session=all]):nth-last-child(2)"))), todas = max(await tareas(p.page, () => elegir(p, TODAS)));
+        console.log(`elegir${comparando}: una sesión, ${una} ms seguidos; todas, ${todas} (máximo 100)`);
+        return [una, todas];
+      });
       check(una < 100, `elegir una sesión bloquea la página ${una} ms seguidos en un móvil; máximo 100`);
       check(todas < 100, `elegir «Todas» bloquea la página ${todas} ms seguidos en un móvil; máximo 100`);
       const eventos = await p.page.locator("#history-count").innerText(), sesiones = await p.page.locator("#history-sessions [data-session]").count() - 1;
@@ -112,57 +106,66 @@ bench("PESO DE LA HISTORIA", async ({ open, part }) => {
     });
 
     await part(quien + " · arrastre", async (check) => {
-      await conTodas();
-      await p.page.evaluate(() => document.querySelector("#map-stage").scrollIntoView({ block: "center" }));
-      const start = await p.page.evaluate(() => {
-        const box = document.querySelector("#map-stage").getBoundingClientRect(), around = [-16, -8, 0, 8, 16];
-        for (let y = box.top + box.height * .8; y > box.top + 30; y -= 4) for (let x = box.right - 24; x > box.left + box.width * .4; x -= 4)
-          if (around.every((dx) => around.every((dy) => { const node = document.elementFromPoint(x + dx, y + dy); return node?.closest("#map-stage") && !node.closest("button, input"); }))) return [x, y];
-        return null;
+      const [ms] = await mejorDe([35], async (repite) => {
+        await conTodas(repite);
+        await p.page.evaluate(() => document.querySelector("#map-stage").scrollIntoView({ block: "center" }));
+        const start = await p.page.evaluate(() => {
+          const box = document.querySelector("#map-stage").getBoundingClientRect(), around = [-16, -8, 0, 8, 16];
+          for (let y = box.top + box.height * .8; y > box.top + 30; y -= 4) for (let x = box.right - 24; x > box.left + box.width * .4; x -= 4)
+            if (around.every((dx) => around.every((dy) => { const node = document.elementFromPoint(x + dx, y + dy); return node?.closest("#map-stage") && !node.closest("button, input"); }))) return [x, y];
+          return null;
+        });
+        if (!start) throw new Error("no hay un hueco sin marcas donde apoyar el dedo");
+        // Lo que se mueve se mide con una marca, si la hay a la vista: el lienzo no se puede leer desde fuera.
+        const spot = () => p.page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".history-mark")].slice(0, 400).map((b, i) => [i, b.getBoundingClientRect().left])));
+        const before = await spot(), MOVES = 36;
+        await p.fingers("touchStart", [start]);
+        const list = await tareas(p.page, async () => { for (let i = 1; i <= MOVES; i++) { await p.fingers("touchMove", [[start[0] - i * 4, start[1] - i * 2]]); await imagen(p); } });
+        await p.fingers("touchEnd", []);
+        await p.page.waitForTimeout(300);
+        const after = await spot(), moved = Object.keys(before).filter((k) => k in after).map((k) => before[k] - after[k]).sort((a, b) => a - b), movido = Math.round(moved[Math.floor(moved.length / 2)] ?? 0);
+        const ms = Math.round(total(list) / MOVES);
+        console.log(`arrastrar${comparando}: ${ms} ms por imagen (máximo 35), ${movido} px`);
+        check(movido > 100, `el dedo tenía que mover las marcas unos 144 px y las ha movido ${movido}`);
+        return [ms];
       });
-      if (!check(start, "no hay un hueco sin marcas donde apoyar el dedo")) return;
-      // Lo que se mueve se mide con una marca, si la hay a la vista: el lienzo no se puede leer desde fuera.
-      const spot = () => p.page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".history-mark")].slice(0, 400).map((b, i) => [i, b.getBoundingClientRect().left])));
-      const before = await spot(), MOVES = 36;
-      await p.fingers("touchStart", [start]);
-      const list = await tareas(p.page, async () => { for (let i = 1; i <= MOVES; i++) { await p.fingers("touchMove", [[start[0] - i * 4, start[1] - i * 2]]); await imagen(p); } });
-      await p.fingers("touchEnd", []);
-      await p.page.waitForTimeout(300);
-      const after = await spot(), moved = Object.keys(before).filter((k) => k in after).map((k) => before[k] - after[k]).sort((a, b) => a - b), movido = Math.round(moved[Math.floor(moved.length / 2)] ?? 0);
-      const ms = Math.round(total(list) / MOVES);
-      console.log(`arrastrar${comparando}: ${ms} ms por imagen (máximo 35), ${movido} px`);
-      check(movido > 100, `el dedo tenía que mover las marcas unos 144 px y las ha movido ${movido}`);
       check(ms < 35, `al arrastrar con «Todas», cada imagen cuesta ${ms} ms de procesador en un móvil; máximo 35`);
     });
 
     await part(quien + " · tiempo", async (check) => {
-      await conTodas();
-      const PASOS = 36, antes = await p.page.locator("#history-moment").textContent();
-      const list = await tareas(p.page, async () => {
-        for (let i = 1; i <= PASOS; i++) {
-          await p.page.evaluate((k) => { const r = document.querySelector("#history-time"), lo = Number(r.min || 0), hi = Number(r.max || 100); r.value = String(lo + (hi - lo) * k); r.dispatchEvent(new Event("input", { bubbles: true })); }, i / (PASOS + 1));
-          await imagen(p);
-        }
+      const [ms] = await mejorDe([35], async (repite) => {
+        await conTodas(repite);
+        const PASOS = 36, antes = await p.page.locator("#history-moment").textContent();
+        const list = await tareas(p.page, async () => {
+          for (let i = 1; i <= PASOS; i++) {
+            await p.page.evaluate((k) => { const r = document.querySelector("#history-time"), lo = Number(r.min || 0), hi = Number(r.max || 100); r.value = String(lo + (hi - lo) * k); r.dispatchEvent(new Event("input", { bubbles: true })); }, i / (PASOS + 1));
+            await imagen(p);
+          }
+        });
+        const ms = Math.round(total(list) / PASOS);
+        console.log(`mover el tiempo${comparando}: ${ms} ms por imagen (máximo 35)`);
+        check(await p.page.locator("#history-moment").textContent() !== antes, "al mover la línea de tiempo no cambia la hora");
+        if (dos) check(await p.page.locator("#history-cursor").isVisible() && await p.page.locator("#history-cursor-b").isVisible(), "falta el cursor de uno de los dos");
+        return [ms];
       });
-      const ms = Math.round(total(list) / PASOS);
-      console.log(`mover el tiempo${comparando}: ${ms} ms por imagen (máximo 35)`);
-      check(await p.page.locator("#history-moment").textContent() !== antes, "al mover la línea de tiempo no cambia la hora");
-      if (dos) check(await p.page.locator("#history-cursor").isVisible() && await p.page.locator("#history-cursor-b").isVisible(), "falta el cursor de uno de los dos");
       check(ms < 35, `al mover la línea de tiempo con «Todas», cada imagen cuesta ${ms} ms de procesador en un móvil; máximo 35`);
     });
 
     if (!dos) await part(quien + " · refresco", async (check) => {
-      await conTodas();
-      const list = await tareas(p.page, async () => {
-        for (let i = 0; i < 3; i++) {
-          const n = p.count("GET /api/servers/nexo-1/state");
-          await p.page.evaluate(() => document.querySelector("#refresh").click());
-          await p.until(() => p.count("GET /api/servers/nexo-1/state") > n);
-          await p.page.waitForTimeout(700);
-        }
+      const [ms] = await mejorDe([100], async (repite) => {
+        await conTodas(repite);
+        const list = await tareas(p.page, async () => {
+          for (let i = 0; i < 3; i++) {
+            const n = p.count("GET /api/servers/nexo-1/state");
+            await p.page.evaluate(() => document.querySelector("#refresh").click());
+            await p.until(() => p.count("GET /api/servers/nexo-1/state") > n);
+            await p.page.waitForTimeout(700);
+          }
+        });
+        console.log(`refrescar con la historia abierta: ${max(list)} ms seguidos (máximo 100), ${Math.round(total(list) / 3)} en total`);
+        return [max(list)];
       });
-      console.log(`refrescar con la historia abierta: ${max(list)} ms seguidos (máximo 100), ${Math.round(total(list) / 3)} en total`);
-      check(max(list) < 100, `un refresco con la historia abierta bloquea la página ${max(list)} ms seguidos en un móvil; máximo 100`);
+      check(ms < 100, `un refresco con la historia abierta bloquea la página ${ms} ms seguidos en un móvil; máximo 100`);
     });
     // La traza mide todas las páginas del navegador: la de uno no puede quedarse trabajando mientras se mide la de dos.
     await p?.close();

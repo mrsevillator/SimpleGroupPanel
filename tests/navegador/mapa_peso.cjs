@@ -4,7 +4,7 @@
 // Con PANEL_STATIC=<otra copia> mide esa, para comparar.
 "use strict";
 const { bench } = require("./banco.cjs");
-const { medidor, suma } = require("./medida.cjs");
+const { medidor, suma, mejorDe } = require("./medida.cjs");
 const steam = (n) => "7656119" + String(n).padStart(10, "0");
 let tareas;
 
@@ -33,44 +33,50 @@ async function abrir(open, known, online, groups) {
 bench("PESO DEL MAPA", async ({ open, part }) => {
   // Fotogramas mientras un dedo arrastra desde el terreno, y cuánto se ha movido el mapa de verdad.
   await part("arrastre", async (check) => {
-    const p = await abrir(open, 220, 60, 80);
-    const start = await p.page.evaluate(() => {
-      // Chrome lleva el dedo al botón que tenga a unos 10 px: el hueco tiene que ser mayor.
-      const box = document.querySelector("#map-stage").getBoundingClientRect(), around = [-16, -8, 0, 8, 16];
-      for (let y = box.top + box.height * .75; y > box.top + box.height * .35; y -= 5) for (let x = box.right - 30; x > box.left + box.width * .45; x -= 5)
-        if (around.every((dx) => around.every((dy) => { const node = document.elementFromPoint(x + dx, y + dy); return node?.closest("#map-stage") && !node.closest("button"); }))) return [x, y];
-      return null;
+    const [ms] = await mejorDe([35], async () => {
+      const p = await abrir(open, 220, 60, 80);
+      const start = await p.page.evaluate(() => {
+        // Chrome lleva el dedo al botón que tenga a unos 10 px: el hueco tiene que ser mayor.
+        const box = document.querySelector("#map-stage").getBoundingClientRect(), around = [-16, -8, 0, 8, 16];
+        for (let y = box.top + box.height * .75; y > box.top + box.height * .35; y -= 5) for (let x = box.right - 30; x > box.left + box.width * .45; x -= 5)
+          if (around.every((dx) => around.every((dy) => { const node = document.elementFromPoint(x + dx, y + dy); return node?.closest("#map-stage") && !node.closest("button"); }))) return [x, y];
+        return null;
+      });
+      if (!start) throw new Error("no hay un hueco sin marcadores donde apoyar el dedo");
+      const spot = () => p.page.evaluate(() => { const list = [...document.querySelectorAll("#markers button")].filter((b) => b.checkVisibility()); return Object.fromEntries(list.map((b) => { const r = b.getBoundingClientRect(); return [b.dataset.marker, r.left]; })); });
+      const before = await spot();
+      await p.fingers("touchStart", [start]);
+      const MOVES = 36, frame = () => p.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      const list = await tareas(p.page, async () => { for (let i = 1; i <= MOVES; i++) { await p.fingers("touchMove", [[start[0] - i * 4, start[1] - i * 2]]); await frame(); } });
+      await p.fingers("touchEnd", []);
+      await p.page.waitForTimeout(300);
+      const after = await spot(), moved = Object.keys(before).filter((k) => k in after).map((k) => before[k] - after[k]).sort((a, b) => a - b), movido = Math.round(moved[Math.floor(moved.length / 2)] ?? 0);
+      const ms = Math.round(suma(list) / MOVES);
+      console.log(`arrastrar: ${ms} ms por imagen (máximo 35), ${movido} px`);
+      check(movido > 100, `el dedo tenía que mover el mapa unos 144 px y lo ha movido ${movido}`);
+      await p.close();
+      return [ms];
     });
-    if (!check(start, "no hay un hueco sin marcadores donde apoyar el dedo")) return;
-    const spot = () => p.page.evaluate(() => { const list = [...document.querySelectorAll("#markers button")].filter((b) => b.checkVisibility()); return Object.fromEntries(list.map((b) => { const r = b.getBoundingClientRect(); return [b.dataset.marker, r.left]; })); });
-    const before = await spot();
-    await p.fingers("touchStart", [start]);
-    const MOVES = 36, frame = () => p.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-    const list = await tareas(p.page, async () => { for (let i = 1; i <= MOVES; i++) { await p.fingers("touchMove", [[start[0] - i * 4, start[1] - i * 2]]); await frame(); } });
-    await p.fingers("touchEnd", []);
-    await p.page.waitForTimeout(300);
-    const after = await spot(), moved = Object.keys(before).filter((k) => k in after).map((k) => before[k] - after[k]).sort((a, b) => a - b), movido = Math.round(moved[Math.floor(moved.length / 2)] ?? 0);
-    const ms = Math.round(suma(list) / MOVES);
-    console.log(`arrastrar: ${ms} ms por imagen (máximo 35), ${movido} px`);
-    check(movido > 100, `el dedo tenía que mover el mapa unos 144 px y lo ha movido ${movido}`);
     check(ms < 35, `al arrastrar, cada imagen cuesta ${ms} ms de procesador en un móvil; máximo 35`);
-    await p.close();
   });
 
   // La tarea más larga que provoca un refresco con el mapa abierto.
   await part("refresco", async (check) => {
-    const p = await abrir(open, 600, 60, 80);
-    const list = await tareas(p.page, async () => {
-      for (let i = 0; i < 3; i++) {
-        const n = p.count("GET /api/servers/nexo-1/map");
-        await p.page.evaluate(() => document.querySelector("#refresh").click());
-        await p.until(() => p.count("GET /api/servers/nexo-1/map") > n);
-        await p.page.waitForTimeout(700);
-      }
+    const [ms] = await mejorDe([100], async () => {
+      const p = await abrir(open, 600, 60, 80);
+      const list = await tareas(p.page, async () => {
+        for (let i = 0; i < 3; i++) {
+          const n = p.count("GET /api/servers/nexo-1/map");
+          await p.page.evaluate(() => document.querySelector("#refresh").click());
+          await p.until(() => p.count("GET /api/servers/nexo-1/map") > n);
+          await p.page.waitForTimeout(700);
+        }
+      });
+      const ms = Math.round(Math.max(...list));
+      console.log(`refrescar: ${ms} ms seguidos (máximo 100), ${Math.round(suma(list) / 3)} en total`);
+      await p.close();
+      return [ms];
     });
-    const ms = Math.round(Math.max(...list));
-    console.log(`refrescar: ${ms} ms seguidos (máximo 100), ${Math.round(suma(list) / 3)} en total`);
     check(ms < 100, `un refresco bloquea la página ${ms} ms seguidos en un móvil; máximo 100`);
-    await p.close();
   });
 });

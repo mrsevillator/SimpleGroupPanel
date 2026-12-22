@@ -125,7 +125,7 @@ mode = "central"
 agent_stale_seconds = 30
 command_wait_seconds = 15
 command_ttl_seconds = 60
-events_retention_days = 14
+events_retention_days = 30
 [[servers]]
 id = "nexo-1"
 name = "Nexo Chernarus"
@@ -141,5 +141,8 @@ Both validate at start and refuse to run when anything is wrong (fail-closed):
 - each server owned by exactly one agent;
 - a hash of 64 hex characters;
 - `central_url` uses https unless it points at loopback.
+
+`events_retention_days` also limits how long the players' routes (their live positions) are kept: about 34 MB per million
+points, so 60 players always on the move take about 180 MB in 30 days.
 
 `python -m sgpanel agent-token` prints a new token and its sha256.

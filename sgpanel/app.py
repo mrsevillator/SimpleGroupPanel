@@ -1216,6 +1216,7 @@ def create_app(
         from .central import api_agent
         from .central import chat_routes
         from .central import chatty_routes
+        from .central import player_history_routes
         from .central import history_routes
         from .central import routes as central_routes
         from .central import social as social_mod
@@ -1234,6 +1235,7 @@ def create_app(
             chatty_routes.router,
             tasks_routes.router,
             history_routes.router,
+            player_history_routes.router,
             social_routes.router,
             api_agent.router,
         )

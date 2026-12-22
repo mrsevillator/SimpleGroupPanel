@@ -1,0 +1,705 @@
+"""Historia de un jugador en el central: sesiones, recorrido y eventos.
+
+`GET /api/servers/{server_id}/players/{steam64}/history`. Todas las horas de la
+respuesta son epoch en segundos.
+
+- El **recorrido** (`track`) sale de la posición en vivo de cada foto y se guarda
+  30 días, igual que los eventos: un punto cada 30 s si se mueve, uno cada 5 min
+  si está quieto.
+- Las **sesiones** se deducen de las líneas de conexión y desconexión y, cuando
+  faltan, de cualquier otra huella (un evento o un punto del recorrido).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from sgpanel import incidents
+from sgpanel.identity import steam64_to_uid
+from sgpanel.sources import serverlog
+
+from .central_helpers import central_client, make_central_config, principal
+from .chatty_helpers import Clock
+from .groups_helpers import SnapshotBench, group_row, member, steam
+
+ANA, BERTO, EVA = steam(1), steam(2), steam(3)
+NAMES = {ANA: "Ana", BERTO: "Berto", EVA: "Eva"}
+STEAM_BY_UID = {steam64_to_uid(item): item for item in NAMES}
+_cursor = itertools.count(1)
+
+
+# -- datos -----------------------------------------------------------------
+
+
+def who(steam64: str, x: float = 4500.0, z: float = 8200.0, *, name: str = "", dead: bool = False) -> str:
+    """`Player "Ana" (id=… pos=<x, z, altura>)`, como lo escribe el registro."""
+    label = name or NAMES[steam64]
+    mark = " (DEAD)" if dead else ""
+    return f'Player "{label}"{mark} (id={steam64_to_uid(steam64)} pos=<{x}, {z}, 300.0>)'
+
+
+def log(t: float, text: str, *, linked: bool = True) -> dict[str, Any]:
+    """Evento tal como lo publica el agente, a partir de una línea del registro.
+
+    `linked=False`: jugador sin grupo, a quien el agente no le sabe la cuenta.
+    """
+    event = serverlog.parse_line(dt.date(2026, 12, 3), "12:00:00 | " + text)
+    assert event is not None and event.kind != "other", text
+    item = dict(event.as_dict())
+    item.update(t=t, cursor=f"boot:{next(_cursor)}")
+    if linked and not item["steam64"]:
+        item["steam64"] = STEAM_BY_UID.get(str(item["uid"]), "")
+    return item
+
+
+def connected(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
+    return log(t, f"{who(steam64)} is connected", **kwargs)
+
+
+def disconnected(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
+    return log(t, f"{who(steam64)} has been disconnected", **kwargs)
+
+
+def emote(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
+    return log(t, f"{who(steam64)} performed EmoteThroat", **kwargs)
+
+
+def killed(t: float, victim: str, killer: str, **kwargs: Any) -> dict[str, Any]:
+    return log(
+        t,
+        f"{who(victim, 5000.0, 6000.0, dead=True)} killed by {who(killer, 5040.0, 6020.0)} "
+        "with AKM from 45.2 meters",
+        **kwargs,
+    )
+
+
+def here(
+    steam64: str, x: float, z: float, *, online: bool = True, last: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Fila de `state.players` con la posición del mod, `[x, altura, z]`."""
+    return {
+        "uid": steam64_to_uid(steam64),
+        "steam64": steam64,
+        "name": NAMES[steam64],
+        "dayz_name": NAMES[steam64],
+        "group_id": "",
+        "group_name": "",
+        "role": "",
+        "join_uptime_ms": None,
+        "alive": 1,
+        "in_players_db": True,
+        "online": online,
+        "online_since": None,
+        "position": [x, 300.0, z],
+        "last_event": last,
+        "dead": False,
+    }
+
+
+class Bench(SnapshotBench):
+    def photo(self, *players: dict[str, Any], events=(), groups=(), **kwargs: Any) -> None:
+        items = list(events)
+        batch = {"after": None, "items": items, "cursor": items[-1]["cursor"] if items else None}
+        self.snapshot(*groups, players=list(players), events=batch, **kwargs)
+
+    def walk(self, minutes: float, *, step: float = 6.0, speed: float = 3.0, x: float = 1000.0) -> float:
+        """Fotos cada `step` s con Ana andando a `speed` m/s. Devuelve la hora de la última."""
+        elapsed = 0.0
+        while True:
+            self.photo(here(ANA, x + speed * elapsed, 2000.0))
+            if elapsed >= minutes * 60:
+                return self.clock()
+            elapsed += step
+            self.clock.advance(step)
+
+    def get(self, steam64: str = ANA, *, server_id: str = "nexo-1", **params: Any):
+        return self.client.get(
+            f"/api/servers/{server_id}/players/{steam64}/history", params=params
+        )
+
+    def history(self, steam64: str = ANA, **params: Any) -> dict[str, Any]:
+        response = self.get(steam64, **params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+
+def kinds(body: dict[str, Any]) -> list[str]:
+    return [event["kind"] for event in body["events"]]
+
+
+def spans(body: dict[str, Any]) -> list[tuple[Any, Any, bool, bool]]:
+    return [
+        (row["start"], row["end"], row["start_known"], row["end_known"]) for row in body["sessions"]
+    ]
+
+
+@pytest.fixture
+def bench(tmp_path: Path):
+    clock = Clock()
+    cfg = make_central_config(tmp_path)
+    who_ = principal("players.view", "map.view", "incidents.view")
+    with central_client(cfg, who_, clock=clock) as client:
+        yield Bench(client, cfg, clock)
+
+
+# -- recorrido -------------------------------------------------------------
+
+
+def test_a_moving_player_leaves_a_point_every_30_seconds(bench: Bench) -> None:
+    start = bench.clock()
+    bench.walk(5)
+    track = bench.history()["track"]
+    assert [point[0] for point in track] == [start + 30 * n for n in range(11)]
+    assert track[0] == [start, 1000, 2000]
+    assert track[-1] == [start + 300, 1900, 2000]
+
+
+def test_a_still_player_leaves_a_point_every_5_minutes(bench: Bench) -> None:
+    start = bench.clock()
+    for n in range(41):  # 20 min, con el cuerpo balanceándose menos de 5 m
+        bench.photo(here(ANA, 1000.0 + (n % 2) * 2, 2000.0))
+        bench.clock.advance(30)
+    track = bench.history()["track"]
+    assert [point[0] for point in track] == [start + 300 * n for n in range(5)]
+
+
+def test_only_live_positions_make_the_route(bench: Bench) -> None:
+    """La del registro puede tener minutos: no dice dónde estaba al llegar la foto."""
+    from_log = here(ANA, 900.0, 240.0, last={"kind": "hit", "at": "2026-12-21T10:00:00"})
+    from_log["position"] = [900.0, 1900.0, 240.0]
+    from_log["last_event"]["position"] = [900.0, 1900.0, 240.0]
+    bench.photo(from_log, events=[connected(bench.clock())])
+    bench.clock.advance(60)
+    bench.photo(here(ANA, 1000.0, 2000.0), source="rcon")
+    bench.clock.advance(60)
+    bench.photo(here(ANA, 1000.0, 2000.0, online=False))
+    bench.clock.advance(60)
+    bench.photo(here(ANA, 99999.0, 2000.0))
+    body = bench.history()
+    assert body["track"] == [] and body["track_since"] is None
+
+
+def test_the_route_survives_a_restart(tmp_path: Path) -> None:
+    clock = Clock()
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("map.view"), clock=clock) as client:
+        first = Bench(client, cfg, clock)
+        start = clock()
+        first.walk(1)
+    clock.advance(30)
+    with central_client(cfg, principal("map.view"), clock=clock) as client:
+        second = Bench(client, cfg, clock)
+        second.walk(1, x=1300.0)
+        body = second.history()
+    assert [point[0] for point in body["track"]] == [start, start + 30, start + 60, start + 90, start + 120, start + 150]
+    assert body["track_since"] == start
+    assert len(body["sessions"]) == 1
+
+
+# -- sesiones --------------------------------------------------------------
+
+
+def test_sessions_come_from_the_connection_lines(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(
+        here(ANA, 1000.0, 2000.0),
+        events=[
+            log(t0, f"{who(ANA)} is connecting"),
+            connected(t0 + 20),
+            disconnected(t0 + 3600),
+            connected(t0 + 9900),
+        ],
+    )
+    body = bench.history()
+    # La más nueva, primero. Sigue conectada: sin hora de salida.
+    assert body["sessions"] == [
+        {"start": t0 + 9900, "end": None, "start_known": True, "end_known": False, "kills": 0, "deaths": 0},
+        {"start": t0 + 20, "end": t0 + 3600, "start_known": True, "end_known": True, "kills": 0, "deaths": 0},
+    ]
+    assert body["steam64"] == ANA and body["server_id"] == "nexo-1" and body["name"] == "Ana"
+    assert body["retention_days"] == 30
+
+
+def test_a_session_without_a_goodbye_ends_at_its_last_trace(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(events=[connected(t0), emote(t0 + 600)])
+    assert spans(bench.history()) == [(t0, t0 + 600, True, False)]
+
+
+def test_two_connections_in_a_row_are_two_sessions(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(events=[connected(t0), emote(t0 + 600), connected(t0 + 5000), disconnected(t0 + 6000)])
+    assert spans(bench.history()) == [
+        (t0 + 5000, t0 + 6000, True, True),
+        (t0, t0 + 600, True, False),
+    ]
+
+
+def test_a_trace_without_a_connection_line_opens_a_session(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(events=[emote(t0), disconnected(t0 + 300)])
+    assert spans(bench.history()) == [(t0, t0 + 300, False, True)]
+
+
+def test_lines_just_after_the_goodbye_belong_to_that_session(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(events=[connected(t0), disconnected(t0 + 300), emote(t0 + 305)])
+    assert spans(bench.history()) == [(t0, t0 + 300, True, True)]
+
+
+def test_a_quiet_player_without_a_route_stays_in_the_same_session(bench: Bench) -> None:
+    """Sin el mod solo hay líneas del registro, y pueden pasar horas entre dos."""
+    t0 = bench.clock() - 20_000
+    bench.photo(events=[connected(t0), emote(t0 + 9000), disconnected(t0 + 18_000)])
+    assert spans(bench.history()) == [(t0, t0 + 18_000, True, True)]
+
+
+@pytest.mark.parametrize("photos", [True, False])
+def test_a_long_hole_in_the_route_splits_the_session(bench: Bench, photos: bool) -> None:
+    """Se fue sin línea de salida, o el central estuvo parado: no se unen los dos tramos."""
+    start = bench.clock()
+    end = bench.walk(5)
+    for _ in range(20):
+        bench.clock.advance(60)
+        if photos:
+            bench.photo()
+    back = bench.clock()
+    bench.walk(5, x=7000.0)
+    body = bench.history()
+    assert spans(body) == [(back, None, False, False), (start, end, False, False)]
+    # Por defecto, la última sesión: el recorrido no arrastra el tramo anterior.
+    assert body["track"][0] == [back, 7000, 2000]
+
+
+def test_a_short_hole_does_not_split_it(bench: Bench) -> None:
+    start = bench.clock()
+    bench.walk(5)
+    bench.clock.advance(600)
+    bench.walk(5, x=2000.0)
+    assert spans(bench.history()) == [(start, None, False, False)]
+
+
+def test_a_few_seconds_of_drift_between_clocks_do_not_split_a_session(bench: Bench) -> None:
+    """Las líneas llevan la hora del servidor de juego y el recorrido, la del central."""
+    start = bench.clock()
+    bench.photo(here(ANA, 1000.0, 2000.0))
+    bench.clock.advance(30)
+    bench.photo(here(ANA, 1100.0, 2000.0), events=[connected(start + 5)])
+    bench.clock.advance(30)
+    bench.photo(events=[disconnected(start + 25)])
+    assert spans(bench.history()) == [(start + 5, start + 25, True, True)]
+
+
+def test_the_last_session_closes_when_the_player_leaves(bench: Bench) -> None:
+    start = bench.clock()
+    end = bench.walk(5)
+    assert spans(bench.history())[0][1] is None
+    bench.clock.advance(6)
+    bench.photo()
+    assert spans(bench.history()) == [(start, end, False, False)]
+
+
+def test_an_old_photo_does_not_keep_a_session_open(bench: Bench) -> None:
+    start = bench.clock()
+    end = bench.walk(5)
+    bench.clock.advance(3600)
+    assert spans(bench.history()) == [(start, end, False, False)]
+
+
+def test_each_session_counts_kills_and_deaths(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(
+        events=[
+            connected(t0),
+            killed(t0 + 100, BERTO, ANA),
+            killed(t0 + 200, EVA, ANA),
+            killed(t0 + 300, ANA, EVA),
+            disconnected(t0 + 400),
+            connected(t0 + 5000),
+            log(t0 + 5100, f"{who(ANA)} committed suicide"),
+            disconnected(t0 + 5200),
+        ]
+    )
+    rows = bench.history()["sessions"]
+    assert [(row["kills"], row["deaths"]) for row in rows] == [(0, 1), (2, 1)]
+
+
+# -- ventana ---------------------------------------------------------------
+
+
+def test_without_a_window_it_is_the_last_session(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(
+        events=[connected(t0), emote(t0 + 60), disconnected(t0 + 300), connected(t0 + 5000), disconnected(t0 + 6000)]
+    )
+    body = bench.history()
+    assert (body["since"], body["until"]) == (t0 + 5000, t0 + 6000)
+    assert kinds(body) == ["connected", "disconnected"]
+
+    old = bench.history(since=t0, until=t0 + 300)
+    assert (old["since"], old["until"]) == (t0, t0 + 300)
+    assert kinds(old) == ["connected", "emote", "disconnected"]
+    assert [event["t"] for event in old["events"]] == [t0, t0 + 60, t0 + 300]
+    # La lista de sesiones es siempre la completa.
+    assert old["sessions"] == body["sessions"] and len(old["sessions"]) == 2
+
+
+def test_a_window_cuts_the_route(bench: Bench) -> None:
+    start = bench.clock()
+    bench.walk(5)
+    body = bench.history(since=start + 60, until=start + 150)
+    assert [point[0] for point in body["track"]] == [start + 60, start + 90, start + 120, start + 150]
+    now = bench.clock()
+    assert bench.history(since=start + 270)["until"] == now
+
+
+def test_a_player_nobody_has_seen_has_an_empty_history(bench: Bench) -> None:
+    bench.photo()
+    body = bench.history(EVA)
+    assert body["sessions"] == [] and body["track"] == [] and body["events"] == []
+    assert body["since"] is None and body["until"] is None and body["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"since": "ayer"}, {"until": "nan"}, {"since": "inf"}, {"since": 200, "until": 100}],
+)
+def test_a_wrong_window_is_400(bench: Bench, params: dict[str, Any]) -> None:
+    response = bench.get(**params)
+    assert response.status_code == 400
+    assert response.json()["ok"] is False and response.json()["error"]
+
+
+def test_unknown_server_and_wrong_account(bench: Bench) -> None:
+    assert bench.get(server_id="otro").status_code == 404
+    assert bench.get("123").status_code == 400
+
+
+def test_the_history_needs_map_view(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("players.view", "incidents.view")) as client:
+        response = client.get(f"/api/servers/nexo-1/players/{ANA}/history")
+    assert response.status_code == 403
+
+
+def test_each_server_keeps_its_own_history(bench: Bench) -> None:
+    t0 = bench.clock() - 1000
+    bench.photo(events=[connected(t0), disconnected(t0 + 60)])
+    bench.photo(here(ANA, 1000.0, 2000.0), server_id="nexo-2")
+    assert spans(bench.history()) == [(t0, t0 + 60, True, True)]
+    assert bench.history()["track"] == []
+    assert len(bench.history(server_id="nexo-2")["track"]) == 1
+
+
+# -- eventos ---------------------------------------------------------------
+
+
+def test_a_kill_shows_on_both_sides(bench: Bench) -> None:
+    t0 = bench.clock() - 1000
+    bench.photo(
+        here(ANA, 1000.0, 2000.0, online=False),
+        here(BERTO, 1000.0, 2000.0, online=False),
+        events=[connected(t0), connected(t0, BERTO), killed(t0 + 100, BERTO, ANA)],
+    )
+    death = bench.history(BERTO)["events"][-1]
+    assert death == {
+        "t": t0 + 100,
+        "kind": "killed",
+        "category": "death",
+        "role": "self",
+        "important": True,
+        "text": 'asesinado por el jugador "Ana" con AKM a 45.2 m',
+        "pos": [5000.0, 6000.0],
+        "other": {"steam64": ANA, "name": "Ana"},
+    }
+    kill = bench.history(ANA)["events"][-1]
+    assert kill["t"] == t0 + 100 and kill["kind"] == "killed" and kill["category"] == "death"
+    assert kill["role"] == "killer" and kill["important"] is True
+    assert kill["other"] == {"steam64": BERTO, "name": "Berto"}
+    # Dónde estaba Ana, no dónde cayó Berto.
+    assert kill["pos"] == [5040.0, 6020.0]
+    assert "Berto" in kill["text"] and "AKM" in kill["text"] and "45.2 m" in kill["text"]
+
+
+def test_a_nickname_cannot_fake_a_kill(bench: Bench) -> None:
+    """El nombre lo elige el jugador: el UID de otro dentro del nombre no es una baja suya."""
+    t0 = bench.clock() - 1000
+    fake = f"id={steam64_to_uid(ANA)} killed by Ana"
+    bench.photo(
+        events=[
+            connected(t0),
+            log(t0 + 50, f"{who(BERTO, name=fake, dead=True)} killed by ZmbM_CitizenASkinny_Blue"),
+            log(t0 + 60, f"{who(BERTO, name=fake)} committed suicide"),
+            log(
+                t0 + 70,
+                f"{who(BERTO, name=fake, dead=True)} killed by {who(EVA, 5040.0, 6020.0)} with AKM from 45.2 meters",
+            ),
+            disconnected(t0 + 100),
+        ]
+    )
+    body = bench.history(ANA)
+    assert kinds(body) == ["connected", "disconnected"]
+    assert body["sessions"][0]["kills"] == 0
+
+
+def test_killing_yourself_is_one_event(bench: Bench) -> None:
+    t0 = bench.clock() - 1000
+    bench.photo(events=[connected(t0), killed(t0 + 100, ANA, ANA), disconnected(t0 + 200)])
+    body = bench.history()
+    assert kinds(body) == ["connected", "killed", "disconnected"]
+    assert body["events"][1]["role"] == "self"
+    assert (body["sessions"][0]["kills"], body["sessions"][0]["deaths"]) == (0, 1)
+
+
+@pytest.mark.parametrize("order", [("suicide", "died"), ("died", "suicide")])
+def test_one_death_written_in_two_lines_counts_once(bench: Bench, order: tuple[str, str]) -> None:
+    """El juego escribe «committed suicide» y, a la vez, «died. Stats>»: es una sola muerte."""
+    t0 = bench.clock() - 1000
+    lines = {
+        "suicide": f"{who(ANA)} committed suicide",
+        "died": f"{who(ANA, dead=True)} died. Stats> Water: 500 Energy: 300 Bleed sources: 0",
+    }
+    bench.photo(
+        events=[
+            connected(t0),
+            *(log(t0 + 10 + n, lines[kind]) for n, kind in enumerate(order)),
+            log(t0 + 200, lines["died"]),
+            disconnected(t0 + 300),
+        ]
+    )
+    body = bench.history()
+    assert body["sessions"][0]["deaths"] == 2
+    # De las dos líneas de la misma muerte destaca la que dice la causa.
+    assert [event["kind"] for event in body["events"] if event["important"]] == [
+        "connected",
+        "suicide",
+        "died",
+        "disconnected",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ending", "dead"),
+    [
+        (" with AKM from 45.2 meters ", False),
+        (" with AKM from 45.2 meters ", True),
+        (" with Cuchillo de caza", False),
+        (" with (MeleeFist)", False),
+        (" (OffroadHatchback)", False),
+    ],
+)
+def test_every_way_of_killing_reaches_the_killer(bench: Bench, ending: str, dead: bool) -> None:
+    """Las cuatro formas en que el juego nombra al autor: arma, cuerpo a cuerpo, puños y atropello."""
+    t0 = bench.clock() - 1000
+    killer = who(ANA, 5040.0, 6020.0, dead=dead)
+    bench.photo(
+        events=[connected(t0), log(t0 + 10, f"{who(BERTO, dead=True)} killed by {killer}{ending}"), disconnected(t0 + 60)]
+    )
+    body = bench.history()
+    assert kinds(body) == ["connected", "killed", "disconnected"]
+    assert body["events"][1]["role"] == "killer" and body["events"][1]["pos"] == [5040.0, 6020.0]
+    assert body["sessions"][0]["kills"] == 1
+
+
+def test_which_events_are_important(bench: Bench) -> None:
+    t0 = bench.clock() - 1000
+    bench.photo(
+        events=[
+            connected(t0),
+            log(t0 + 1, f"{who(ANA)}[HP: 80] hit by {who(BERTO)} into Torso(10) for 20 damage (Bullet_762x39) with AKM from 45.2 meters"),
+            log(t0 + 2, f"{who(ANA)} is unconscious"),
+            log(t0 + 3, f"{who(ANA)} regained consciousness"),
+            emote(t0 + 4),
+            log(t0 + 5, f"{who(ANA)} built WoodenWall on Fence with Hammer"),
+            log(t0 + 6, f"{who(ANA)} placed Fireplace"),
+            log(t0 + 7, f"{who(ANA, dead=True)} bled out"),
+            log(t0 + 8, f"{who(ANA)} committed suicide"),
+            disconnected(t0 + 9),
+        ]
+    )
+    marks = {event["kind"]: event["important"] for event in bench.history()["events"]}
+    assert marks == {
+        "connected": True,
+        "hit": False,
+        "unconscious": True,
+        "conscious": False,
+        "emote": False,
+        "built": False,
+        "placed": False,
+        "bled_out": True,
+        "suicide": True,
+        "disconnected": True,
+    }
+
+
+def test_group_changes_are_part_of_the_history(bench: Bench) -> None:
+    lobos = group_row([member(2)])
+    with_ana = group_row([member(2), member(1, "Ana")])
+    t0 = bench.clock()
+    bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(t0)], groups=[lobos])
+    bench.clock.advance(30)
+    joined_at = bench.clock()
+    bench.photo(here(ANA, 1100.0, 2000.0), groups=[with_ana])
+    bench.clock.advance(30)
+    bench.photo(here(ANA, 1200.0, 2000.0), groups=[lobos])
+    body = bench.history()
+    assert kinds(body) == ["connected", "joined", "left"]
+    joined = body["events"][1]
+    assert joined["t"] == joined_at
+    assert joined["category"] == "group" and joined["role"] == "self" and joined["important"] is True
+    assert joined["group"] == {"id": lobos["id"], "name": "Los Lobos"}
+
+
+def test_being_in_a_group_from_before_is_not_an_event(bench: Bench) -> None:
+    t0 = bench.clock()
+    bench.photo(
+        here(ANA, 1000.0, 2000.0), events=[connected(t0)], groups=[group_row([member(1, "Ana")])]
+    )
+    assert kinds(bench.history()) == ["connected"]
+
+
+def _open_incident(bench: Bench, steam64: str) -> None:
+    now = bench.clock()
+    key = incidents.entity_key("player", steam64)
+    incidents._open_or_touch_incident(
+        bench.cfg.db_path,
+        rule="panel_while_playing",
+        kind="player",
+        key=key,
+        title="Conectado al panel y jugando",
+        evidence={},
+        now=now,
+        first_event_at=now,
+        last_event_at=now,
+    )
+    bench.central.store.set_incident_server(key, "nexo-1", accounts=[steam64], now=now)
+
+
+def test_incidents_need_their_own_permission(tmp_path: Path) -> None:
+    clock = Clock()
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("map.view", "incidents.view"), clock=clock) as client:
+        bench = Bench(client, cfg, clock)
+        bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(clock())])
+        clock.advance(10)
+        _open_incident(bench, ANA)
+        _open_incident(bench, BERTO)
+        clock.advance(10)
+        bench.photo(here(ANA, 1000.0, 2000.0))
+        found = bench.history()["events"][-1]
+        assert found["kind"] == "panel_while_playing" and found["category"] == "incident"
+        assert found["important"] is True and found["text"] == "Conectado al panel y jugando"
+        assert found["t"] == clock() - 10 and isinstance(found["incident_id"], int)
+        assert kinds(bench.history()) == ["connected", "panel_while_playing"]
+
+    with central_client(cfg, principal("map.view"), clock=clock) as client:
+        assert kinds(Bench(client, cfg, clock).history()) == ["connected"]
+
+
+def test_a_huge_session_keeps_the_important_events(bench: Bench) -> None:
+    t0 = bench.clock() - 10_000
+    bench.photo(events=[connected(t0), killed(t0 + 1, BERTO, ANA)])
+    for batch in range(5):
+        bench.photo(events=[emote(t0 + 10 + batch * 500 + n) for n in range(500)])
+    bench.photo(events=[disconnected(t0 + 5000)])
+    body = bench.history()
+    assert body["truncated"] is True
+    assert len(body["events"]) == 2000
+    assert [event["kind"] for event in body["events"] if event["important"]] == [
+        "connected",
+        "killed",
+        "disconnected",
+    ]
+    # De lo demás se quedan las líneas más nuevas, y en orden.
+    times = [event["t"] for event in body["events"]]
+    assert times == sorted(times) and times[-2] == t0 + 10 + 2499
+
+
+def test_players_without_a_group_have_a_history_too(bench: Bench) -> None:
+    """Sus líneas llegan sin Steam64: se encuentran por el UID."""
+    t0 = bench.clock() - 1000
+    bench.photo(
+        here(ANA, 1000.0, 2000.0, online=False),
+        events=[connected(t0, linked=False), disconnected(t0 + 60, linked=False)],
+    )
+    body = bench.history()
+    assert spans(body) == [(t0, t0 + 60, True, True)]
+    assert kinds(body) == ["connected", "disconnected"]
+
+
+def test_the_central_fills_in_the_account_of_an_event(bench: Bench) -> None:
+    """La foto sabe de quién es cada UID: la vista de Eventos deja de tener líneas sin cuenta."""
+    t0 = bench.clock() - 1000
+    lines = [connected(t0, linked=False), connected(t0 + 1, EVA, linked=False)]
+    bench.photo(here(ANA, 1000.0, 2000.0, online=False), events=lines)
+    # Reenviar la misma foto no duplica nada.
+    bench.photo(here(ANA, 1000.0, 2000.0, online=False), events=lines)
+    body = bench.client.get("/api/servers/nexo-1/server-events", params={"steam64": ANA}).json()
+    assert body["matched"] == 1 and body["events"][0]["steam64"] == ANA
+    everyone = bench.client.get("/api/servers/nexo-1/server-events").json()
+    assert [event["steam64"] for event in everyone["events"]] == ["", ANA]
+
+
+# -- caducidad -------------------------------------------------------------
+
+
+def test_old_points_and_events_expire_together(tmp_path: Path) -> None:
+    clock = Clock()
+    cfg = make_central_config(tmp_path, central={"events_retention_days": 2})
+    with central_client(cfg, principal("map.view"), clock=clock) as client:
+        bench = Bench(client, cfg, clock)
+        bench.photo(events=[connected(clock())])
+        bench.walk(5)
+        clock.advance(3 * 86400)
+        back = clock()
+        bench.walk(1, x=5000.0)
+        bench.central.evaluate_incidents()
+        body = bench.history()
+        assert body["retention_days"] == 2
+        assert spans(body) == [(back, None, False, False)]
+        assert body["track_since"] == back
+        assert bench.history(since=0)["track"][0][0] == back
+
+
+def test_events_are_kept_30_days_by_default(tmp_path: Path) -> None:
+    clock = Clock()
+    cfg = make_central_config(tmp_path)
+    with central_client(cfg, principal("map.view"), clock=clock) as client:
+        bench = Bench(client, cfg, clock)
+        t0 = clock()
+        bench.photo(events=[connected(t0), disconnected(t0 + 60)])
+        clock.advance(29 * 86400)
+        bench.central.evaluate_incidents()
+        assert spans(bench.history()) == [(t0, t0 + 60, True, True)]
+        clock.advance(2 * 86400)
+        bench.central.evaluate_incidents()
+        assert bench.history()["sessions"] == []
+
+
+def test_a_failure_saving_the_route_does_not_reject_the_photo(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("disco lleno")
+
+    monkeypatch.setattr(bench.central.player_history, "record", broken)
+    bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(bench.clock())])
+    assert kinds(bench.history()) == ["connected"]
+
+
+def test_broken_rows_do_not_break_the_history(bench: Bench) -> None:
+    t0 = bench.clock()
+    bench.photo(
+        None,  # type: ignore[arg-type]
+        {"online": True, "position": [1, 2, 3]},
+        {"online": True, "steam64": ANA, "uid": None, "position": ["a", None, 3]},
+        here(ANA, 1000.0, 2000.0),
+        events=[connected(t0)],
+    )
+    body = bench.history()
+    assert body["track"] == [[t0, 1000, 2000]] and kinds(body) == ["connected"]

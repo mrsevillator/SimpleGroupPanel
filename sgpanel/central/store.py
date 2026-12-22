@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS server_events (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_server_events_cursor
     ON server_events(server_id, cursor);
 CREATE INDEX IF NOT EXISTS idx_server_events_at ON server_events(server_id, at);
+-- Historia de un jugador: sus eventos por UID y las muertes, que llevan al autor en `raw`.
+CREATE INDEX IF NOT EXISTS idx_server_events_uid
+    ON server_events(
+        server_id,
+        json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.uid'),
+        at
+    );
+CREATE INDEX IF NOT EXISTS idx_server_events_deaths
+    ON server_events(server_id, at) WHERE category = 'death';
 
 CREATE TABLE IF NOT EXISTS agent_incidents (
     server_id   TEXT NOT NULL,
@@ -280,6 +289,14 @@ class Store:
                 previous_cursor = None if previous is None else previous["events_cursor"]
 
                 stored: str | None = None
+                # El agente no conoce la cuenta de quien no tiene grupo; la foto, sí.
+                accounts_by_uid: dict[str, str] = {}
+                for player in state.get("players") or []:
+                    if not isinstance(player, dict):
+                        continue
+                    player_uid, player_steam = player.get("uid"), player.get("steam64")
+                    if isinstance(player_uid, str) and player_uid and isinstance(player_steam, str) and player_steam:
+                        accounts_by_uid.setdefault(player_uid, player_steam)
                 for item in items:
                     if not isinstance(item, dict):
                         continue
@@ -287,6 +304,10 @@ class Store:
                     stored = cursor
                     at = item.get("t")
                     at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else now
+                    if not item.get("steam64"):
+                        event_uid = item.get("uid")
+                        if isinstance(event_uid, str) and event_uid in accounts_by_uid:
+                            item = {**item, "steam64": accounts_by_uid[event_uid]}
                     item = _with_disconnection(item)
                     category = str(item.get("category") or "")
                     conn.execute(

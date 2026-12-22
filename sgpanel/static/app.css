@@ -2223,7 +2223,7 @@ main:has(#tab-chat:not([hidden])), #tab-chat, .chat-panel {
   .console :is(input:not([type=radio], [type=checkbox]), textarea, select, [contenteditable=true]) {
     font-size: 16px !important; max-width: 100%;
   }
-  .console a[href]:not(.skip) { display: inline-flex; align-items: center; min-width: 40px; min-height: 40px; max-width: 100%; }
+  .console a[href]:not(.skip, .brand) { display: inline-flex; align-items: center; min-width: 40px; min-height: 40px; max-width: 100%; }
   .console :is(td, p, .event-summary, .chat-row, .task-comment) :is(.row-link, a[href]) {
     min-width: 24px; min-height: 24px; vertical-align: middle;
   }

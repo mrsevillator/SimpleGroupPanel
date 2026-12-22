@@ -888,13 +888,17 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 #player-menu { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 12px; }
 #menu-name { width: 100%; font-size: 15px; overflow-wrap: anywhere; max-height: 4.35em; overflow-y: auto; }
 #player-menu .button { flex: 1 1 auto; min-height: 40px; }
-.in-history :is(.server-events, .layers, #event-context, #map-help) { display: none; }
+.in-history :is(.server-events, .layers, #event-context, #map-help, #map-status) { display: none; }
 .in-history #map-stage { height: clamp(370px, 100dvh - 370px, 900px); }
 #history-route, #history-active, #history-marks, #history-cursor { position: absolute; top: 0; left: 0; pointer-events: none; }
 #history-marks { width: 100%; height: 100%; }
 #history-cursor {
   width: 16px; height: 16px; margin: -8px; border-radius: 50%; z-index: 2;
   background: #1677ed; border: 3px solid white; box-shadow: 0 0 0 2px #122639, 0 0 0 7px #4498ff4d;
+}
+#history-cursor.is-gap {
+  width: 22px; height: 22px; margin: -11px; border: 3px dashed #ffcb6b;
+  background: #10192388; box-shadow: 0 0 0 2px #101923, inset 0 0 0 2px #101923;
 }
 .history-mark {
   display: grid; place-items: center; position: absolute; pointer-events: auto;
@@ -906,19 +910,16 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 }
 .history-mark:is(:focus-visible, :hover, [aria-current]) { z-index: 1; }
 .history-mark:is(:focus-visible, :hover, [aria-current]) .icon { box-shadow: 0 0 0 2px currentColor, 0 0 0 5px var(--surface); }
-.history-mark:is(.mark-above, [aria-current]) { --offset: -27px; }
-.history-mark.mark-below { --offset: 27px; }
-.history-mark:is(.mark-above, .mark-below, [aria-current]) .icon { transform: translateY(var(--offset)); }
-.history-mark:is(.mark-above, .mark-below)::before {
-  content: ""; position: absolute; width: 2px; height: 14px; background: var(--symbol, var(--text));
-  transform: translateY(calc(var(--offset) / 4)); box-shadow: 0 0 1px var(--bg);
-}
-.history-mark:is(.mark-above, .mark-below)::after {
-  content: ""; position: absolute; inset: 0; transform: translateY(var(--offset));
+.history-mark:is(.mark-above, [aria-current], [data-cluster]) { --offset: -27px; }
+.history-mark .icon, .history-mark::after { transform: translateY(var(--offset, 0px)); }
+.history-mark:is(.mark-above, [aria-current], [data-cluster])::before {
+  content: ""; position: absolute; inset: var(--offset) 0 50%;
+  background: linear-gradient(var(--symbol, var(--text)), var(--symbol, var(--text))) center bottom / 2px 14px no-repeat;
 }
 .history-mark[data-cluster]::after {
-  content: attr(data-cluster); position: absolute; right: -1px; top: 0; font: bold 12px/16px var(--mono);
+  content: attr(data-cluster); position: absolute; left: 26px; top: -1px; font: bold 12px/16px var(--mono);
   min-width: 16px; padding-inline: 2px; background: var(--text); color: var(--bg); border-radius: 9px;
+  box-shadow: 0 0 0 1px var(--surface);
 }
 .symbol-login { --symbol: var(--green); }
 .symbol-kill, .symbol-death { --symbol: var(--danger); }
@@ -945,11 +946,12 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 #map-history :is([data-session], .history-event):hover { background: var(--raised); }
 #map-history :is([data-session], .history-event)[aria-current] { background: var(--blue-bg); box-shadow: inset 3px 0 var(--blue); }
 #map-history button:focus-visible { outline-offset: -3px; }
-#history-filters, #history-filters label, #history-key, #history-selection { display: flex; align-items: center; gap: 6px; }
+#history-filters, #history-key, #history-selection { display: flex; align-items: center; gap: 6px; }
 #history-filters { border-block: 1px solid var(--line); padding: 6px 12px; justify-content: space-between; flex-wrap: wrap; }
-#history-filters label { cursor: pointer; font-size: 12px; min-height: 32px; }
+#history-filter { cursor: pointer; min-height: 32px; width: auto; padding: 4px 8px; background: var(--raised); border: 1px solid var(--edge); }
 #history-events { flex: 1 1 0; min-height: 0; margin: 0; padding: 0; list-style: none; }
 #history-events li { border-bottom: 1px solid var(--soft-line); }
+#history-events li:nth-child(n+16) { content-visibility: auto; contain-intrinsic-height: auto 72px; }
 #history-events .button { margin: 8px 12px; }
 .history-event { display: grid; gap: 3px 10px; grid-template-columns: auto minmax(0, 1fr); font-size: 13px; border: 0; }
 .history-event .icon { grid-row: span 2; color: var(--symbol, var(--muted)); margin-top: 2px; }
@@ -957,24 +959,28 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 .history-links { margin: -3px 14px 8px 40px; }
 .history-links .row-link { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
 #history-clock { border-top: 1px solid var(--line); padding: 10px 15px 0; background: var(--inset); }
-.history-readout { display: flex; justify-content: space-between; gap: 4px; font: 12px/1.5 var(--mono); flex-wrap: wrap; }
-#history-position { color: var(--muted); }
+.history-readout { display: grid; align-items: center; grid-template-columns: auto auto 1fr auto; gap: 0 10px; font: 12px/1.5 var(--mono); }
+#history-prev .icon { transform: rotate(180deg); }
+.history-readout .icon-button:disabled { opacity: .45; }
+#history-position { color: var(--muted); text-align: right; }
 .history-slider { position: relative; }
 #history-time { display: block; width: 100%; height: 44px; margin: 0; padding: 0; accent-color: var(--blue); cursor: ew-resize; }
 #history-ticks { position: absolute; left: 8px; top: 5px; width: calc(100% - 16px); height: 10px; pointer-events: none; }
 #history-selection { padding: 0 0 10px; color: var(--blue); overflow-wrap: anywhere; }
 #history-selection span { max-height: 4.35em; overflow-y: auto; }
+#history-copy { margin-left: auto; flex: none; }
 #history-key { flex-wrap: wrap; gap: 6px 14px; padding: 8px 14px; }
 #history-key span { color: var(--text); }
 
 @media (max-width: 850px) {
   .in-history .map-layout { position: relative; padding-top: 56px; gap: 8px; }
   .in-history > .view-title, .in-history .map-card > .card-bar { display: none; }
-  .in-history #map-stage { height: 60dvh; }
-  .in-history #map-stage, .in-history .zoom-tools { grid-area: 1 / 1; }
-  .in-history .map-actions { grid-area: 1 / 1; place-self: end start; margin: 12px; padding: 0; border: 0; z-index: 1; }
+  .in-history #map-stage { height: 60dvh; grid-area: 1 / 1; }
+  .in-history .map-toolbar { display: flex; justify-content: space-between; gap: 4px; padding: 6px 10px; }
+  .in-history .zoom-tools { margin: 0; box-shadow: none; }
+  .in-history .map-actions { padding: 0; border: 0; }
   .in-history #map-coords { display: none; }
-  .in-history #fit-map { min-height: 46px; background: var(--surface); }
+  .in-history #fit-map { min-height: 46px; padding-inline: 7px; background: var(--surface); }
   #map-history > .card-bar { position: absolute; inset: 0 0 auto; padding: 4px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
   #history-sessions { display: flex; overflow-x: auto; scroll-snap-type: x proximity; }
   #history-sessions button { width: auto; min-width: 94px; flex: none; border-right: 1px solid var(--line); scroll-snap-align: start; padding: 8px 10px; }
@@ -982,9 +988,21 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
   #history-sessions [data-session=all] .icon { display: none; }
   #history-events { flex: none; max-height: 60dvh; }
   #history-filters { padding-block: 3px; }
-  #history-filters label { min-height: 40px; }
+  #history-filter { min-height: 40px; }
   #history-key { padding-block: 6px; }
   #history-clock { padding: 6px 10px 0; }
+  .history-readout { grid-template-columns: 40px 1fr 40px; gap: 0 4px; text-align: center; }
+  #history-prev { grid-area: 1 / 1 / 3; }
+  #history-next { grid-area: 1 / 3 / 3; }
+  #history-position { text-align: center; white-space: pre-line; }
+}
+@media (max-width: 850px) and (max-height: 720px) {
+  .in-history #map-stage { height: max(110px, 100dvh - var(--bar) - var(--foot) - 176px); }
+}
+@media (min-width: 560px) and (max-width: 850px) and (max-height: 500px) {
+  .in-history #map-stage { height: max(110px, 100dvh - var(--bar) - var(--foot) - 120px); }
+  #history-clock { display: grid; grid-template-columns: 300px 1fr; gap: 0 12px; align-items: center; padding-block: 3px; }
+  #history-selection { grid-column: 1 / -1; }
 }
 
 /* Incidencias */

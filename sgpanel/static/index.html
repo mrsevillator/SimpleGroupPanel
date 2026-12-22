@@ -325,7 +325,12 @@
             <div id="map-tip" class="map-tip" role="tooltip" hidden></div>
           </div>
           <div id="history-clock" hidden>
-            <div class="history-readout"><output id="history-moment" for="history-time"></output><span id="history-position"></span></div>
+            <div class="history-readout">
+              <button type="button" class="icon-button" id="history-prev" aria-label="Evento anterior" title="Evento anterior" disabled><span data-icon="arrow"></span></button>
+              <output id="history-moment" for="history-time"></output>
+              <span id="history-position"></span>
+              <button type="button" class="icon-button" id="history-next" aria-label="Evento siguiente" title="Evento siguiente" disabled><span data-icon="arrow"></span></button>
+            </div>
             <div class="history-slider">
               <canvas id="history-ticks" aria-hidden="true"></canvas>
               <input id="history-time" type="range" step="any" aria-label="Hora del recorrido">
@@ -349,18 +354,22 @@
             </div>
           </div>
           <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el teclado, usa las flechas, + y −. Inicio encuadra el mundo.</p>
-          <p id="history-key" class="card-note" hidden><span>○ Inicio</span><span>⚑ Final</span>Recorrido aproximado · Muestras cada 30 s</p>
+          <p id="history-key" class="card-note" hidden><span>○ Inicio</span><span>⚑ Final</span><span>≈ hora aproximada</span>Recorrido aproximado · Muestras cada 30 s</p>
         </article>
-        <aside id="map-history" class="card" aria-labelledby="history-name" hidden>
+        <aside id="map-history" class="card" aria-labelledby="history-title" hidden>
           <div class="card-bar">
-            <h2><span data-icon="clock"></span>Historia de <span id="history-name"></span></h2>
+            <h2 id="history-title"><span data-icon="clock"></span>Historia de <span id="history-name"></span></h2>
             <button type="button" class="button" id="history-exit"><span data-icon="close"></span>Salir</button>
           </div>
           <div id="history-status" role="status" hidden></div>
           <div id="history-sessions" role="group" aria-label="Sesiones"></div>
           <div id="history-filters" hidden>
             <h3>Eventos <span id="history-count" class="count"></span></h3>
-            <label><input id="history-important" type="checkbox" checked> Solo importantes</label>
+            <select id="history-filter" aria-label="Filtrar eventos">
+              <option value="important">Importantes</option>
+              <option value="combat">Combate</option>
+              <option value="all">Todos</option>
+            </select>
           </div>
           <ol id="history-events" aria-label="Eventos en orden cronológico"></ol>
         </aside>

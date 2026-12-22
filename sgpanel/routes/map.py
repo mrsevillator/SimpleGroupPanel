@@ -1,6 +1,6 @@
-"""Mapa global: datos y PNG (V1.6, SPEC §2).
+"""Mapa global: datos, PNG y capas de botín (V1.6, SPEC §2).
 
-Política por ruta (SPEC-V3 §7): `map.view` en las dos. El mapa propio de la ficha
+Política por ruta (SPEC-V3 §7): `map.view` en todas. El mapa propio de la ficha
 no pasa por aquí (§8).
 """
 
@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from ..deps import Principal, get_config, get_panel, require_perm
+from ..loottiers import LootTiers
 from ..sources import groups as groups_source
 from ..sources import heartbeat, mapdata
 
@@ -37,6 +38,7 @@ async def api_map(request: Request, principal: Principal = Depends(require_perm(
     doc["players"] = mapdata.merge_players(
         doc, state, now=float(moment), received_at=float(moment), fresh=True
     )
+    doc["loot_tiers"] = cfg.map.loot_tiers.public() if cfg.map.loot_tiers else None
     return JSONResponse(doc)
 
 
@@ -56,3 +58,21 @@ async def api_map_image(request: Request, principal: Principal = Depends(require
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
     )
+
+
+def loot_tier_image(catalog: LootTiers | None, tier_id: str) -> Response:
+    path = catalog.image(tier_id) if catalog else None
+    if path is None:
+        raise HTTPException(404, "no hay una capa de botín con ese id")
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        raise HTTPException(404, "no se puede leer la capa de botín") from exc
+    return Response(content, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/api/map/loot-tiers/{tier_id}")
+def api_map_loot_tier(
+    tier_id: str, request: Request, principal: Principal = Depends(require_perm("map.view"))
+) -> Response:
+    return loot_tier_image(get_config(request).map.loot_tiers, tier_id)

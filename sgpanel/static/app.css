@@ -921,6 +921,11 @@ fieldset:not(.theme-switch) { padding: 0; border: 0; min-width: 0; }
 .tier-layers { display: contents; }
 .tier-layers .layer { color: var(--muted); }
 .tier-layers .icon { width: 14px; height: 14px; }
+.layers #loot-tier-controls { padding-top: 0; }
+#loot-tier-controls legend { padding: 0; font-size: 13px; font-weight: 600; }
+#loot-tier-controls .tier-select-all { font-weight: 600; }
+#loot-tier-layers { display: contents; }
+.loot-tier-swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--edge); }
 .layers .card-note { padding: var(--s3) var(--s4); }
 
 /* La ficha compacta deja el terreno accesible para cerrar o cambiar de jugador. */

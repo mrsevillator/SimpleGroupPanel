@@ -13,6 +13,8 @@ Reglas (contrato, § Config):
 - `[[servers]] map` es opcional (el nombre del mapa es informativo);
 - la tabla opcional `[central.maps]` asocia el nombre de mapa de un servidor con
   la imagen que sirve `GET /api/servers/{id}/map/image`.
+- la tabla opcional `[central.loot_tiers]` asocia cada mapa con su catálogo de
+  capas de botín; `[[servers]] loot_tiers` lo cambia para un solo servidor.
 """
 
 from __future__ import annotations
@@ -24,7 +26,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from ..config import Config, ConfigError
+from ..config import Config, ConfigError, load_loot_tiers
+from ..loottiers import LootTiers
 from ..sources.mapdata import IMAGE_TYPES
 
 #: sha256 en hex minúsculas (el formato en que el central guarda el token).
@@ -95,6 +98,7 @@ class ServerSpec:
     #: `[[servers]] cftools_server_api_id` (BRIEF v2.1): UUID opcional de CFTools.
     #: Vacío = ese servidor no tiene nada de CFTools y sus rutas dan `configured: false`.
     cftools_server_api_id: str = ""
+    loot_tiers: LootTiers | None = None
 
     def public(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "map": self.map}
@@ -215,6 +219,7 @@ class CentralSpec:
     cftools: CftoolsConfig = field(default_factory=CftoolsConfig)
     chatty: ChattyConfig = field(default_factory=ChattyConfig)
     icons: IconsConfig = field(default_factory=IconsConfig)
+    loot_tiers: Mapping[str, LootTiers] = field(default_factory=dict)
 
     def server(self, server_id: str) -> ServerSpec | None:
         """El servidor con ese id, o None."""
@@ -246,6 +251,10 @@ class CentralSpec:
         if media_type is None or not path.is_file():
             return None
         return path, media_type
+
+    def map_loot_tiers(self, server: ServerSpec) -> LootTiers | None:
+        """Las capas propias del servidor o, si no tiene, las de su mapa."""
+        return server.loot_tiers or self.loot_tiers.get(server.map.casefold())
 
 
 # -- helpers de parseo -------------------------------------------------------
@@ -338,7 +347,7 @@ def _banlist_id(value: Any, where: str) -> str:
     )
 
 
-def _parse_servers(raw: Any) -> tuple[ServerSpec, ...]:
+def _parse_servers(raw: Any, base: Path) -> tuple[ServerSpec, ...]:
     servers: list[ServerSpec] = []
     seen: set[str] = set()
     #: `cftools_server_api_id -> servers[i]`: dos servidores con el mismo UUID
@@ -377,6 +386,7 @@ def _parse_servers(raw: Any) -> tuple[ServerSpec, ...]:
                 name=name,
                 map=map_name,
                 cftools_server_api_id=cftools_id,
+                loot_tiers=load_loot_tiers(item.get("loot_tiers"), f"{where}.loot_tiers", base),
             )
         )
     if not servers:
@@ -810,13 +820,27 @@ def _parse_maps(raw: Any, base: Path) -> dict[str, Path]:
     return maps
 
 
+def _parse_loot_tiers(raw: Any, base: Path) -> dict[str, LootTiers]:
+    result: dict[str, LootTiers] = {}
+    for name, value in _table(raw, "[central.loot_tiers]").items():
+        key = name.strip().casefold()
+        if not key or key in result:
+            raise ConfigError(f"central.loot_tiers: nombre de mapa vacío o repetido: {name!r}")
+        catalog = load_loot_tiers(value, f"central.loot_tiers.{name}", base)
+        if catalog is None:
+            raise ConfigError(f"central.loot_tiers.{name}: falta la ruta al catálogo")
+        result[key] = catalog
+    return result
+
+
 def load(cfg: Config) -> CentralSpec:
-    """Parsea y valida `[central]`, `[[servers]]`, `[[agents]]` y `[central.maps]`.
+    """Parsea y valida `[central]`, sus mapas y capas, `[[servers]]` y `[[agents]]`.
 
     Lanza `ConfigError` con todos los problemas encontrados (fail-closed).
     """
     raw = cfg.raw if isinstance(cfg.raw, dict) else {}
     central = _table(raw.get("central"), "[central]")
+    base = Path(cfg.path).expanduser().resolve().parent
 
     problems: list[str] = []
     agent_stale = _number(
@@ -849,7 +873,7 @@ def load(cfg: Config) -> CentralSpec:
     servers: tuple[ServerSpec, ...] = ()
     agents: tuple[AgentSpec, ...] = ()
     try:
-        servers = _parse_servers(raw.get("servers"))
+        servers = _parse_servers(raw.get("servers"), base)
     except ConfigError as exc:
         problems.extend(str(exc).splitlines())
     try:
@@ -859,10 +883,13 @@ def load(cfg: Config) -> CentralSpec:
     except ConfigError as exc:
         problems.extend(str(exc).splitlines())
 
-    base = Path(cfg.path).expanduser()
-    base = base.resolve().parent if base.is_absolute() else (Path.cwd() / base).resolve().parent
     try:
         maps = _parse_maps(central.get("maps"), base)
+    except ConfigError as exc:
+        problems.extend(str(exc).splitlines())
+
+    try:
+        loot_tiers = _parse_loot_tiers(central.get("loot_tiers"), base)
     except ConfigError as exc:
         problems.extend(str(exc).splitlines())
 
@@ -901,6 +928,7 @@ def load(cfg: Config) -> CentralSpec:
         servers=servers,
         agents=agents,
         maps=maps,
+        loot_tiers=loot_tiers,
         nexobot=nexobot,
         cftools=cftools,
         chatty=chatty,

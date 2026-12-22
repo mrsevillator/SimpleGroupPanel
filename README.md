@@ -146,6 +146,20 @@ La generación también está disponible por línea de comandos, en cualquier eq
 
 Decodifica el PBO y los PAA (DXT1/DXT3/DXT5, LZO1X y LZSS propios) con la biblioteca estándar y monta **solo las teselas** `S_<i>_<j>_lco` con el norte arriba, midiendo el solape en las costuras. Lee únicamente las cabeceras y el mipmap necesario de cada tesela (no carga los 281 MB del PBO en memoria). El PBO del servidor dedicado se detecta por sus teselas de 8×8 y se rechaza con un mensaje explícito. Los tests usan PBO/PAA sintéticos; las texturas reales no entran en el repo.
 
+### Loot Tiers
+
+Activa los niveles en **Mapa → Capas y leyenda → Loot Tiers**. El repositorio
+incluye un catálogo de ejemplo para Chernarus. Para otro mapa, importa
+el XML de su proyecto CE Tool con la carpeta `layers` al lado.
+
+```powershell
+sgpanel-server.exe map-loot-tiers --project CETool/namalsk.xml --out maps/namalsk-loot
+```
+
+Desde el código fuente, usa `python -m sgpanel` en lugar de `sgpanel-server.exe`.
+Apunta `loot_tiers` al `loot-tiers.json` generado. Los ejemplos para panel local,
+central y misiones por servidor están en [panel.example.toml](panel.example.toml).
+
 ## Huella del certificado
 
 En el primer arranque se genera el certificado autofirmado y se imprime su huella SHA-256 por consola. También queda en `<data_dir>/cert-fingerprint.txt` y se muestra en la página de login: los admins deben compararla con la que les pase el dueño antes de escribir la contraseña. Equivalente con la librería del proyecto:

@@ -191,6 +191,7 @@ def _config_summary(cfg: Config) -> dict[str, object]:
         "tls": cfg.server.tls,
         "public_url": cfg.server.public_url,
         "data_dir": str(cfg.data_dir),
+        "dayz": [str(path) for path in (cfg.dayz.server_dir, cfg.dayz.profile_dir, cfg.dayz.players_db) if path],
     }
 
 

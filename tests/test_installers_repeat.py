@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -35,9 +36,12 @@ from .installer_helpers import (
     needs_powershell,
     permissions,
     powershell,
+    program_functions,
     run_installer,
+    set_access,
     shared_functions,
     toml,
+    tree_access,
     unzipped_release,
 )
 
@@ -49,6 +53,10 @@ AGENT = "install-agent.ps1"
 PASSWORD_HASH = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdC1kZS1wcnVlYmE$aGFzaC1kZS1wcnVlYmE"
 OLD_EXE = b"el exe de la version anterior"
 TOKEN = "token-de-prueba-" + "0123456789abcdef" * 2
+#: SYSTEM y Administradores.
+ADMINS = {"S-1-5-18", "S-1-5-32-544"}
+#: Las cuentas que son cualquiera: Usuarios, Usuarios autentificados y Todos.
+ANYONE = {"S-1-5-32-545", "S-1-5-11", "S-1-1-0"}
 
 
 @pytest.fixture(scope="session")
@@ -763,6 +771,7 @@ FAKE_SCHEDULER = """
 $ErrorActionPreference = 'Stop'
 $TaskName = 'SimpleGroupPanel'
 $Tasks = $env:FAKE_TASKS | ConvertFrom-Json
+function Write-Step([string]$msg) { }
 function Write-Warn([string]$msg) { Write-Host "AVISO: $msg" }
 function Stop-Install([string]$msg) { Write-Host "ERROR: $msg"; exit 1 }
 function Get-ScheduledTask($TaskName, $TaskPath, $ErrorAction) { $Tasks | Where-Object { -not $TaskName -or $_.TaskName -eq $TaskName } }
@@ -779,10 +788,13 @@ def _fake_task(name: str, state: str = "Ready", **action: str) -> dict:
     return {"TaskName": name, "TaskPath": "\\", "State": state, "Actions": [action or RUN_BY_CMD]}
 
 
-def _with_fake_scheduler(tmp_path: Path, call: str, tasks: list[dict], process: str = "") -> tuple[int, str]:
+def _with_fake_scheduler(
+    tmp_path: Path, call: str, tasks: list[dict], process: str = "", shell: str = "powershell"
+) -> tuple[int, str]:
     script = tmp_path / "funciones.ps1"
     script.write_text(FAKE_SCHEDULER + "#" + shared_functions(PANEL) + call, encoding="utf-8-sig")
-    result = run_installer(script, env={"FAKE_TASKS": json.dumps(tasks), "FAKE_PROCESS": process})
+    env = {"FAKE_TASKS": json.dumps(tasks), "FAKE_PROCESS": process}
+    result = run_installer(script, shell=shutil.which(shell), env=env)
     return result.returncode, _output(result).strip()
 
 
@@ -877,6 +889,255 @@ def test_updating_from_powershell_7_works_too(release: Path, server: DayzServer,
     _assert_kept(config, before)
     (copy,) = _copies(config)
     assert permissions(copy) == permissions(config)
+
+
+# -- Quién puede escribir en la carpeta del programa -------------------------
+
+
+#: Los permisos de `C:\`, que heredan las carpetas nuevas. Con los de Windows 11 y Server 2025 cualquiera puede cambiar
+#: lo que hay dentro (AU). Con los segundos solo puede añadir ficheros (BU), y manda en los que añade (CO). Los últimos
+#: son los de un disco abierto a todos (WD).
+DISKS = {
+    "cambiar": "(A;OICIIO;SDGXGWGR;;;AU)(A;;LC;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+    "crear": "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;OICIIO;GA;;;CO)",
+    "todos": "(A;OICI;FA;;;WD)",
+}
+
+
+def _open_panel(tmp_path: Path, disk: str, server: DayzServer) -> tuple[Path, str]:
+    """Un panel instalado en un disco así, y el SID de quien pasa la prueba, que ahí manda para poder deshacerla."""
+    root = tmp_path / "Disco C"
+    root.mkdir()
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    set_access({root: f"D:P{DISKS[disk]}(A;OICI;FA;;;{me})"})
+    folder = root / "SGPanel"
+    _installed(folder, _local_config(server))
+    return folder, me
+
+
+def _who_writes(folder: Path, *, outside: Path | None = None) -> set[str]:
+    return set().union(*(
+        access.writers for path, access in tree_access(folder).items() if outside is None or not path.is_relative_to(outside)
+    ))
+
+
+def _protect(folder: object, *dayz: object, data: object = "", takeown: str = "cmd.exe /c exit 0", fakes: str = "") -> str:
+    """Con un `takeown` de mentira: el de verdad pide administrador y se prueba al final, en el CI."""
+    names = ", ".join(f"'{path}'" for path in dayz)
+    return (
+        f"{program_functions()}\nfunction takeown.exe {{ {takeown} }}\n{fakes}\n"
+        f"Protect-ProgramFolder '{folder}' '{data}' @({names}); 'sigue'"
+    )
+
+
+@pytest.mark.parametrize("shell", ["powershell", "pwsh"])
+@pytest.mark.parametrize("disk", DISKS)
+def test_only_administrators_can_write_in_the_folder_of_the_program(
+    server: DayzServer, tmp_path: Path, disk: str, shell: str
+):
+    if shutil.which(shell) is None:
+        pytest.skip(f"hace falta {shell}")
+    folder, me = _open_panel(tmp_path, disk, server)
+    exe, config, data = folder / "sgpanel-server.exe", folder / "panel.toml", folder / "data"
+    # Lo que ya había puede tener permisos propios, también con condiciones, o ninguno: entonces todos pueden todo.
+    leftover, scripts = folder / "sgpanel-server.exe.new", folder / "v3-deploy"
+    conditional, unlisted, mine = scripts / "condicional.ps1", scripts / "sin-lista.ps1", scripts / "de-quien-instala.ps1"
+    private = [folder / f"panel.toml.2026010{day}-000000.bak" for day in (1, 2, 3)]
+    scripts.mkdir()
+    for path in (leftover, conditional, unlisted, mine, *private):
+        path.write_bytes(b"x")
+    os.link(server.battleye_cfg, folder / "enlace-duro.cfg")
+    set_access({
+        **{path: "D:(A;;0x1301bf;;;AU)" for path in (exe, leftover, scripts)},
+        conditional: "D:(XA;;FA;;;WD;(Member_of {SID(BU)}))",
+        unlisted: "D:NO_ACCESS_CONTROL",
+        mine: f"D:(A;;FA;;;{me})",
+        # Con claves: otra cuenta las puede cambiar, pero los usuarios no las leen, o porque no están o porque se les niega.
+        private[0]: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;LS)",
+        private[1]: "D:(D;;FR;;;BU)(A;;0x1301bf;;;LS)",
+        private[2]: "D:(XD;;FR;;;BU;(Member_of {SID(BU)}))(A;;0x1301bf;;;LS)",
+        # panel.toml y data, como los deja el instalador, y con la cuenta que arranca el panel.
+        config: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;LS)",
+        data: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)(A;OICI;FA;;;{me})",
+    })
+    before = tree_access(folder)
+    assert all(before[path].writers & ANYONE for path in (folder, exe, leftover, scripts, conditional, unlisted))
+    try:
+        call = _protect(f"{folder}\\", server.dir, server.profiles, data=data)
+        assert _with_fake_scheduler(tmp_path, call, [], shell=shell) == (0, "sigue")
+        after = tree_access(folder)
+        assert _who_writes(folder, outside=data) <= ADMINS | {me}
+        for path in (folder, exe, leftover, scripts, conditional, unlisted, mine):
+            assert accounts(path) == {"SY", "BA", "BU"}, f"{path}: los demás solo leen"
+        for path in private:
+            assert accounts(path) == {"SY", "BA"}, f"{path}: lo privado no se abre"
+        assert {path: after[path] for path in (config, data)} == {path: before[path] for path in (config, data)}
+    finally:
+        powershell(f"icacls '{folder}' /reset | Out-Null")
+
+
+def test_a_folder_that_cannot_be_closed_stops_the_installation(server: DayzServer, tmp_path: Path):
+    """Seguir dejaría a SYSTEM arrancando un programa que puede cambiar cualquiera."""
+    folder, _ = _open_panel(tmp_path, "cambiar", server)
+    before = permissions(folder)
+
+    code, output = _with_fake_scheduler(tmp_path, _protect(folder, takeown="cmd.exe /c exit 1"), [])
+
+    assert code == 1 and output.startswith("ERROR: No he podido cambiar los permisos"), output
+    assert "sigue" not in output.splitlines() and permissions(folder) == before
+
+
+@pytest.mark.parametrize("where", ["la carpeta", "dentro", "mientras se cierra", "data", "dentro de data"])
+def test_a_link_in_the_folder_of_the_program_stops_the_installation(tmp_path: Path, where: str):
+    """Lo de fuera sigue abierto, y un enlace lo crea cualquiera. En los datos de un panel que ya estaba, da igual."""
+    folder = tmp_path / "SGPanel"
+    # Uno lleva a la propia carpeta: seguirlo sería no acabar nunca.
+    outside = folder if where == "dentro" else tmp_path / "otra"
+    outside.mkdir()
+    links = {"la carpeta": folder, "data": folder / "data", "dentro de data": folder / "data" / "copias"}
+    link = links.get(where, folder / "v3-deploy" / "mas")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    create, fakes = f"New-Item -ItemType Junction -Path '{link}' -Value '{outside}' | Out-Null", ""
+    if where == "mientras se cierra":
+        # En el último momento: al cerrar una subcarpeta con permisos propios.
+        set_access({link.parent: "D:(A;OICI;0x1301bf;;;AU)"})
+        fakes = (
+            "$real = ${function:Set-ExactAcl}\n"
+            f"function Set-ExactAcl($path, $sddl) {{ if ($path -eq '{link.parent}') {{ {create} }}; & $real $path $sddl }}"
+        )
+    else:
+        powershell(create)
+    takeown = 'Write-Host "takeown: $($args[1])"; cmd.exe /c exit 0'
+    call = _protect(folder, data=folder / "data", takeown=takeown, fakes=fakes)
+    before = permissions(outside)
+    try:
+        code, output = _with_fake_scheduler(tmp_path, call, [])
+        *owned, last = output.splitlines()
+        if where == "dentro de data":
+            assert (code, last) == (0, "sigue")
+        else:
+            assert code == 1 and last.startswith("ERROR: Esto es de otra cuenta, o es un enlace"), output
+            assert f": {link}. " in last
+            # Si el enlace se pusiera a nombre de los administradores, la próxima vez pasaría por bueno.
+            closed = {folder, link.parent} if where == "mientras se cierra" else set()
+            assert set(owned) == {f"takeown: {path}" for path in closed}
+        assert permissions(outside) == before
+        assert (accounts(folder) == {"SY", "BA", "BU"}) == (where in ("mientras se cierra", "dentro de data"))
+    finally:
+        powershell(f"icacls '{folder}' /reset | Out-Null")
+
+
+@pytest.mark.parametrize(
+    ("where", "installed"), [("data", True), ("otra/data", True), ("data", False)],
+    ids=["ya-habia-un-panel", "con-los-datos-mas-adentro", "nueva"],
+)
+def test_what_is_not_from_an_administrator_stops_the_installation(tmp_path: Path, where: str, installed: bool):
+    """Su dueño siempre podrá cambiarlo. Los datos son de la cuenta que arrancaba el panel, si ya había uno."""
+    folder = tmp_path / "SGPanel"
+    data = folder / where
+    for path in (data / "panel.db", folder / "v3-deploy" / "algo.ps1", folder / "otra.dll"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    before = tree_access(folder)
+    # Todo es de quien pasa la prueba o, en el CI, de los administradores: dejan de valer como dueños.
+    nobody = 'function Get-AdminSid { "S-1-5-18" }'
+
+    code, output = _with_fake_scheduler(tmp_path, _protect(folder, data=data if installed else "", fakes=nobody), [])
+
+    found = {path for path in before if not installed or not path.is_relative_to(data)}
+    listed = re.fullmatch(r"ERROR: Esto es de otra cuenta, .*?: (.*?)\. Borra .*", output)
+    assert code == 1 and listed, output
+    assert {Path(path) for path in listed[1].split(", ")} == found
+    assert tree_access(folder) == before
+
+
+@pytest.mark.parametrize(
+    ("folder", "dayz", "closes"),
+    [
+        ("C:\\", r"X:\DayZServer", False),
+        ("c:\\dayzserver\\", r"C:\DayZServer", False),
+        (r"C:\DayZServer\profiles", r"C:\DayZServer", False),
+        (r"C:\DayZ", r"C:\DayZServer", True),
+        (r"C:\DayZServer\SGPanel", r"C:\DayZServer", True),
+    ],
+)
+def test_a_folder_with_more_than_the_panel_is_not_closed(tmp_path: Path, folder: str, dayz: str, closes: bool):
+    """El servidor DayZ no podría guardar la partida. Y en la raíz de un disco no podría escribir nadie."""
+    fakes = 'function Get-ForeignItem {}; function Set-ExactAcl($path) { Write-Host "cerrada: $path" }'
+    call = _protect(folder, dayz, rf"{dayz}\profiles", fakes=fakes)
+
+    code, output = _with_fake_scheduler(tmp_path, call, [])
+
+    expected = (0, f"cerrada: {folder}\nsigue") if closes else (1, "ERROR: En la carpeta del panel solo pueden escribir")
+    assert (code, output[: len(expected[1])]) == expected
+
+
+@pytest.mark.parametrize("disk", DISKS)
+def test_an_update_says_how_to_close_a_folder_where_anyone_can_write(
+    release: Path, server: DayzServer, tmp_path: Path, disk: str
+):
+    """Así están las instalaciones de antes. Los permisos no se tocan, pero las órdenes que da la cierran."""
+    folder, me = _open_panel(tmp_path, disk, server)
+    data, exe = folder / "data", folder / "sgpanel-server.exe"
+    open_exe = f"icacls '{exe}' /grant '*S-1-5-11:M' | Out-Null"
+    powershell(open_exe)
+    before = tree_access(folder)
+    update = (release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+
+    result = run_installer(*update)
+
+    assert result.returncode == 0, _output(result)
+    after = tree_access(folder)
+    assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
+    commands = re.findall("icacls .*", result.stdout)
+    assert len(commands) == 4 and commands[3] == f'icacls "{exe}" /reset', _output(result)
+    account, guide = "<la cuenta que arranca el panel>", (DEPLOY / "DEPLOY.md").read_text(encoding="utf-8")
+    for command in commands[:3]:
+        assert command.replace(str(folder), r"C:\SGPanel").replace(account, "svc-sgpanel") in guide, "la guía da otras"
+    for command in commands:
+        powershell(command.replace(account, "*S-1-5-19"))
+
+    closed = tree_access(folder)
+    assert _who_writes(folder, outside=data) <= ADMINS | {me}
+    assert _who_writes(data) <= ADMINS | {me, "S-1-5-19"}
+    assert all(ADMINS <= closed[path].writers for path in (folder, exe, data)), "los administradores tienen que poder"
+    assert "S-1-5-19" in closed[data / "panel.db"].writers, "la cuenta del panel tiene que escribir en data"
+    assert "BU" in accounts(exe), "y poder leer el programa"
+    assert "icacls" not in run_installer(*update).stdout
+
+    powershell(open_exe)
+    assert re.findall("icacls .*", run_installer(*update).stdout) == [f'icacls "{exe}" /reset']
+
+
+def _show(folder: Path, task: str = "$null") -> str:
+    return f"{program_functions()}\nShow-OpenFolder '{folder}' '{folder}\\sgpanel-server.exe' '{folder}\\data' {task}; 'sigue'"
+
+
+@pytest.mark.parametrize(
+    ("account", "first"), [("SYSTEM", '" /inheritance:d'), ("svc-sgpanel", '\\data" /grant "svc-sgpanel:(OI)(CI)M"')]
+)
+def test_the_account_of_the_task_keeps_writing_in_data(server: DayzServer, tmp_path: Path, account: str, first: str):
+    """Puede que lo haga gracias a los permisos que se quitan. SYSTEM no depende de ellos."""
+    folder, _ = _open_panel(tmp_path, "cambiar", server)
+    task = {**_fake_task("SimpleGroupPanel"), "Principal": {"UserId": account}}
+
+    code, output = _with_fake_scheduler(tmp_path, _show(folder, f"(Find-InstalledTask '{EXE}')"), [task])
+
+    commands = re.findall("icacls .*", output)
+    assert code == 0 and commands[0] == f'icacls "{folder}{first}', output
+    assert len(commands) == (2 if account == "SYSTEM" else 3) and "<" not in output
+
+
+def test_an_update_goes_on_if_it_cannot_look_at_the_folder(tmp_path: Path):
+    folder = tmp_path / "SGPanel"
+    private = folder / "privada"
+    private.mkdir(parents=True)
+    set_access({private: "D:P(A;OICI;FA;;;SY)"})
+    try:
+        code, output = _with_fake_scheduler(tmp_path, _show(folder), [])
+    finally:
+        powershell(f"icacls '{private}' /reset | Out-Null")
+    assert code == 0 and output.startswith("AVISO: No he podido comprobar") and output.endswith("sigue"), output
 
 
 # -- install.cmd y uninstall.cmd ---------------------------------------------
@@ -1110,11 +1371,174 @@ def test_a_running_panel_keeps_its_config_and_the_firewall_follows_the_file(
         run_installer(release / PANEL, "-InstallDir", folder, "-TaskName", task, "-Uninstall")
 
 
-@on_a_clean_machine
-def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(release: Path):
-    """Con las carpetas y la tarea de la guía: `C:\\SGPanel`, cuenta sin privilegios y Caddy delante."""
+@pytest.fixture
+def default_folder(release: Path) -> Iterator[Path]:
+    """`C:\\SGPanel`, la carpeta de la guía. Al acabar se desinstala lo que haya y se borra."""
     folder = Path("C:/SGPanel")
     assert not folder.exists()
+    yield folder
+    run_installer(release / PANEL, "-Uninstall")
+    for _ in range(20):  # el programa puede tardar en soltar sus ficheros
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            break
+        time.sleep(0.5)
+
+
+#: Lo que cualquiera intentaría con un programa que arranca SYSTEM. Lo que crea, lo borra.
+ATTACKS = {
+    "cambiar el programa": "[IO.File]::Open($exe, 'Open', 'Write').Dispose()",
+    "cambiarlo de nombre": '[IO.File]::Move($exe, "$exe.otro"); [IO.File]::Move("$exe.otro", $exe)',
+    "ponerle una DLL al lado": '[IO.File]::WriteAllText("$dir\\prueba.dll", "x"); [IO.File]::Delete("$dir\\prueba.dll")',
+    "crear una carpeta": '[void][IO.Directory]::CreateDirectory("$dir\\prueba"); [IO.Directory]::Delete("$dir\\prueba")',
+    "darse permisos": """
+        $acl = [IO.Directory]::GetAccessControl($dir, 'Access')
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule $me, 'FullControl', 'Allow'
+        $acl.AddAccessRule($rule); [IO.Directory]::SetAccessControl($dir, $acl)
+        [void]$acl.RemoveAccessRule($rule); [IO.Directory]::SetAccessControl($dir, $acl)
+    """,
+}
+LEAVE_A_DLL = {"dejar una DLL": '[IO.File]::WriteAllText("$dir\\otra.dll", "x")'}
+
+
+def _as_local_service(orders: dict[str, str]) -> dict[str, str]:
+    """Cómo acaba cada orden sobre `C:\\SGPanel` con una cuenta sin permisos de administrador que hay en cualquier Windows."""
+    name = f"SGPanelPrueba-{uuid.uuid4().hex[:8]}"
+    work = Path("C:/") / name
+    work.mkdir()
+    script, answer = work / "ordenes.ps1", work / "respuesta.txt"
+    lines = "\n".join(
+        f"try {{ {order}\n'{what}|hecho' }} catch {{ '{what}|' + $_.Exception.GetBaseException().GetType().Name }}"
+        for what, order in orders.items()
+    )
+    script.write_text(
+        f"$dir = 'C:\\SGPanel'; $exe = \"$dir\\sgpanel-server.exe\"\n& {{\n{lines}\n}} | Out-File -Encoding utf8 '{answer}.tmp'\n"
+        f"Move-Item '{answer}.tmp' '{answer}'\n",
+        encoding="utf-8-sig",
+    )
+    try:
+        powershell(
+            rf"""
+            icacls '{work}' /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
+            $action = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File "{script}"'
+            $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited
+            Register-ScheduledTask -TaskName {name} -Action $action -Principal $principal | Out-Null
+            Start-ScheduledTask -TaskName {name}
+            for ($i = 0; $i -lt 240 -and -not (Test-Path '{answer}'); $i++) {{ Start-Sleep -Milliseconds 250 }}
+            Unregister-ScheduledTask -TaskName {name} -Confirm:$false
+            """
+        )
+        return dict(line.split("|") for line in answer.read_text(encoding="utf-8-sig").splitlines())
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _install_at_the_default_folder(source: Path, server: DayzServer) -> subprocess.CompletedProcess:
+    return run_installer(
+        source / PANEL, "-DayZDir", server.dir, "-ProfileDir", server.profiles, "-Port", _free_port(),
+        "-PasswordFromStdin", stdin="una-contrasena-larga\n",
+    )
+
+
+def _assert_closed(folder: Path) -> None:
+    assert _who_writes(folder) <= ADMINS
+    done = _as_local_service({**ATTACKS, "leer las claves": '[IO.File]::OpenRead("$dir\\panel.toml").Dispose()'})
+    assert set(done.values()) == {"UnauthorizedAccessException"}, done
+    assert _as_local_service({"leer el programa": "[IO.File]::OpenRead($exe).Dispose()"}) == {"leer el programa": "hecho"}
+
+
+@on_a_clean_machine
+@pytest.mark.parametrize("unzipped_there", [False, True], ids=["nueva", "descomprimido-ahi"])
+def test_only_administrators_can_change_what_system_starts(
+    release: Path, server: DayzServer, default_folder: Path, unzipped_there: bool
+):
+    """Lo que cuelga de `C:\\` lo puede cambiar cualquiera, y siempre su dueño: el Explorador no lo crea como administrador."""
+    source = release
+    if unzipped_there:
+        source = shutil.copytree(release, default_folder)
+        powershell(f"icacls '{source}' /setowner \"*$([Security.Principal.WindowsIdentity]::GetCurrent().User)\" /T | Out-Null")
+        assert not _who_writes(default_folder) <= ADMINS | ANYONE
+
+    result = _install_at_the_default_folder(source, server)
+
+    assert result.returncode == 0, _output(result) + _log(default_folder)  # sale con 0 solo si el panel contesta
+    _assert_closed(default_folder)
+
+
+@on_a_clean_machine
+@pytest.mark.parametrize("folder_too", [False, True], ids=["un-fichero", "la-carpeta"])
+def test_what_another_account_left_stops_the_installation(
+    release: Path, server: DayzServer, default_folder: Path, folder_too: bool
+):
+    """SYSTEM podría cargar su DLL, y el dueño de la carpeta volver a abrirla."""
+    left, names = LEAVE_A_DLL, [default_folder / "otra.dll"]
+    if folder_too:
+        left = {
+            "crear la carpeta": '[void][IO.Directory]::CreateDirectory("$dir\\data")',
+            "dejar un programa": "[IO.File]::WriteAllText($exe, 'x')",
+            **left,
+            **ATTACKS,
+        }
+        names = [default_folder, default_folder / "data", *names, default_folder / "sgpanel-server.exe"]
+    else:
+        default_folder.mkdir()
+    done = _as_local_service(left)
+    assert set(done.values()) == {"hecho"}, f"sin cerrar la carpeta, tendría que poder: {done}"
+    before = tree_access(default_folder)
+
+    result = _install_at_the_default_folder(release, server)
+
+    assert result.returncode == 1 and f": {', '.join(map(str, names))}. Borra" in _output(result), _output(result)
+    assert tree_access(default_folder) == before, "no tenía que tocar nada"
+    assert powershell("@(Get-ScheduledTask -TaskName SimpleGroupPanel -ErrorAction SilentlyContinue).Count") == "0"
+
+    # Lo que dice para lo de otro administrador también funciona.
+    (command,) = re.findall('takeown /F "<ruta>" /A', _output(result))
+    for name in names:
+        powershell(f"{command.replace('<ruta>', str(name))} | Out-Null")
+    result = _install_at_the_default_folder(release, server)
+    assert result.returncode == 0, _output(result) + _log(default_folder)
+    _assert_closed(default_folder)
+
+
+@pytest.mark.parametrize(
+    "no_task", [["-NoTask"], pytest.param([], marks=on_a_clean_machine)], ids=["actualizar", "registrar-la-tarea"]
+)
+def test_a_panel_in_the_folder_of_dayz_leaves_it_open(release: Path, server: DayzServer, no_task: list[str]):
+    """El servidor no podría guardar la partida. Dónde está, lo dice `panel.toml`."""
+    _installed(server.dir, _local_config(server))
+    powershell(f"icacls '{server.dir}' /grant '*S-1-5-11:(OI)(CI)M' | Out-Null")
+    before = tree_access(server.dir)
+
+    try:
+        result = run_installer(release / PANEL, "-NoFirewall", "-InstallDir", server.dir, *no_task)
+    finally:
+        if not no_task:  # no tenía que registrar la tarea, pero si falla, que no se quede
+            run_installer(release / PANEL, "-InstallDir", server.dir, "-Uninstall")
+
+    output, after = _output(result), tree_access(server.dir)
+    assert (result.returncode, "icacls" in output) == (0 if no_task else 1, False), output
+    assert ("No cierres esa carpeta" if no_task else "Elige con -InstallDir una solo para el panel") in output
+    assert {path: after[path] for path in before} == before
+
+
+def _give_access_to_the_service_account(folder: Path) -> None:
+    result = run_installer(DEPLOY / "New-PanelServiceAccount.ps1", "-InstallDir", folder, "-NoTask")
+    assert result.returncode == 0, _output(result)
+
+
+@on_a_clean_machine
+@pytest.mark.parametrize("by_hand", [False, True], ids=["cuenta-de-la-guia", "otra-cuenta"])
+def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
+    release: Path, default_folder: Path, by_hand: bool
+):
+    """Con las carpetas y la tarea de la guía: `C:\\SGPanel`, cuenta sin privilegios y Caddy delante.
+
+    O con otra cuenta a la que nadie dio permisos: escribe en `data` porque en `C:\\` lo puede hacer cualquiera. Las dos
+    siguen funcionando al cerrar la carpeta con las órdenes que da el instalador.
+    """
+    folder = default_folder
     assert subprocess.run(["net", "session"], capture_output=True).returncode == 0, "install.cmd pediría permisos"
     port = _free_port()
     login = f"http://127.0.0.1:{port}/login"
@@ -1123,33 +1547,44 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(rele
     (folder / "data" / "panel.db").unlink()
     exe, log = folder / "sgpanel-server.exe", folder / "data" / "panel.log"
     exe.write_bytes((release / "sgpanel-server.exe").read_bytes())
+    password = f"aA1!{uuid.uuid4()}"
+    if by_hand:
+        principal = "-Principal (New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited)"
+    else:
+        _give_access_to_the_service_account(folder)
+        # La tarea se registra con contraseña: sin ella, el Windows del CI no deja hacerlo para otra cuenta.
+        powershell("Set-LocalUser svc-sgpanel -Password (ConvertTo-SecureString $env:SECRET -AsPlainText -Force)", SECRET=password)
+        principal = "-User svc-sgpanel -Password $env:SECRET -RunLevel Limited"
+
+    def install_cmd() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["cmd.exe", "/c", str(release / "install.cmd")],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300.0,
+            # Con el PSModulePath del CI, que viene de PowerShell 7: como quien lance install.cmd desde allí.
+            env=installer_env(PSModulePath=os.environ["PSModulePath"]),
+        )
+
     try:
         powershell(
             rf"""
-            icacls '{folder}' /grant:r '*S-1-5-19:(OI)(CI)RX' | Out-Null
-            icacls '{folder / "data"}' /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null
             $command = '/c ""{exe}" --config "{config}" >> "{log}" 2>&1"'
             $action = New-ScheduledTaskAction -Execute cmd.exe -Argument $command -WorkingDirectory '{folder}'
-            $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited
-            Register-ScheduledTask -TaskName SimpleGroupPanel -Action $action -Principal $principal | Out-Null
+            Register-ScheduledTask -TaskName SimpleGroupPanel -Action $action {principal} | Out-Null
             Start-ScheduledTask -TaskName SimpleGroupPanel
-            """
+            """,
+            SECRET=password,
         )
         assert _answers(login), _log(folder)
         account = _task("SimpleGroupPanel").split("|")[1]
         assert account != "SYSTEM"
 
         # La guía dice de pararlo antes, pero tampoco pasa nada si sigue en marcha.
+        assert _as_local_service(LEAVE_A_DLL) == {"dejar una DLL": "hecho"}
         for stopped in (False, True):
             process = powershell("(Get-Process sgpanel-server).Id")
             if stopped:
                 powershell("Stop-ScheduledTask -TaskName SimpleGroupPanel")
-            result = subprocess.run(
-                ["cmd.exe", "/c", str(release / "install.cmd")],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300.0,
-                # Con el PSModulePath del CI, que viene de PowerShell 7: como quien lance install.cmd desde allí.
-                env=installer_env(PSModulePath=os.environ["PSModulePath"]),
-            )
+            result = install_cmd()
             assert result.returncode == 0, _output(result) + _log(folder)
             assert "-DayZDir" not in result.stdout, "no debe preguntar ni pasar nada"
             assert config.read_bytes() == before
@@ -1157,6 +1592,24 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(rele
             assert _task("SimpleGroupPanel") == f"SimpleGroupPanel|{account}|Running"
             assert _answers(login), _log(folder)
             assert powershell("(Get-Process sgpanel-server).Id") != process, "sigue en marcha el programa de antes"
+
+            # La primera vez la carpeta está abierta y otra cuenta ha dejado algo. Se hace lo que dice, y así arranca y
+            # se actualiza la segunda.
+            commands, foreign = re.findall("icacls .*", result.stdout), re.findall(r": (C:\\.*?)\. Borra", result.stdout)
+            assert (len(commands), foreign) == ((0, []) if stopped else (3, [rf"{folder}\otra.dll"])), _output(result)
+            for command in commands:
+                powershell(command)
+            (folder / "otra.dll").unlink(missing_ok=True)
+            if not by_hand:
+                _give_access_to_the_service_account(folder)  # el script de la guía se puede repetir después
+            assert _who_writes(folder, outside=folder / "data") <= ADMINS
+        if by_hand:
+            # Sin la tarea se registra otra. Los datos siguen siendo de la cuenta de antes, y no estorban.
+            powershell("Stop-ScheduledTask SimpleGroupPanel; Unregister-ScheduledTask SimpleGroupPanel -Confirm:$false")
+            assert not _who_writes(folder / "data") <= ADMINS
+            result = install_cmd()
+            assert result.returncode == 0 and _answers(login), _output(result) + _log(folder)
+            assert _task("SimpleGroupPanel") == "SimpleGroupPanel|SYSTEM|Running"
         # Solo escucha en loopback: el puerto no se abre.
         assert powershell("@(Get-NetFirewallRule -DisplayName 'SimpleGroup Panel*' -ErrorAction SilentlyContinue).Count") == "0"
     finally:

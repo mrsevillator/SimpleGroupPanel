@@ -329,6 +329,24 @@ guardará el Programador de tareas. Si la cuenta ya existía, se usa la suya.
 Si el mod todavía no ha creado `SimpleGroup\admin`, el script avisa: repítelo
 cuando exista (o créala tú y vuelve a ejecutarlo).
 
+**Nadie más debe poder escribir en `C:\SGPanel`.** Windows deja a cualquier usuario
+cambiar lo que cuelga de `C:\`, y quien cambie `sgpanel-server.exe` actúa con la
+cuenta del panel. Una instalación nueva con `install.cmd` ya deja la carpeta
+cerrada. Si es de antes o la creaste a mano, ciérrala después de ejecutar el
+script, en una PowerShell de administrador y en este orden:
+
+```powershell
+icacls "C:\SGPanel\data" /grant "svc-sgpanel:(OI)(CI)M"
+icacls "C:\SGPanel" /inheritance:d
+icacls "C:\SGPanel" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+```
+
+La primera hace falta si `data` se creó después de ejecutar el script: sin ella,
+el panel dejaría de poder escribir ahí. Si aún no existe, créala antes. La segunda
+deja de heredar los permisos de `C:\`. La tercera se los quita a los demás
+usuarios, que solo podrán leer. No hace falta parar el panel. No juntes las dos
+últimas en una: `icacls` diría que ha ido bien y no quitaría nada.
+
 ## 6. Arrancar el panel como servicio
 
 El paso 5 ya registró la tarea `SimpleGroupPanel` con esa cuenta: al iniciar
@@ -450,6 +468,9 @@ volver a entrar por IP. La huella del certificado vuelve a estar en
 
 - 8443 deja de estar expuesto; el panel escucha en loopback y Caddy ocupa 80/443.
 - El proceso deja de ser SYSTEM: cuenta local con permisos mínimos (paso 5).
+- En `C:\SGPanel` solo escriben los administradores. Actualizar no cambia los
+  permisos: si la carpeta sigue abierta, el instalador avisa y da las órdenes
+  para cerrarla (paso 5).
 - El login es con Steam; la contraseña queda solo para el rollback (§9a).
 - La tarea programada de la V2 se reemplaza por la que crea el script. Para
   actualizar, `install.cmd` la respeta: arranca la misma tarea con la misma cuenta

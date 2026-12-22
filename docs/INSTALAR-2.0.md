@@ -90,6 +90,10 @@ está**, con una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la ve
 tocar nada. Si no puede cambiar el programa, vuelve a arrancar el de antes. Si al central no lo arranca una tarea
 programada, añade `-NoTask -NoFirewall` y arráncalo tú.
 
+**Si avisa de que cualquier usuario puede cambiar el programa**, ejecuta las órdenes que da, en ese orden y en una
+consola de administrador: desde entonces solo podrán los administradores. No hace falta parar el central. El instalador
+no lo hace solo porque la cuenta del central puede depender de esos permisos.
+
 **Para volver a una versión anterior, cambia solo `sgpanel-server.exe`.** Los instaladores hasta la 2.0.0a22 escriben
 `panel.toml` desde cero y borrarían tus servidores y agentes.
 

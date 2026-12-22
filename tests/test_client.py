@@ -221,6 +221,7 @@ def test_check_config_json_tells_the_installer_where_the_panel_answers(
     hashed = hash_password("x-valid-password")
     path = _write_toml(tmp_path, password_hash=hashed)
     text = path.read_text(encoding="utf-8").replace('bind = "127.0.0.1"', f'bind = "{bind}"\ntls = "{tls_mode}"')
+    text = text.replace("[dayz]\n", f'[dayz]\nserver_dir = "{tmp_path.as_posix()}"\n')
     path.write_text(text.replace((tmp_path / "data").as_posix(), "./datos del año"), encoding="utf-8")
 
     assert main(["check-config", "--config", str(path), "--json"]) == 0
@@ -230,6 +231,7 @@ def test_check_config_json_tells_the_installer_where_the_panel_answers(
     assert summary == {
         "role": "standalone", "url": url, "port": 18443, "loopback": loopback, "tls": tls_mode, "public_url": "",
         "data_dir": str(tmp_path / "datos del año"),
+        "dayz": [str(tmp_path), str(FIXTURES), str(FIXTURES / "players.db")],
     }
     # PowerShell 5.1 lee la salida con la página de códigos de la consola: nada fuera de ASCII. Ni claves.
     assert out.isascii()

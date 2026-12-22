@@ -104,6 +104,12 @@ def shared_functions(script: str) -> str:
     return text.split("# --- Actualizar sin reescribir panel.toml")[1].split("# --- Fin de las funciones comunes ---")[0]
 
 
+def program_functions() -> str:
+    """Las que miran y cierran la carpeta del programa: solo las lleva el instalador del panel."""
+    text = (DEPLOY / "install-windows.ps1").read_text(encoding="utf-8-sig")
+    return text.split("# --- Que solo los administradores puedan cambiar el programa ---")[1].split("# --- Fin de los permisos del programa ---")[0]
+
+
 def permissions(path: Path) -> str:
     """Los permisos en SDDL. Sin Get-Acl: a un usuario normal no le deja mirar dentro de una carpeta privada."""
     return powershell(
@@ -113,9 +119,53 @@ def permissions(path: Path) -> str:
     )
 
 
+def set_access(access: dict[Path, str]) -> None:
+    """Deja en cada cosa justo esos permisos, en SDDL. Sin icacls: en el CI, `/inheritance:r` no quita los heredados."""
+    powershell(
+        """
+        foreach ($item in ($env:ACCESS | ConvertFrom-Json)) {
+            $kind = if ([IO.Directory]::Exists($item.path)) { 'Directory' } else { 'File' }
+            $acl = New-Object "Security.AccessControl.${kind}Security"
+            $acl.SetSecurityDescriptorSddlForm($item.sddl, 'Access')
+            ("IO.$kind" -as [type])::SetAccessControl($item.path, $acl)
+        }
+        """,
+        ACCESS=json.dumps([{"path": str(path), "sddl": sddl} for path, sddl in access.items()]),
+    )
+
+
 def accounts(path: Path) -> set[str]:
     """Quién tiene algún permiso: `SY` es SYSTEM; `BA`, Administradores; `BU`, Usuarios."""
     return set(re.findall(r"\(A;[^)]*;;;([^)]+)\)", permissions(path)))
+
+
+@dataclass(frozen=True)
+class Access:
+    """Los permisos de algo en SDDL y quién (su SID) puede cambiarlo. El dueño cuenta: siempre puede darse permisos."""
+
+    sddl: str
+    writers: frozenset[str]
+
+
+def tree_access(folder: Path) -> dict[Path, Access]:
+    """Los permisos de una carpeta y de todo lo que tiene dentro."""
+    lines = powershell(
+        """
+        $write = [int][Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        $write = $write -bor 0x50000000  # GENERIC_WRITE y GENERIC_ALL
+        @(Get-Item -LiteralPath $env:TARGET) + @(Get-ChildItem -LiteralPath $env:TARGET -Recurse -Force) | ForEach-Object {
+            $type = if ($_.PSIsContainer) { [IO.Directory] } else { [IO.File] }
+            $sddl = $type::GetAccessControl($_.FullName, 'Access, Owner').GetSecurityDescriptorSddlForm('Access, Owner')
+            $security = New-Object Security.AccessControl.RawSecurityDescriptor $sddl
+            $rules = $security.DiscretionaryAcl | Where-Object { $_.AceType -like 'AccessAllowed*' -and ($_.AccessMask -band $write) }
+            $who = @($security.Owner.Value) + @($rules | ForEach-Object { $_.SecurityIdentifier.Value })
+            if ($null -eq $security.DiscretionaryAcl) { $who += 'S-1-1-0' }  # sin lista de permisos, todos pueden todo
+            $_.FullName + '|' + $sddl + '|' + ($who -join ' ')
+        }
+        """,
+        TARGET=str(folder),
+    ).splitlines()
+    return {Path(path): Access(sddl, frozenset(who.split())) for path, sddl, who in (line.split("|") for line in lines)}
 
 
 def toml(value: object) -> str:

@@ -368,7 +368,6 @@ button.social-time { min-height: 38px; }
 #social-dialog [role=alert] { margin-block: var(--s3) 0; }
 #social-dialog input[readonly] { background: var(--inset); color: var(--muted); border-style: dashed; }
 #social-viewer[open] {
-  color-scheme: dark;
   margin: 0;
   width: 100%;
   max-width: none;

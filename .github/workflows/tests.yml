@@ -10,7 +10,6 @@ permissions:
 
 jobs:
   pytest:
-    if: false
     # Windows: el panel y los instaladores son de Windows y varios tests usan PowerShell.
     runs-on: windows-latest
     timeout-minutes: 30
@@ -39,17 +38,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - nombre: de hoy 1
+          - nombre: de hoy
             viejo: ""
-          - nombre: Safari 16.4 1
-            viejo: "1"
-          - nombre: de hoy 2
-            viejo: ""
-          - nombre: Safari 16.4 2
-            viejo: "1"
-          - nombre: de hoy 3
-            viejo: ""
-          - nombre: Safari 16.4 3
+          - nombre: Safari 16.4
             viejo: "1"
     steps:
       - uses: actions/checkout@v4

@@ -67,3 +67,11 @@ jobs:
         run: node tests/navegador/puerta.cjs
         env:
           VIEJO: ${{ matrix.viejo }}
+      - name: Sonda temporal del equipo
+        if: always()
+        shell: bash
+        run: |
+          node -e 'const os=require("os");console.log(os.cpus()[0].model, os.cpus().length, "hilos", (os.totalmem()/2**30).toFixed(0), "GB")'
+          for i in 1 2 3 4 5; do node tests/navegador/mapa_peso.cjs || true; node tests/navegador/historia_peso.cjs || true; done
+        env:
+          VIEJO: ${{ matrix.viejo }}

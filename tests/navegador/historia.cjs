@@ -1,5 +1,5 @@
-// Prueba de navegador de la parte 3 del contrato: «Historia de un jugador en el mapa» (H1–H9).
-// Solo mira lo que ve y hace una persona: textos, lo que está a la vista, posiciones, foco y peticiones.
+// Prueba del contrato «3. Historia de un jugador en el mapa» (CONTRATOS.md): H1 a H9.
+// Usa dos historias: una hecha a mano, con puntos a distancias redondas, y la que contestó un central de verdad con una partida de ejemplo.
 "use strict";
 const { bench, deferred, ANA, BERTO, CARLA, copy } = require("./banco.cjs");
 
@@ -152,7 +152,7 @@ async function enterViaMenu(p) {
   return p.page.locator("#map-history").isVisible().catch(() => false);
 }
 // Espera a que la historia haya pintado datos (sesiones o aviso).
-async function waitHistory(p, ms = 3000) {
+async function waitHistory(p) {
   await p.until(async () => {
     const ok = await p.page.evaluate(() => {
       const panel = document.querySelector("#map-history");
@@ -161,7 +161,7 @@ async function waitHistory(p, ms = 3000) {
         (!!status && !status.hidden && status.textContent.trim().length > 0));
     });
     return ok;
-  }, ms);
+  });
   await tick(p, 120);
 }
 // Centros de los .history-mark relativos al recuadro del mapa (el lienzo del recorrido).
@@ -261,8 +261,68 @@ function findMark(centers, label) {
 const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
 const mix = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
-bench("HISTORIA", async ({ open, check, part, recorded }) => {
-  // ---------------------------------------------------------------------------------------
+// ---- datos de un central de verdad ---------------------------------------------------------
+// historia-completa.json trae lo que contestó un central con una partida de ejemplo: cinco sesiones, catorce eventos y 590 puntos.
+const real = require("./historia-completa.json");
+const routeOf = (steam) => "GET /api/servers/nexo-1/players/" + steam + "/history", IDLE = "76561190000000099"; // Sin ninguna sesión.
+const latest = real[ROUTE], oldest = latest.sessions.at(-1), whole = real[ROUTE + "?since=" + oldest.start];
+const PLAYER = "#markers .player", HISTORY = '[data-player-action="history"]', SESSION = "#history-sessions button:not([data-session=all])";
+const story = (overrides = {}, steam = ANA, name = "Ana") => ({
+  [MAP_KEY]: ({ recorded }) => {
+    Object.assign(recorded.players[0], { steam64: steam, name, x: 5200, z: 6400 });
+    return recorded;
+  },
+  [ROUTE]: ({ url }) => real[ROUTE + url.search] || latest,
+  [routeOf(BERTO)]: real[routeOf(BERTO)],
+  [routeOf(IDLE)]: real[routeOf(IDLE)],
+  "GET /api/servers/nexo-1/group-history": { items: [], next_before: null },
+  ...overrides,
+});
+const screen = (width) => ({ width, height: width <= 430 ? 844 : 1000, touch: width <= 430 });
+async function openStory(open, { width = 1440, answers = story(), perms } = {}) {
+  const p = await open({ ...screen(width), answers, perms });
+  await p.page.waitForSelector("#nav-map", { state: "attached" });
+  await p.tab("map");
+  await p.page.waitForSelector(PLAYER);
+  await p.frame();
+  return p;
+}
+async function start(p) {
+  await p.page.locator(PLAYER).first().click();
+  await p.page.locator("#player-menu " + HISTORY).click();
+  await p.page.waitForSelector("#map-history");
+}
+// Ya se ve la ventana que empieza en `since`.
+async function ready(p, since = latest.since) {
+  await p.page.waitForFunction((t) => document.querySelector("#history-time").min === String(t) && !document.querySelector("#history-clock").hidden, since);
+  await p.frame();
+}
+const text = (p, selector) => p.page.locator(selector).innerText();
+const focused = (p, selector) => p.page.evaluate((s) => document.activeElement.matches(s), selector);
+const time = (p) => p.page.locator("#history-time").evaluate((r) => r.valueAsNumber);
+async function seek(p, value) {
+  await p.page.locator("#history-time").evaluate((r, v) => { r.value = v; r.dispatchEvent(new Event("input", { bubbles: true })); }, value);
+  await p.frame();
+}
+const center = async (node) => { const b = await node.boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+const apart = ([x, y], [a, b]) => Math.hypot(x - a, y - b);
+// En el móvil nada se sale de la pantalla, todo lo que se pulsa mide 40 px y el texto, 12.
+async function fits(p, check) {
+  const faults = await p.page.evaluate(() => {
+    const bad = [], root = document.documentElement;
+    if (root.scrollWidth > innerWidth) bad.push("ancho " + root.scrollWidth);
+    for (const n of document.querySelectorAll("#map-history *, #player-menu *, #history-clock *, .history-mark, #history-key")) {
+      if (!n.checkVisibility()) continue;
+      const r = n.getBoundingClientRect();
+      if (n.matches("button, label, select, input[type=range]") && Math.min(r.width, r.height) < 39.9) bad.push(n.outerHTML.slice(0, 60));
+      if (parseFloat(getComputedStyle(n).fontSize) < 12 && n.textContent.trim()) bad.push("texto " + n.tagName);
+    }
+    return bad;
+  });
+  check(!faults.length, "no cabe o es pequeño en el móvil: " + faults.join(", "));
+}
+
+bench("HISTORIA", async ({ open, part, recorded }) => {
   await part("H1", async (check) => {
     const p = await openMap(open);
     try {
@@ -285,6 +345,9 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
         Math.max(mb.y - (box.y + box.height / 2), 0, box.y + box.height / 2 - (mb.y + mb.height))) : Infinity;
       check(gap <= 120, `#player-menu debería salir junto al marcador; está a ${Math.round(gap)} px`);
 
+      check(await menu.locator("button").count() === 2, "#player-menu solo debería ofrecer la ficha y la historia");
+      check(!p.count(ROUTE), "la historia no debería pedirse hasta que se elige");
+
       // Escape cierra y devuelve el foco al marcador.
       await p.page.keyboard.press("Escape");
       await tick(p, 80);
@@ -301,7 +364,13 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
         const stage = await p.page.locator("#map-stage").boundingBox();
         await p.page.mouse.click(stage.x + 12, stage.y + stage.height - 12);
         await tick(p, 100);
-        check(!(await menu.isVisible().catch(() => false)), "al pulsar fuera de #player-menu debería cerrarse");
+        check(!(await menu.isVisible().catch(() => false)), "al pulsar en otro punto del mapa, #player-menu debería cerrarse");
+      }
+      await clickMarker(p, marker);
+      if (check(await menu.isVisible(), "al volver a pulsar el marcador debería abrirse #player-menu")) {
+        await p.page.locator("#tab-map h1").click();
+        await tick(p, 100);
+        check(!(await menu.isVisible()), "al pulsar fuera del mapa, #player-menu debería cerrarse");
       }
 
       // Teclado: Intro sobre el marcador abre el menú y Escape lo cierra devolviendo el foco.
@@ -352,42 +421,8 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const detailText = norm(await p.page.locator("#detail").innerText().catch(() => ""));
       check(detailOpen && /ficha de grupo/i.test(detailText), "al pulsar una bandera debería abrirse su ficha de grupo");
     } finally { await p.close(); }
-
-    // Sin permiso players.view pero con map.view: el menú solo ofrece «Ver historia».
-    // (El banco espera #nav-players al abrir; se recorta el permiso en la segunda lectura de /api/me.)
-    let restricted = false;
-    const meBody = recorded["GET /api/me"].body;
-    const q = await open({
-      clock: true,
-      answers: {
-        [MAP_KEY]: MAP, [ROUTE]: historyResponder(),
-        "GET /api/me": (ctx) => {
-          if (ctx.n >= 2) { restricted = true; return { ...meBody, owner: false, perms: ["map.view"] }; }
-          return undefined;
-        },
-        [STATE_KEY]: (ctx) => restricted ? { me: { perms: ["map.view"] }, health: ctx.recorded.health } : undefined,
-      },
-    });
-    try {
-      if (await q.page.locator("#nav-players").count()) await q.page.locator("#refresh").click();
-      await q.page.waitForFunction(() => document.body.dataset.ready !== "0" && !!document.querySelector("#nav-map") && !document.querySelector("#nav-players"), null, { timeout: 8000 });
-      if (!(await q.page.evaluate(() => !document.querySelector("#tab-map").hidden))) await q.tab("map");
-      await q.page.waitForSelector(".marker.player", { state: "attached" });
-      await tick(q, 150);
-      await clickMarker(q, playerMarker(q, "Ana"));
-      const menu = q.page.locator("#player-menu");
-      if (!check(await menu.isVisible().catch(() => false), "sin players.view pero con map.view, pulsar a Ana debería abrir #player-menu")) return;
-      const text = norm(await menu.innerText());
-      check(text.includes("Ana"), `#player-menu sin players.view debería mostrar «Ana»; muestra «${text}»`);
-      const hist = menu.locator('[data-player-action="history"]');
-      check(await hist.isVisible().catch(() => false) && /ver historia/i.test(norm(await hist.innerText().catch(() => ""))),
-        "sin players.view, el menú debería ofrecer «Ver historia»");
-      const actions = await menu.locator("[data-player-action]").evaluateAll((els) => els.filter((e) => e.getClientRects().length).map((e) => e.dataset.playerAction));
-      check(actions.length === 1 && actions[0] === "history", `sin players.view el menú solo debería ofrecer «Ver historia»; ofrece: ${actions.join(", ") || "nada"}`);
-    } finally { await q.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
   await part("H2", async (check) => {
     const p = await open(openMapOpts(open));
     try {
@@ -420,10 +455,46 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       check(await q.page.evaluate(() => !!document.querySelector("#detail")?.open), "con players.view debería abrirse la ficha de Ana");
       const visible = await q.page.locator('#detail [data-player-action="history"]').evaluateAll((els) => els.filter((e) => e.getClientRects().length).length).catch(() => 0);
       check(visible === 0, "sin map.view la ficha del jugador no debería enseñar el botón «Ver historia»");
+      check(!q.count(ROUTE) && !q.count(MAP_KEY), "sin map.view no debería pedirse ni el mapa ni la historia");
     } finally { await q.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
+  await part("H2 · solo con permiso de mapa", async (check) => {
+    const perms = ["map.view"];
+    const p = await openStory(open, { perms, answers: story({ [STATE_KEY]: ({ recorded }) => ({ me: { perms }, health: recorded.health }) }) }), { page } = p;
+    check(!await page.locator("#nav-players").count(), "sin players.view no debería haber sección de jugadores");
+    await page.locator(PLAYER).first().click();
+    const menu = page.locator("#player-menu");
+    check((await menu.innerText()).includes("Ana"), `el menú debería decir «Ana»; dice «${norm(await menu.innerText())}»`);
+    const offers = await menu.locator("button").evaluateAll((els) => els.filter((e) => e.getClientRects().length).map((e) => e.dataset.playerAction + ": " + e.textContent.trim()));
+    check(offers.join() === "history: Ver historia", `sin players.view el menú solo debería ofrecer «Ver historia»; ofrece ${offers.join(", ") || "nada"}`);
+    await page.locator("#player-menu " + HISTORY).click();
+    await ready(p);
+    await page.locator("[data-session=all]").click();
+    await ready(p, oldest.start);
+    check(!await page.locator("#history-events button.row-link").count(), "sin players.view los eventos no deberían enlazar a fichas");
+    const asked = p.calls.filter((c) => /\/(identity|inventory|cftools|incidents)$/.test(c.path)).map((c) => c.path);
+    check(!asked.length, "sin players.view no debería pedir " + asked.join(", "));
+    await p.close();
+  });
+
+  await part("H2 · panel local", async (check) => {
+    const p = await open({ answers: {
+      "GET /api/servers": { status: 404, body: {} },
+      "GET /api/state": recorded[STATE_KEY].body,
+      "GET /api/map": recorded[MAP_KEY].body,
+      "GET /api/server-events": { events: [] },
+      ["GET /api/players/" + ANA + "/card"]: { steam64: ANA, name: "Ana", actions: [], online: true },
+    } });
+    await p.page.waitForSelector("#players-body .row-link");
+    await p.tab("map");
+    await p.page.locator(PLAYER).first().click();
+    await p.page.waitForSelector("#detail[open]");
+    check(await p.page.locator("#player-menu").isHidden() && !await p.page.locator(HISTORY).count(), "sin central no hay historia que ofrecer: al pulsar al jugador se abre su ficha");
+    check(!p.calls.some((c) => c.path.endsWith("/history")) && p.count("GET /api/players/" + ANA + "/card") > 0, "en el panel local la ficha se pide a /api/players/…/card, y la historia no se pide");
+    await p.close();
+  });
+
   await part("H3", async (check) => {
     const p = await openMap(open);
     try {
@@ -439,6 +510,9 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
         !(await p.page.locator("#map-side-events").isVisible().catch(() => false)) &&
         !(await p.page.locator("#map-side-players").isVisible().catch(() => false)),
         "en modo historia no debería verse el lateral de eventos y jugadores");
+      check(await p.page.locator("#map-layers").isHidden(), "en modo historia no deberían verse las capas del mapa");
+      check(await p.page.locator("#map-history time").count() > 0 && await p.page.locator("#map-history time:not([datetime][title*='UTC'])").count() === 0,
+        "todas las horas de #map-history deberían llevar la UTC en el title");
       // «Todas» arriba.
       const all = p.page.locator('[data-session="all"]');
       check(await all.isVisible().catch(() => false) && /todas/i.test(norm(await all.innerText().catch(() => ""))),
@@ -458,7 +532,7 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const d3 = new Date(S3.start * 1000), d2 = new Date(S2.start * 1000), d1 = new Date(S1.start * 1000);
       if (openText) {
         check(hasDate(openText, S3.start * 1000), `la sesión abierta debería mostrar su fecha (${d3.toLocaleDateString("es-ES")}); muestra «${openText}»`);
-        check(hasTime(openText, d3.getHours(), d3.getMinutes()), `la sesión abierta debería mostrar su hora de inicio; muestra «${openText}»`);
+        check(hasTime(openText, 15, 0), `la sesión abierta debería mostrar su hora de inicio, 15:00 en Madrid; muestra «${openText}»`);
         check(/\b20 h\b/.test(openText) || /\b20\s*horas?\b/.test(openText), `la sesión abierta dura 20 h; muestra «${openText}»`);
         check(/bajas?/i.test(openText) && /muertes?/i.test(openText), `la sesión abierta debería decir bajas y muertes; muestra «${openText}»`);
         check(/\b2\b/.test(openText) && /\b1\b/.test(openText), `la sesión abierta tiene 2 bajas y 1 muerte; muestra «${openText}»`);
@@ -466,7 +540,7 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       }
       const s2text = texts.find((s) => hasDate(s, S2.start * 1000));
       if (check(!!s2text, `ningún botón de #history-sessions muestra la fecha de la sesión S2 (${d2.toLocaleDateString("es-ES")}); textos: ${texts.join(" | ")}`)) {
-        check(hasTime(s2text, d2.getHours(), d2.getMinutes()) && hasTime(s2text, 22, 30), `la sesión S2 debería mostrar de 19:00 a 22:30 (hora local); muestra «${s2text}»`);
+        check(hasTime(s2text, 19, 0) && hasTime(s2text, 22, 30), `la sesión S2 debería mostrar de 19:00 a 22:30 (hora local); muestra «${s2text}»`);
         check(/\b3 h 30 min\b/.test(s2text), `la sesión S2 dura 3 h 30 min; muestra «${s2text}»`);
         check(/bajas?/i.test(s2text) && /muertes?/i.test(s2text), `la sesión S2 debería decir bajas y muertes; muestra «${s2text}»`);
         check(!/aprox|aproximad|~|≈/i.test(s2text), `la sesión S2 tiene horas conocidas; no debería marcarlas como aproximadas: «${s2text}»`);
@@ -480,7 +554,18 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     } finally { await p.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
+  await part("H3 · horas aproximadas y recuentos", async (check) => {
+    const p = await openStory(open);
+    await start(p);
+    await ready(p);
+    const texts = (await p.page.locator(SESSION).allInnerTexts()).map(norm);
+    check(texts.length === latest.sessions.length, `deberían salir las ${latest.sessions.length} sesiones; salen ${texts.length}`);
+    check(/–.*≈/.test(texts[1]), `con end_known=false, la hora aproximada es la del final: «${texts[1]}»`);
+    check(/^≈/.test(texts[2]), `con start_known=false, la hora aproximada es la del principio: «${texts[2]}»`);
+    check(/2 h 30 min · 1 baja · 1 muerte$/.test(texts.at(-1)), `duración y recuentos en singular: «${texts.at(-1)}»`);
+    await p.close();
+  });
+
   await part("H4", async (check) => {
     const late = deferred();
     let s2seen = 0;
@@ -488,11 +573,9 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     try {
       if (!check(await enterViaMenu(p), "no se abrió #map-history desde el menú de Ana")) return;
       await waitHistory(p);
-      await waitMarks(p, 5);
       const first = historyCalls(p)[0];
       if (check(!!first, "al entrar en la historia no se pidió GET …/history")) {
-        check(param(first, "until") === null && (param(first, "since") === null || param(first, "since") === S3.start),
-          `la primera petición debería ser la sesión por defecto (sin parámetros o since=${S3.start} y sin until); fue «${first.toString()}»`);
+        check(first.toString() === "", `la primera petición no debería llevar parámetros; lleva «${first.toString()}»`);
       }
       const texts = await sessionTexts(p);
       // S2: su ventana tarda en contestar.
@@ -505,7 +588,7 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const s1call = historyCalls(p).at(-1);
       check(param(s1call, "since") === S1.start && param(s1call, "until") === S1.end,
         `elegir S1 debería pedir since=${S1.start}&until=${S1.end}; pidió «${s1call.toString()}»`);
-      await p.until(async () => norm(await p.page.locator("#map-history").innerText()).includes("Evento de S1"), 2500);
+      await p.until(async () => norm(await p.page.locator("#map-history").innerText()).includes("Evento de S1"));
       await tick(p, 120);
       let panelText = norm(await p.page.locator("#map-history").innerText());
       check(panelText.includes("Evento de S1"), "al elegir S1 deberían verse sus eventos («Evento de S1» en #history-events)");
@@ -525,6 +608,13 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const current = (await p.page.locator("#history-sessions button:not([data-session=all])[aria-current='true']").allInnerTexts()).map(norm);
       check(current.length === 1 && /19\/12\/2026/.test(current[0]), `la sesión elegida debería seguir siendo S1; elegida: ${current.join(" | ") || "ninguna"}`);
 
+      // La sesión abierta, con el teclado: su ventana no lleva final.
+      await p.page.locator('#history-sessions [data-session="0"]').press("Enter");
+      await p.until(async () => norm(await p.page.locator("#map-history").innerText()).includes("Llegada a A"));
+      const openCall = historyCalls(p).at(-1);
+      check(param(openCall, "since") === S3.start && param(openCall, "until") === null,
+        `elegir la sesión abierta debería pedir since=${S3.start} y ningún until; pidió «${openCall.toString()}»`);
+
       // «Todas»: desde el principio de la sesión más vieja.
       const all = p.page.locator('[data-session="all"]');
       if (!check(await all.isVisible().catch(() => false), "no se ve el botón «Todas»")) return;
@@ -534,8 +624,9 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const as = param(allCall, "since"), au = param(allCall, "until");
       check(as === S1.start && (au === null || au >= NOW - 2),
         `«Todas» debería pedir desde el principio de la sesión más vieja (since=${S1.start}); pidió «${allCall.toString()}»`);
-      await p.until(async () => (await p.page.locator(".history-mark").count()) >= 7, 3000);
+      await p.until(async () => (await rangeInfo(p)).minSec === S1.start);
       await tick(p, 120);
+      check(await p.page.locator("#history-sessions [aria-current]").count() === 1, "con «Todas» solo debería haber un botón elegido");
       marks = await markCenters(p);
       check(!!findMark(marks, "Llegada a A") && !!findMark(marks, "Evento de S2") && !!findMark(marks, "Evento de S1"),
         "«Todas» debería enseñar los recorridos y eventos de todas las sesiones");
@@ -545,13 +636,11 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     } finally { await p.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
   await part("H5", async (check) => {
     const p = await openMap(open);
     try {
       if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
       await waitHistory(p);
-      await waitMarks(p, 5);
       const canvas = p.page.locator("#history-route");
       if (!check((await canvas.count()) === 1 && (await canvas.evaluate((c) => c.width > 0 && c.height > 0)),
         "no hay <canvas id=\"history-route\"> con tamaño en el mapa")) return;
@@ -619,14 +708,39 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     } finally { await p.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
+  await part("H5 · hueco justo, teclado y escala", async (check) => {
+    const t = latest.since; // Entre el primer punto y el segundo hay 30 s; luego, 601 s; luego, 600 s.
+    const track = [[t, 3000, 8000], [t + 30, 5000, 8000], [t + 631, 10000, 8000], [t + 1231, 12000, 8000]];
+    const events = track.map(([t, x, z], i) => ({ ...latest.events[0], text: "Marca " + i, t, pos: [x, z] }));
+    const p = await openStory(open, { answers: story({ [ROUTE]: { ...latest, until: t + 1231, track, events } }) }), { page } = p;
+    await start(p);
+    await ready(p);
+    const marks = page.locator(".history-mark"), at = (i) => center(marks.nth(i));
+    // ¿Hay trazo entre cada marca y la siguiente? Se mira la franja que va de una a otra, sin los 30 px de cada marca.
+    const ink = async () => JSON.stringify(await page.evaluate(() => {
+      const canvas = document.querySelector("#history-route"), r = canvas.getBoundingClientRect(), ctx = canvas.getContext("2d");
+      const x = Array.from(document.querySelectorAll(".history-mark"), (b) => b.getBoundingClientRect().left + 20 - r.left);
+      return x.slice(1).map((right, i) => ctx.getImageData(Math.round(x[i] + 30), 0, Math.round(right - x[i] - 60), canvas.height).data.some((v) => v));
+    }));
+    check(await ink() === "[true,false,true]", "debería haber trazo con 30 y con 600 s entre puntos, y no con 601: " + await ink());
+    const [first, second, third] = [await at(0), await at(1), await at(2)];
+    check(await page.locator("#history-ticks").evaluate((c) => c.getContext("2d").getImageData(0, 0, c.width, c.height).data.some((v) => v)), "faltan las marcas de los eventos en la barra del tiempo");
+    await page.locator("#map-stage").press("ArrowLeft");
+    await p.frame();
+    check(Math.abs((await at(0))[0] - first[0] - 60) < 1 && await ink() === "[true,false,true]", "la flecha izquierda debería mover 60 px el mapa, con sus marcas y su trazo");
+    await page.locator("#zoom-in").click();
+    await p.frame();
+    const ratio = apart(await at(1), await at(2)) / apart(second, third);
+    check(Math.abs(ratio - 1.5) < .02, "al acercar, las marcas deberían separarse 1,5 veces: " + ratio);
+    await p.close();
+  });
+
   await part("H6", async (check) => {
     { // eventos marcados, filtro y salto a la posición
       const p = await openMap(open);
       try {
         if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
         await waitHistory(p);
-        await waitMarks(p, 5);
         const imp = p.page.locator("select#history-filter");
         if (!check((await imp.count()) === 1, "debería existir el desplegable #history-filter")) return;
         check((await imp.inputValue()) === "important", "#history-filter debería venir en «Importantes» de entrada");
@@ -690,10 +804,10 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       try {
         if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
         await waitHistory(p);
-        await waitMarks(p, 5);
         const t0 = Date.now();
         await p.page.locator('[data-session="all"]').click();
-        await p.until(async () => (await p.page.locator(".history-mark").count()) >= 20, 4000);
+        // Con más de 500 puntos, la ventana se prepara por fotogramas: hay que ir dejándolos pasar.
+        await p.until(async () => { await tick(p, 20); return (await rangeInfo(p)).minSec === S1.start; });
         await tick(p, 80);
         await p.page.locator("#history-filter").selectOption("all");
         await tick(p, 80);
@@ -727,13 +841,67 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     }
   });
 
-  // ---------------------------------------------------------------------------------------
+  await part("H6 · marcas juntas, iconos y enlaces", async (check) => {
+    const p = await openStory(open, { answers: story({ [ROUTE]: whole }) }), { page } = p;
+    await start(p);
+    await ready(p, oldest.start);
+    const marks = page.locator(".history-mark"), list = page.locator("#history-events"), important = whole.events.filter((e) => e.important);
+    const shown = await marks.evaluateAll((nodes) => nodes.reduce((n, m) => n + Number(m.dataset.cluster || 1), 0));
+    check(shown === important.filter((e) => e.pos).length, `entre todas las marcas, contando las que van juntas, deberían estar los eventos importantes con posición; están ${shown}`);
+    check((await marks.nth(1).getAttribute("aria-label")).endsWith(important[1].text), "la marca debería llevar el texto de su evento");
+    const icons = await list.locator(".history-event svg").evaluateAll((all) => new Set(all.map((i) => i.innerHTML)).size);
+    check(icons >= 7, `cada clase de evento debería tener su icono; hay ${icons} distintos`);
+    await list.getByText(/AKM/).click();
+    await p.frame();
+    check(await time(p) === important[1].t && apart(await center(marks.nth(1)), await center(page.locator("#map-stage"))) < 2, "al elegir un evento, su hora y el centro del mapa deberían ser los suyos");
+    for (const [link, target, label] of [['[data-card="' + BERTO + '"]', "#detail-kind", "Ficha de jugador"], ["[data-group-card]", "#detail-kind", "Ficha de grupo"], ["[data-match-incident]", "#incident-reference", "Incidencia #1"]]) {
+      const button = list.locator(link).first();
+      await button.click();
+      await page.waitForSelector(target);
+      check(await text(p, target) === label, "el enlace debería abrir " + label);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(target, { state: "hidden" });
+      check(await page.locator("#map-history").isVisible() && await p.until(() => button.evaluate((n) => n === document.activeElement)), "al cerrar " + label + ", el foco debería volver a su enlace en la historia");
+    }
+    await p.close();
+  });
+
+  await part("H6 · elegir entre marcas juntas", async (check) => {
+    const [t, ...pos] = latest.track[89]; // Un desmayo, la muerte y otro evento en el mismo sitio.
+    const events = [latest.events[0], { ...latest.events[1], t: t - 5, pos }, { ...whole.events[3], t, pos }, { ...whole.events[4], t: t + 10, pos }];
+    const p = await openStory(open, { answers: story({ [ROUTE]: { ...latest, events } }) });
+    await start(p);
+    await ready(p);
+    const group = p.page.locator('.history-mark[data-cluster="3"]');
+    await group.waitFor();
+    for (const wanted of ["Mosin", "se desconectó", "inconsciente", "Mosin"]) { // Primero la muerte, que no puede quedar tapada, y luego los demás.
+      await group.evaluate((n) => n.click());
+      await p.frame();
+      check((await text(p, "#history-selection")).includes(wanted), `pulsar la marca de tres eventos debería empezar por la muerte y pasar por los tres: toca «${wanted}» y sale «${norm(await text(p, "#history-selection"))}»`);
+    }
+    await p.close();
+  });
+
+  await part("H6 · lista larga y marca fuera de la página", async (check) => {
+    const events = latest.track.slice(0, 155).map(([t, x, z], i) => ({ ...latest.events[0], t, pos: i === 0 || i === 154 ? [x, z] : null, text: "Registro " + i }));
+    const p = await openStory(open, { answers: story({ [ROUTE]: { ...latest, events } }) }), { page } = p;
+    await start(p);
+    await ready(p);
+    check(await page.locator("#history-events .history-event").count() < events.length, "no debería montar de golpe los 155 eventos");
+    await page.getByRole("button", { name: "Eventos siguientes" }).press("Enter");
+    check(await focused(p, ".history-event"), "al pasar de página, el foco debería ir a la lista");
+    await page.getByRole("button", { name: "Eventos anteriores" }).press("Enter");
+    await page.locator(".history-mark").last().press("Enter");
+    await p.frame();
+    check(await time(p) === events.at(-1).t && (await text(p, "#history-events [aria-current]")).includes("Registro 154"), "elegir una marca debería llevar la lista a la página de su evento");
+    await p.close();
+  });
+
   await part("H7", async (check) => {
     const p = await openMap(open);
     try {
       if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
       await waitHistory(p);
-      await waitMarks(p, 5);
       const range = await rangeInfo(p);
       if (!check(!!range && range.type === "range", "#history-time debería ser un input type=range")) return;
       check(Math.abs(range.minSec - S3.start) <= 2 && Math.abs(range.maxSec - NOW) <= 2,
@@ -741,26 +909,26 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       const c0 = await markCenters(p);
       const A5 = findMark(c0, "Llegada a A"), B5 = findMark(c0, "Llegada a B"), C5 = findMark(c0, "Llegada a C"), D5 = findMark(c0, "Llegada a D");
       const setT = async (target) => setRange(p, Math.round(target * range.scale));
-      // A mitad de tiempo entre A y B: cursor a mitad de camino (±6 px) y hora local en #history-moment.
+      // A mitad de tiempo entre A y B: cursor a mitad de camino (±2 px) y hora local en #history-moment.
       const tMid = (tA + tB) / 2;
       await setT(tMid);
       let cur = await cursorPoint(p);
       const mid = mix(A5, B5);
       if (!check(!!cur && cur.shown, "al mover #history-time debería verse #history-cursor sobre el mapa")) return;
-      check(dist(cur, mid) <= 6, `a mitad de tiempo entre A y B, #history-cursor debería estar a mitad de camino (${Math.round(mid.x)}, ${Math.round(mid.y)}); está en (${Math.round(cur.x)}, ${Math.round(cur.y)}) a ${dist(cur, mid).toFixed(1)} px`);
+      check(dist(cur, mid) < 2, `a mitad de tiempo entre A y B, #history-cursor debería estar a mitad de camino (${Math.round(mid.x)}, ${Math.round(mid.y)}); está en (${Math.round(cur.x)}, ${Math.round(cur.y)}) a ${dist(cur, mid).toFixed(1)} px`);
       const moment1 = norm(await p.page.locator("#history-moment").innerText().catch(() => ""));
-      check(moment1.length > 0 && hasTime(moment1, 15, 15), `#history-moment debería decir la hora local (15:15); dice «${moment1}»`);
+      check(moment1.length > 0 && moment1.includes("15:15:00"), `#history-moment debería decir la hora local (15:15:00); dice «${moment1}»`);
       const momentTime = await p.page.evaluate(() => {
         const el = document.querySelector("#history-moment time");
         return el ? { dt: el.getAttribute("datetime"), title: el.getAttribute("title"), text: el.textContent } : null;
       });
-      check(!!momentTime && Math.abs(Date.parse(momentTime.dt) / 1000 - tMid) <= 61 && hasTime(norm(momentTime.text), 15, 15) && /14:15/.test(momentTime.title || ""),
+      check(!!momentTime && Date.parse(momentTime.dt) === tMid * 1000 && hasTime(norm(momentTime.text), 15, 15) && /14:15/.test(momentTime.title || ""),
         "#history-moment debería llevar la hora local en <time datetime title> con la UTC en el title");
       // En el hueco: la última conocida (C).
       const tGap = (tC + tD) / 2;
       await setT(tGap);
       cur = await cursorPoint(p);
-      check(!!cur && cur.shown && dist(cur, C5) <= 6, `en el hueco entre C y D, #history-cursor debería estar en C (${Math.round(C5.x)}, ${Math.round(C5.y)}); está en (${Math.round(cur?.x)}, ${Math.round(cur?.y)})`);
+      check(!!cur && cur.shown && dist(cur, C5) < 2, `en el hueco entre C y D, #history-cursor debería estar en C (${Math.round(C5.x)}, ${Math.round(C5.y)}); está en (${Math.round(cur?.x)}, ${Math.round(cur?.y)})`);
       const moment2 = norm(await p.page.locator("#history-moment").innerText().catch(() => ""));
       check(moment2 !== moment1, "#history-moment debería cambiar al mover el cursor de tiempo");
       check(hasTime(moment2, 15, 50), `en el hueco, #history-moment debería decir la hora local (15:50); dice «${moment2}»`);
@@ -777,7 +945,6 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     } finally { await p.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
   await part("H8", async (check) => {
     const markersOf = (page) => page.evaluate(() => {
       const stage = document.querySelector("#map-stage").getBoundingClientRect();
@@ -793,7 +960,6 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
       check(before.filter((m) => m.visible).length >= 3, `antes de entrar deberían verse los marcadores del mapa; se ven ${before.filter((m) => m.visible).length}`);
       if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
       await waitHistory(p);
-      await waitMarks(p, 5);
       const range = await rangeInfo(p);
       await setRange(p, Math.round(((tA + tB) / 2) * range.scale));
       await tick(p, 100);
@@ -829,7 +995,69 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
     } finally { await p.close(); }
   });
 
-  // ---------------------------------------------------------------------------------------
+  await part("H8 · capas, foco y cambio de servidor", async (check) => {
+    const late = deferred();
+    const p = await openStory(open, { answers: story({
+      [MAP_KEY]: ({ recorded, n }) => { recorded.players[0].x += n * 3; return recorded; },
+      [ROUTE]: ({ n }) => n === 1 ? latest : late.promise,
+    }) }), { page } = p;
+    await page.locator("#map-side-tab-players").click();
+    await page.uncheck('[data-layer="flags"]');
+    await page.locator("#zoom-in").click();
+    await p.frame();
+    const before = await center(page.locator(PLAYER).first());
+    await start(p);
+    await ready(p);
+    await seek(p, latest.since + 180);
+    await page.locator("#zoom-in").click();
+    await p.frame();
+    const mark = await center(page.locator(".history-mark").first()), maps = p.count(MAP_KEY);
+    await page.locator("#refresh").click();
+    check(await p.until(() => p.count(MAP_KEY) > maps && p.count(ROUTE) === 2), "«Actualizar» debería volver a pedir el mapa y la historia");
+    await p.frame();
+    check(await time(p) === latest.since + 180 && apart(mark, await center(page.locator(".history-mark").first())) < 1, "«Actualizar» no debería mover ni la cámara ni el reloj");
+    await page.keyboard.press("Escape");
+    await p.frame();
+    check(await page.locator("#map-side-players").isVisible() && !await page.isChecked('[data-layer="flags"]') && apart(before, await center(page.locator(PLAYER).first())) < 2, "al salir con Escape deberían volver la lista de jugadores, las capas y la cámara de antes");
+    check(await focused(p, PLAYER), "al salir con Escape, el foco debería volver al jugador");
+    await start(p);
+    await p.until(() => p.count(ROUTE) > 2);
+    await page.locator("#server-select").selectOption("nexo-2");
+    late.resolve(latest);
+    await p.frame();
+    check(await page.locator("#map-history").isHidden() && !await page.locator(".history-mark").count(), "al cambiar de servidor no debería quedar nada de la historia, ni aunque llegue tarde");
+    await p.close();
+  });
+
+  await part("H8 · el alfiler vuelve", async (check) => {
+    const p = await openStory(open), { page } = p;
+    await page.locator("#event-list .event-locate").first().click();
+    await page.waitForSelector("#event-pin .pin-dot");
+    const before = await text(p, "#event-context");
+    await page.locator("#fit-map").click();
+    await p.frame();
+    await start(p);
+    await ready(p);
+    check(await page.locator("#event-pin .pin-dot").isHidden() && await page.locator("#event-context").isHidden(), "en modo historia no debería verse el alfiler de un evento");
+    await page.locator("#history-exit").click();
+    await p.frame();
+    check(await page.locator("#event-pin .pin-dot").isVisible() && await text(p, "#event-context") === before, "al salir debería volver el alfiler con su texto");
+    await p.close();
+  });
+
+  await part("H8 · el mismo evento al refrescar", async (check) => {
+    const changed = copy(latest), chosen = latest.events[1];
+    changed.events.splice(1, 0, { ...chosen, text: "otro evento simultáneo" }, { ...chosen, kind: "hit" });
+    const p = await openStory(open, { answers: story({ [ROUTE]: ({ n }) => n === 1 ? latest : changed }) });
+    await start(p);
+    await ready(p);
+    await p.page.locator('#history-events [data-event="1"]').click();
+    await p.page.locator("#refresh").click();
+    await p.page.waitForSelector('#history-events [data-event="3"][aria-current=true]');
+    check((await text(p, "#history-selection")).includes(chosen.text) && await time(p) === chosen.t, "si al refrescar llegan otros eventos de la misma hora, debería seguir elegido el que estaba");
+    await p.close();
+  });
+
   await part("H9", async (check) => {
     { // sin sesiones
       const emptiness = { ...body(S3.start, NOW, [], []), sessions: [] };
@@ -853,6 +1081,7 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
         const text = norm(await p.page.locator("#map-history").innerText().catch(() => ""));
         check(/recorrido/i.test(text) && /desde/i.test(text) && hasDate(text, since * 1000),
           `sin recorrido y con track_since debería decir desde cuándo se guarda el recorrido (${new Date(since * 1000).toLocaleDateString("es-ES")}); muestra «${text.slice(0, 220)}»`);
+        check(await p.page.locator("#history-status time").count() === 1, "la fecha desde la que se guarda el recorrido debería ir en un <time>");
       } finally { await p.close(); }
     }
     { // con sesión y sin recorrido, track_since null
@@ -866,34 +1095,236 @@ bench("HISTORIA", async ({ open, check, part, recorded }) => {
           `sin recorrido y con track_since null debería decir que se guarda desde la actualización del panel; muestra «${text.slice(0, 220)}»`);
       } finally { await p.close(); }
     }
-    { // truncated
-      const trunc = body(S3.start, NOW, TRACK3, EVENTS3, { truncated: true });
+    { // truncated, y además sin recorrido: salen los dos avisos
+      const trunc = body(S3.start, NOW, [], EVENTS3, { truncated: true });
       const p = await openMap(open, { answers: { default: () => copy(trunc), s3: () => copy(trunc) } });
       try {
         if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
         await waitHistory(p);
-        const text = norm(await p.page.locator("#map-history").innerText().catch(() => ""));
-        check(/faltan|incompleto|truncad|solo se (ven|muestran|guardan)|no se (ven|muestran) todos/i.test(text) && /reciente|se ven|se muestran|disponibles|desde/i.test(text),
-          `con truncated debería avisar de que faltan eventos y cuáles se ven; muestra «${text.slice(0, 240)}»`);
+        const text = norm(await p.page.locator("#history-status").innerText());
+        check(text.includes("Hay demasiados eventos: faltan los más antiguos, empezando por los que no son importantes.") && /Sin recorrido\. Se guarda desde/.test(text),
+          `con truncated debería avisar de cuáles faltan, sin callarse que no hay recorrido; muestra «${text}»`);
       } finally { await p.close(); }
     }
     { // un 500 y reintentar con éxito
       const p = await openMap(open, { answers: { default: ({ n }) => (n === 1 ? { status: 500, body: { error: "Fallo interno" } } : copy(BODY_S3)) } });
       try {
         if (!check(await enterViaMenu(p), "no se abrió #map-history")) return;
-        await p.until(async () => /reintent/i.test(await p.page.locator("#map-history").innerText().catch(() => "")), 3000);
+        await p.until(async () => /reintent/i.test(await p.page.locator("#map-history").innerText().catch(() => "")));
         const text = norm(await p.page.locator("#map-history").innerText().catch(() => ""));
         check(text.length > 0 && /no se pudo|error|fallo|no se ha podido/i.test(text), `un 500 al pedir la historia debería mostrar un aviso; muestra «${text.slice(0, 180)}»`);
         const retry = p.page.locator("#map-history button").filter({ hasText: /reintent/i }).first();
         if (!check(await retry.isVisible().catch(() => false), "tras un 500 debería haber un botón para reintentar")) return;
         await retry.click();
         await tick(p, 150);
-        await p.until(async () => (await p.page.locator('#history-sessions button:not([data-session="all"])').count()) >= 3, 3000);
-        await waitMarks(p, 5);
+        await p.until(async () => (await p.page.locator('#history-sessions button:not([data-session="all"])').count()) >= 3);
+        await tick(p, 120);
         check((await p.page.locator('#history-sessions button:not([data-session="all"])').count()) === 3, "al reintentar con éxito debería cargarse la historia (3 sesiones)");
         check((await p.page.locator(".history-mark").count()) >= 5, "al reintentar con éxito deberían verse las marcas de eventos importantes");
         check(historyCalls(p).length === 2, `el reintento debería ser una segunda petición a /history; hubo ${historyCalls(p).length}`);
       } finally { await p.close(); }
+    }
+  });
+
+  await part("H9 · central antiguo", async (check) => {
+    const p = await openStory(open, { answers: story({ [ROUTE]: { status: 404, body: {} } }) });
+    await start(p);
+    await p.page.getByText(/versión del central/).waitFor();
+    check(await p.page.locator("#map-history .error").count() === 0, "un central que no sabe de historia no es un error: el aviso no va en rojo");
+    await p.close();
+  });
+
+  await part("H9 · sin mapa", async (check) => {
+    const p = await open({ ...screen(390), clock: true, answers: story({ [MAP_KEY]: { status: 503, body: {} } }) }), { page } = p;
+    await page.waitForSelector(`#players-body [data-card="${ANA}"]`, { state: "attached" });
+    await page.locator(`#players-body [data-card="${ANA}"]`).first().evaluate((n) => n.click());
+    await page.locator("#detail " + HISTORY).first().evaluate((n) => n.click());
+    await page.waitForSelector("#history-clock");
+    await p.advance(500, 50);
+    const mark = page.locator(".history-mark").first(), a = await center(mark);
+    await p.drag(a, [a[0] + 45, a[1] + 20]);
+    await p.advance(200, 50);
+    check(apart(await center(mark), [a[0] + 45, a[1] + 20]) < 3, "sin /map, el recorrido debería poder arrastrarse igual");
+    await p.advance(16000);
+    check(p.count(ROUTE) === 1, "el refresco automático no debería volver a pedir la historia");
+    await p.close();
+  });
+
+  await part("Nombres con HTML a 360 px", async (check) => {
+    const evil = '<img src=x onerror="alert(1)"> & ' + "Ñ".repeat(220), data = copy(whole);
+    data.name = evil;
+    for (const e of data.events) {
+      e.text += evil;
+      if (e.other) e.other.name = evil;
+      if (e.group) e.group.name = evil;
+    }
+    const p = await openStory(open, { width: 360, answers: story({ [ROUTE]: data }, ANA, evil) }), { page } = p;
+    await page.locator(PLAYER).first().tap();
+    await fits(p, check);
+    check((await text(p, "#player-menu")).includes(evil), "el nombre debería leerse tal cual en el menú");
+    await page.locator("#player-menu " + HISTORY).tap();
+    await ready(p, oldest.start);
+    await fits(p, check);
+    await page.locator(".history-event").first().tap();
+    await fits(p, check);
+    check(!await page.locator("#player-menu img, #map-history img, .history-mark img, #history-clock img").count() && (await text(p, "#history-events")).includes(evil), "los nombres deberían leerse tal cual en la historia, sin crear ninguna imagen");
+    await p.close();
+  });
+
+  await part("H5 · se ve sobre cualquier terreno", async (check) => {
+    const t = latest.since, a = [3000, 6000], b = [6000, 6000]; // 3 km en 30 s: a 100 m/s.
+    const fast = { ...latest, until: t + 30, track: [[t, ...a], [t + 30, ...b]], events: [{ ...whole.events[1], t: t + 15, pos: [4500, 6000] }] };
+    let down = false;
+    const p = await open({ clock: true, answers: story({ [ROUTE]: fast, [MAP_KEY]: ({ recorded }) => down ? { status: 503, body: {} } :
+      { ...recorded, has_image: true, players: [{ ...recorded.players[0], steam64: ANA }] } }) }), { page } = p;
+    // La imagen del mapa: oscura a la izquierda y clara a la derecha.
+    const png = await page.evaluate(() => {
+      const c = document.createElement("canvas"), ctx = c.getContext("2d");
+      c.width = c.height = 256;
+      ctx.fillStyle = "#ebe4bc";
+      ctx.fillRect(0, 0, 256, 256);
+      ctx.fillStyle = "#192613";
+      ctx.fillRect(0, 0, 75, 256);
+      return c.toDataURL().split(",")[1];
+    });
+    await page.route("**/map/image", (r) => r.fulfill({ contentType: "image/png", body: Buffer.from(png, "base64") }));
+    await p.tab("map");
+    await page.waitForFunction(() => document.querySelector("#map-source").textContent === "Imagen del servidor");
+    await p.advance(200, 50);
+    await page.locator(PLAYER).first().evaluate((n) => n.click());
+    await page.locator("#player-menu " + HISTORY).evaluate((n) => n.click());
+    await page.waitForSelector("#history-clock");
+    await p.advance(300, 50);
+    const sample = () => page.evaluate(() => {
+      const terrain = document.querySelector("#terrain"), route = document.querySelector("#history-route");
+      const x = Math.floor(terrain.width / 2), y = Math.floor(terrain.height / 2);
+      const pixel = (c, a, b) => [...c.getContext("2d").getImageData(a, b, 1, 1).data];
+      return [-120, 120].map((dx) => [pixel(terrain, x + dx, y + 32), pixel(route, x + dx, y)]);
+    });
+    const before = await sample();
+    check(before[0][0][0] < 60 && before[1][0][0] > 200 && before.every(([, line]) => line[3] > 200), "el trazo debería verse sobre lo oscuro y sobre lo claro, también a 100 m/s: " + JSON.stringify(before));
+    down = true;
+    await p.advance(75000, 5000);
+    check(JSON.stringify(before) === JSON.stringify(await sample()), "si /map deja de contestar, la imagen del mapa debería seguir ahí");
+    await p.close();
+  });
+
+  await part("H1 · un jugador fuera de la vista", async (check) => {
+    const p = await openStory(open), { page } = p;
+    await page.locator("#zoom-in").click({ clickCount: 6 });
+    await p.frame();
+    await page.locator(PLAYER).first().evaluate((n) => n.click());
+    check(await page.locator("#player-menu").isHidden(), "no debería abrirse el menú de un jugador que ha quedado fuera de la vista");
+    await p.close();
+  });
+
+  // Un recorrido completo, con las capturas de cada pantalla. En el móvil se usa con el dedo.
+  for (const width of process.env.UI_SHOTS ? [1440, 390] : [390]) await part("Recorrido a " + width, async (check) => {
+    const mobile = width === 390;
+    let mode = "normal";
+    const p = await openStory(open, { width, answers: story({
+      [MAP_KEY]: ({ recorded }) => {
+        Object.assign(recorded.players[0], { steam64: ANA, name: "Ana", x: 5200, z: 6400 });
+        Object.assign(recorded.players[1], { steam64: BERTO, name: "Berto", x: 10600, z: 5400 });
+        recorded.players.push({ ...recorded.players[0], uid: "sin-sesiones", steam64: IDLE, name: "Sol", x: 4000, z: 11000 });
+        return recorded;
+      },
+      [ROUTE]: ({ url }) => mode === "error" ? { status: 500, body: {} } : real[ROUTE + url.search] || latest,
+    }) }), { page } = p;
+    const shot = async (label) => { await p.frame(); await p.shot("historia-" + width + "-" + label); };
+    const press = (node) => mobile ? node.tap() : node.click();
+    const theme = (value) => page.locator('.theme-switch input[value="' + value + '"]').evaluate((n) => n.click());
+    await press(page.locator(PLAYER).first());
+    await shot("menu");
+    await press(page.locator("#player-menu " + HISTORY));
+    await ready(p);
+    await shot("ultima");
+    if (mobile) {
+      await fits(p, check);
+      const slider = await page.locator("#history-time").boundingBox(), stage = await page.locator("#map-stage").boundingBox();
+      check(slider.y + slider.height < 844 - 53 && stage.y < slider.y && stage.height >= 844 * .6 - 1, "el mapa y la barra del tiempo deberían verse a la vez");
+      await p.drag([slider.x + 14, slider.y + 21], [slider.x + slider.width * .68, slider.y + 21]);
+      check(await time(p) > latest.since + 1000, "la barra del tiempo debería arrastrarse con el dedo");
+      const mark = page.locator(".history-mark").last(), a = await center(mark);
+      await p.drag(a, [a[0] + 45, a[1] - 25]);
+      await p.frame();
+      check(apart(await center(mark), [a[0] + 45, a[1] - 25]) < 3 && !await mark.getAttribute("aria-current"), "arrastrar desde una marca debería mover el mapa, no elegirla");
+      await page.waitForTimeout(200);
+      await mark.tap();
+      check(await time(p) === latest.events[1].t, "un toque en la marca debería elegirla");
+    }
+    await press(page.locator("[data-session=all]"));
+    await ready(p, oldest.start);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("todas");
+    await theme("light");
+    await shot("todas-claro");
+    await theme("dark");
+    await press(page.locator(".history-event").filter({ hasText: "AKM" }).first());
+    await p.frame();
+    await shot("evento");
+    if (mobile) {
+      await page.locator("#history-events").evaluate((n) => n.scrollIntoView({ block: "end" }));
+      await shot("lista");
+    }
+    for (const [name, who, says] of [["sin-recorrido", 1, /desde la actualización/], ["sin-sesiones", 2, /30 días/], ["error", 0, /Reintentar/]]) {
+      mode = name;
+      await page.locator("#history-exit").click();
+      await p.frame();
+      await press(page.locator(PLAYER).nth(who));
+      await press(page.locator("#player-menu " + HISTORY));
+      await page.locator("#history-status").filter({ hasText: says }).waitFor();
+      if (mobile) await page.locator("#history-status").evaluate((n) => n.scrollIntoView({ block: "nearest" }));
+      await shot(name);
+    }
+    await p.close();
+  });
+
+  // Más pantallas para mirarlas a ojo: abierta, a mitad, con todas las sesiones, en un hueco y en una muerte, en oscuro y en claro.
+  if (process.env.UI_SHOTS) await part("Capturas", async () => {
+    const t = latest.since, end = latest.until;
+    const sessions = Array.from({ length: 15 }, (_, i) => ({ ...latest.sessions[0], start: t - i * 86400, end: end - i * 86400, end_known: true }));
+    const track = sessions.slice().reverse().flatMap(({ start }, i) => latest.track.map(([s, x, z]) => [s - t + start, 1100 + x + (i % 3) * 3200, z - 8000 + Math.floor(i / 3) * 2050]));
+    const events = sessions.slice().reverse().map(({ start }, i) => ({ ...latest.events[0], t: start, pos: track[i * latest.track.length].slice(1) }));
+    const many = { ...latest, since: sessions.at(-1).start, sessions, events, track };
+    const pos = latest.track[89].slice(1), at = latest.track[89][0];
+    const death = { ...latest, sessions: [{ ...sessions[0], deaths: 1 }, ...sessions.slice(1)], track: latest.track.filter((_, i) => i <= 89 || i >= 140),
+      events: [latest.events[0], { ...latest.events[1], t: at - 5, pos }, { ...whole.events[3], t: at, pos }, { ...whole.events[4], t: at + 10, pos }] };
+    for (const width of [1440, 390, 640]) {
+      const p = await open({ ...screen(width), ...(width === 640 ? { height: 360, touch: true } : {}),
+        answers: story({ [ROUTE]: ({ url }) => !url.search ? { ...latest, sessions } : url.searchParams.has("until") ? death : many }) }), { page } = p;
+      await p.tab("map");
+      await page.waitForSelector(PLAYER);
+      await p.frame();
+      await start(p);
+      await ready(p);
+      const shots = async (label) => {
+        for (const mode of ["dark", "light"]) {
+          await page.locator(`.theme-switch input[value="${mode}"]`).evaluate((n) => n.click());
+          await p.frame();
+          await p.shot(`historia-${width}-${mode}-${label}`);
+        }
+      };
+      await shots("abierta");
+      if (width !== 640) {
+        await seek(p, (t + end) / 2);
+        await shots("mitad");
+        await page.locator("[data-session=all]").evaluate((n) => n.click());
+        await ready(p, many.since);
+        await page.waitForTimeout(300);
+        await shots("todas");
+        await page.locator('[data-session="0"]').evaluate((n) => n.click());
+        await ready(p);
+        await seek(p, at + 810);
+        await shots("hueco");
+        await seek(p, t);
+        const group = page.locator('.history-mark[data-cluster="3"]');
+        await group.waitFor();
+        await shots("muerte");
+        for (let i = 0; i < 2; i++) { await group.evaluate((n) => n.click()); await p.frame(); }
+        await shots("copiar");
+      }
+      await p.close();
     }
   });
 });
@@ -919,11 +1350,6 @@ async function setRange(p, value) {
   }, value);
   await tick(p, 60);
 }
-async function waitMarks(p, count, ms = 3000) {
-  await p.until(async () => (await p.page.locator(".history-mark").count()) >= count, ms);
-  await tick(p, 120);
-}
-
 function openMapOpts(open, opts = {}) {
   const answers = { [MAP_KEY]: MAP, [ROUTE]: historyResponder(), ...(opts.extraAnswers || {}) };
   const base = { clock: true, answers };

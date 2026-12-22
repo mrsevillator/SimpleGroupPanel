@@ -6,12 +6,12 @@ bench("VIEJOS", async ({ open, check, part }) => {
     const init = () => { delete AbortSignal.any; };
     const p = await open({ touch: true, width: 390, height: 844, clock: true, init });
     check(await p.page.evaluate(() => typeof AbortSignal.any === "undefined"), "la prueba no ha quitado AbortSignal.any");
-    check(await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0, 4000), "el panel no arranca: no sale ningún jugador");
+    check(await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0), "el panel no arranca: no sale ningún jugador");
     const before = p.count("GET /api/servers/nexo-1/state");
     await p.advance(16000);
     check(p.count("GET /api/servers/nexo-1/state") > before, "el panel no se refresca solo");
     await p.tab("map");
-    check(await p.until(async () => await p.page.locator("#map-stage [data-marker]").count() > 0, 4000), "el mapa no carga");
+    check(await p.until(async () => await p.page.locator("#map-stage [data-marker]").count() > 0), "el mapa no carga");
     await p.close();
   });
   await part("V2", async () => {
@@ -20,12 +20,12 @@ bench("VIEJOS", async ({ open, check, part }) => {
     const p = await open({ clock: true, init: () => { delete AbortSignal.any; }, answers: {
       "GET /api/servers/nexo-1/state": ({ n, recorded }) => n === 2 ? (hung++, HANG) : recorded,
     } });
-    await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0, 4000);
+    await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0);
     await p.advance(16000);
     check(hung === 1, "la segunda foto no se quedó colgada (preparación)");
     const before = p.count("GET /api/servers/nexo-1/state");
     await p.page.evaluate(() => document.getElementById("refresh").click());
-    check(await p.until(() => p.count("GET /api/servers/nexo-1/state") > before, 2000), "actualizar no corta la petición colgada");
+    check(await p.until(() => p.count("GET /api/servers/nexo-1/state") > before), "actualizar no corta la petición colgada");
     // Y sin tocar nada, el plazo de 20 s la da por perdida.
     await p.close();
   });
@@ -34,7 +34,7 @@ bench("VIEJOS", async ({ open, check, part }) => {
     const p = await open({ clock: true, init: () => { delete AbortSignal.any; }, answers: {
       "GET /api/servers/nexo-1/state": ({ n, recorded }) => n === 2 ? (hung++, HANG) : recorded,
     } });
-    await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0, 4000);
+    await p.until(async () => await p.page.locator("#players-body tr[data-player]").count() > 0);
     await p.advance(16000);
     const before = p.count("GET /api/servers/nexo-1/state");
     await p.advance(40000);

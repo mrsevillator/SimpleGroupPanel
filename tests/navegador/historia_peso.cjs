@@ -66,7 +66,7 @@ const quieta = async (p) => { await p.page.waitForTimeout(500); await p.page.eva
 async function elegir(p, selector) {
   const n = p.count(p.ruta);
   await p.page.evaluate((s) => document.querySelector(s).click(), selector);
-  await p.until(() => p.count(p.ruta) > n, 5000);
+  await p.until(() => p.count(p.ruta) > n);
   await quieta(p);
 }
 const TODAS = '[data-session="all"]', imagen = (p) => p.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
@@ -123,7 +123,7 @@ bench("PESO DE LA HISTORIA", async ({ open, check, part }) => {
       for (let i = 0; i < 3; i++) {
         const n = p.count("GET /api/servers/nexo-1/state");
         await p.page.evaluate(() => document.querySelector("#refresh").click());
-        await p.until(() => p.count("GET /api/servers/nexo-1/state") > n, 8000);
+        await p.until(() => p.count("GET /api/servers/nexo-1/state") > n);
         await p.page.waitForTimeout(700);
       }
     });

@@ -388,11 +388,17 @@ async function orientations(p, check) {
 
 // M7. A 1440 px nada se mueve sin querer: cada pieza está donde dice escritorio.json y mide lo mismo. Si el cambio es a propósito,
 // ACTUALIZA=1 SOLO=M7 node tests/navegador/movil.cjs lo vuelve a grabar, y el fichero va en la misma PR.
+// Se mide con letras sin ancho: el de un texto cambia de un ordenador a otro con la fuente y el suavizado de Windows, y las cajas no.
 async function desktop(p, check) {
   const { page } = p, file = path.join(__dirname, "escritorio.json"), now = {};
   await page.waitForSelector("#players-body .row-link");
   await page.waitForSelector("#server-bans-body tr");
   check(!await page.isVisible(bar) && !await page.isVisible(sheet), "la barra y la hoja del móvil se ven en escritorio");
+  await page.evaluate(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('@font-face { font-family: "Sin ancho"; src: local("Arial"), local("Liberation Sans"); size-adjust: 0%; } *, ::before, ::after { font-family: "Sin ancho" !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  });
   for (const id of views) {
     await p.tab(id);
     await settle(page, id);

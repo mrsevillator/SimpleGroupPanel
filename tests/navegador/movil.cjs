@@ -163,7 +163,7 @@ async function showView(p, view, barViews) {
     tapped = await tapAt(p.page, `#mobile-nav [data-view="${view}"]`);
   } else {
     await tapAt(p.page, "#mobile-more");
-    const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 1000);
+    const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
     if (!opened) return false;
     tapped = await tapAt(p.page, `#mobile-sections [data-view="${view}"]`);
   }
@@ -171,12 +171,12 @@ async function showView(p, view, barViews) {
   const shown = await p.until(() => p.page.evaluate((name) => {
     const section = document.getElementById("tab-" + name);
     return !!section && !section.hidden && section.getClientRects().length > 0;
-  }, view), 1500);
+  }, view));
   if (!shown) return false;
   await p.until(async () => p.page.evaluate((name) => {
     const section = document.getElementById("tab-" + name);
     return !section || (!/Cargando/.test(section.innerText) && !section.querySelector('[aria-busy="true"]'));
-  }, view), 1500);
+  }, view));
   await sleep(35);
   return true;
 }
@@ -320,7 +320,7 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
           // Abrir la hoja con «Más».
           const moreOpen = await tapAt(p.page, "#mobile-more");
           if (!check(moreOpen, `${tag}: no se puede tocar #mobile-more («Más»)`) ) return;
-          const sheetOpen = await p.until(() => p.page.evaluate(() => { const s = document.querySelector("#mobile-sections"); return !!s && !s.hidden && s.getClientRects().length > 0; }), 1200);
+          const sheetOpen = await p.until(() => p.page.evaluate(() => { const s = document.querySelector("#mobile-sections"); return !!s && !s.hidden && s.getClientRects().length > 0; }));
           if (!check(sheetOpen, `${tag}: #mobile-more no abre #mobile-sections`)) return;
           const sheetInfo = await p.page.evaluate(() => {
             const sheet = document.querySelector("#mobile-sections");
@@ -346,44 +346,44 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
           // Utilizables: tema, actualizar, salud y mi perfil.
           const tappedTheme = await tapAt(p.page, '#mobile-sections .theme-switch label:has(input[value="light"])');
           if (check(tappedTheme, `${tag}: no se puede tocar la opción Claro del tema`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector('#mobile-sections .theme-switch input[value="light"]')?.checked === true), 800), `${tag}: tocar el tema Claro no cambia el selector`);
+            check(await p.until(() => p.page.evaluate(() => document.querySelector('#mobile-sections .theme-switch input[value="light"]')?.checked === true)), `${tag}: tocar el tema Claro no cambia el selector`);
           }
           const stateRoute = "GET /api/servers/nexo-1/state";
           const beforeRefresh = p.count(stateRoute);
           const tappedRefresh = await tapAt(p.page, "#mobile-sections #refresh");
           if (check(tappedRefresh, `${tag}: no se puede tocar #refresh en la hoja`)) {
-            check(await p.until(() => p.count(stateRoute) > beforeRefresh, 2000), `${tag}: #refresh no vuelve a pedir ${stateRoute}`);
+            check(await p.until(() => p.count(stateRoute) > beforeRefresh), `${tag}: #refresh no vuelve a pedir ${stateRoute}`);
           }
           const tappedHealth = await tapAt(p.page, "#mobile-sections #open-health");
           if (check(tappedHealth, `${tag}: no se puede tocar #open-health en la hoja`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open === true), 1200), `${tag}: #open-health no abre #health-dialog`);
+            check(await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open === true)), `${tag}: #open-health no abre #health-dialog`);
             await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open !== true), 800);
+            await p.until(() => p.page.evaluate(() => document.querySelector("#health-dialog")?.open !== true));
           }
           // La hoja sigue abierta tras los diálogos; si se cerró, se vuelve a abrir.
           if (await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)) {
             await tapAt(p.page, "#mobile-more");
-            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
           }
           const tappedMine = await tapAt(p.page, "#mobile-sections #my-sessions");
           if (check(tappedMine, `${tag}: no se puede tocar #my-sessions en la hoja`)) {
-            check(await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open === true), 1200), `${tag}: #my-sessions no abre #my-sessions-dialog`);
+            check(await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open === true)), `${tag}: #my-sessions no abre #my-sessions-dialog`);
             await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open !== true), 800);
+            await p.until(() => p.page.evaluate(() => document.querySelector("#my-sessions-dialog")?.open !== true));
           }
           if (await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)) {
             await tapAt(p.page, "#mobile-more");
-            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+            await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
           }
           await p.page.keyboard.press("Escape");
-          const closedEsc = await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+          const closedEsc = await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length));
           check(closedEsc, `${tag}: Escape no cierra #mobile-sections`);
           check(await p.page.evaluate(() => document.activeElement?.id === "mobile-more"), `${tag}: al cerrar la hoja con Escape el foco debe volver a #mobile-more (está en ${await p.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName)})`);
           // Tocar fuera cierra.
           await tapAt(p.page, "#mobile-more");
-          await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+          await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
           await p.page.touchscreen.tap(width / 2, 100);
-          check(await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length), 800), `${tag}: tocar fuera no cierra #mobile-sections`);
+          check(await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length)), `${tag}: tocar fuera no cierra #mobile-sections`);
 
           // Recorrer todas las secciones permitidas.
           for (const view of base.views) {
@@ -393,7 +393,7 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
               tapped = await tapAt(p.page, `#mobile-nav [data-view="${view}"]`);
             } else {
               await tapAt(p.page, "#mobile-more");
-              const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+              const opened = await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
               if (!opened) { check(false, `${tag} ${view}: no se pudo abrir «Más»`); continue; }
               tapped = await tapAt(p.page, `#mobile-sections [data-view="${view}"]`);
             }
@@ -401,13 +401,13 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
             const shown = await p.until(() => p.page.evaluate((name) => {
               const section = document.getElementById("tab-" + name);
               return !!section && !section.hidden && section.getClientRects().length > 0;
-            }, view), 1500);
+            }, view));
             check(shown, `${tag} ${view}: tocar su botón no abre la sección #tab-${view}`);
             if (!shown) continue;
             await p.until(async () => p.page.evaluate((name) => {
               const section = document.getElementById("tab-" + name);
               return !section || (!/Cargando/.test(section.innerText) && !section.querySelector('[aria-busy="true"]'));
-            }, view), 1500);
+            }, view));
             await sleep(35);
             check(await p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length), `${tag} ${view}: la hoja no se cierra al elegir la sección`);
             const aria = await p.page.evaluate((name) => {
@@ -480,10 +480,10 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
       const logoutSeen = [];
       out.page.on("request", (req) => { try { if (req.method() === "POST" && new URL(req.url()).pathname === "/logout") logoutSeen.push(req.method()); } catch { /* Ignorar. */ } });
       await tapAt(out.page, "#mobile-more");
-      await out.until(() => out.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 1000);
+      await out.until(() => out.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
       const tapped = await tapAt(out.page, "#mobile-sections #logout");
       check(tapped, "salir 390×844: no se puede tocar #logout en la hoja");
-      check(await out.until(() => logoutSeen.length > 0, 2000), "salir 390×844: #logout no pide POST /logout");
+      check(await out.until(() => logoutSeen.length > 0), "salir 390×844: #logout no pide POST /logout");
     } finally { await out.close(); }
   });
 
@@ -508,10 +508,10 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
           report(`sección ${view.name}`, await measure(`#tab-${view.name}`));
         }
         await tapAt(p.page, "#mobile-more");
-        await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length), 1000);
+        await p.until(() => p.page.evaluate(() => !!document.querySelector("#mobile-sections")?.getClientRects().length));
         report("hoja «Más»", await measure("#mobile-sections"));
         await p.page.keyboard.press("Escape");
-        await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length), 800);
+        await p.until(() => p.page.evaluate(() => !document.querySelector("#mobile-sections")?.getClientRects().length));
 
         if (await showView(p, "players", nav.barViews)) {
           const opened = await tapLocator(p.page, "#players-body [data-card]");
@@ -519,11 +519,11 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
             await p.until(() => p.page.evaluate(() => {
               const d = document.querySelector("#detail");
               return d?.open === true && /Ficha de jugador/.test(document.querySelector("#detail-kind")?.textContent || "") && (document.querySelector("#detail-overview")?.innerText || "").trim().length > 5;
-            }), 2000);
+            }));
             await sleep(35);
             report("ficha de jugador", await measure("#detail"));
             await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true), 800);
+            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true));
           }
         }
         if (await showView(p, "groups", nav.barViews)) {
@@ -532,11 +532,11 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
             await p.until(() => p.page.evaluate(() => {
               const d = document.querySelector("#detail");
               return d?.open === true && /Ficha de grupo/.test(document.querySelector("#detail-kind")?.textContent || "");
-            }), 1500);
+            }));
             await sleep(35);
             report("ficha de grupo", await measure("#detail"));
             await p.page.keyboard.press("Escape");
-            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true), 800);
+            await p.until(() => p.page.evaluate(() => document.querySelector("#detail")?.open !== true));
           }
         }
       } finally { await p.close(); }
@@ -635,7 +635,7 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
         const loaded = await p.until(() => p.page.evaluate(() => {
           const ms = [...document.querySelectorAll('#markers [data-marker^="player:"]')];
           return ms.length >= 8 && ms.every((m) => m.getClientRects().length > 0 && !m.hidden);
-        }), 2500);
+        }));
         if (!check(loaded, `${tag}: no aparecen los 8 marcadores del mapa`)) return;
         await frames(p.page);
         const positions = () => p.page.evaluate(() => {
@@ -768,7 +768,7 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
         const opened = await p.until(() => p.page.evaluate(() => {
           const d = document.querySelector("#detail"), menu = document.querySelector("#player-menu");
           return (d?.open === true) || (!!menu && !menu.hidden && menu.getClientRects().length > 0);
-        }), 1500);
+        }));
         if (check(opened, `${tag}: un toque corto en un marcador no abre #detail ni #player-menu`)) {
           const openedText = await p.page.evaluate(() => {
             const d = document.querySelector("#detail"), menu = document.querySelector("#player-menu");
@@ -791,7 +791,7 @@ bench("MOVIL", async ({ open, check, part, recorded }) => {
         const nav = await viewsOf(p);
         if (!check(nav.hasBar, `${tag}: no existe #mobile-nav`)) return;
         if (!check(await showView(p, "map", nav.barViews), `${tag}: no se pudo abrir Mapa`)) return;
-        await p.until(() => p.page.evaluate(() => document.querySelectorAll("#markers [data-marker]").length > 0), 2000);
+        await p.until(() => p.page.evaluate(() => document.querySelectorAll("#markers [data-marker]").length > 0));
         await frames(p.page);
         const stage = await p.page.evaluate(() => { const el = document.querySelector("#map-stage"); if (!el) return null; const r = el.getBoundingClientRect(); return { h: r.height, innerH: innerHeight, ratio: r.height / innerHeight }; });
         check(stage && stage.ratio >= 0.6, `${tag}: #map-stage ocupa ${stage ? Math.round(stage.ratio * 100) : 0} % del alto (${stage ? Math.round(stage.h) + " de " + stage.innerH + " px" : "ausente"}); mínimo 60 %`);

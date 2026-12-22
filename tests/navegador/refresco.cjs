@@ -1,566 +1,544 @@
-// Prueba del contrato «1. Refresco» (CONTRATOS.md): R1 a R6.
-// Comprueba lo que ve y hace una persona: textos, lo que está a la vista, coordenadas, peticiones a la API
-// y que un nombre con HTML se lea tal cual sin ejecutarse.
+// Prueba del contrato «1. Refresco» (CONTRATOS.md): R1 a R7. Las respuestas las da el banco y el tiempo lo marca el reloj de la página, que solo se mueve aquí.
 "use strict";
 const { bench, HANG, DOWN, deferred, ANA, BERTO, CARLA, copy } = require("./banco.cjs");
-
-const S1 = "GET /api/servers/nexo-1/state", M1 = "GET /api/servers/nexo-1/map";
-const S2 = "GET /api/servers/nexo-2/state";
-const SV = "GET /api/servers", ME = "GET /api/me";
-// Nombre con HTML: se tiene que leer tal cual y no ejecutarse.
-const XSS = '<img src=x onerror="window.__xss=1">';
-const CUARTO = "76561190000000004";
-const dormir = (ms) => new Promise((listo) => setTimeout(listo, ms));
-
-// Adelanta el reloj de la página en pasos hasta que se cumpla `test`. Devuelve los ms de reloj gastados, o -1.
-async function esperar(p, test, max = 1000, paso = 50) {
-  let gastado = 0;
-  for (;;) {
-    if (await test()) return gastado;
-    if (gastado >= max) return -1;
-    await p.page.clock.runFor(paso);
-    await p.page.waitForTimeout(15);
-    gastado += paso;
-  }
+const me = "GET /api/me", servers = "GET /api/servers", base = servers + "/nexo-1/", next = servers + "/nexo-2/";
+const state = base + "state", map = base + "map", localState = "GET /api/state", localMap = "GET /api/map";
+const perms = ["players.view", "map.view"];
+// Un nombre con HTML: se lee tal cual y no se ejecuta.
+const CUARTO = "76561190000000004", XSS = '<img src=x onerror="window.__xss=1">';
+const fail = status => ({ status, body: { detail: "Error de prueba " + status } });
+const text = (p, selector) => p.page.locator(selector).textContent();
+const click = (p, selector) => p.page.locator(selector).evaluate(node => node.click());
+const idle = p => p.page.waitForSelector("#refresh[aria-busy]", { state: "detached" });
+const ready = async p => {
+  await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
+  await idle(p);
+  return p;
+};
+async function showMap(p) {
+  await p.tab("map");
+  await p.page.waitForSelector("#markers .player", { state: "attached" });
+  await p.frame();
+  await click(p, "#map-side-tab-players");
 }
-
-// Texto visible de un elemento (null si no está en el documento).
-const texto = (p, sel) => p.page.evaluate((s) => {
-  const n = document.querySelector(s);
-  return n ? (n.innerText || n.textContent || "").replace(/\s+/g, " ").trim() : null;
-}, sel);
-
-// ¿Está en el documento, sin hidden, con tamaño y sin display:none / visibility:hidden?
-const aLaVista = (p, sel) => p.page.evaluate((s) => {
-  const n = document.querySelector(s);
-  if (!n) return false;
-  for (let e = n; e; e = e.parentElement) {
-    if (e.hidden || getComputedStyle(e).display === "none") return false;
+const wake = p => p.page.evaluate(() => window.dispatchEvent(new Event("online")));
+async function refresh(p) {
+  await wake(p);
+  await idle(p);
+  await p.page.waitForSelector("#tab-map[aria-busy]", { state: "detached" });
+  await p.frame(); // El mapa se dibuja, y cambia su aviso, en el fotograma siguiente.
+}
+// ¿Se cumple `test` antes de que pasen `ms` en el reloj de la página? Con él ya parado, se espera lo que tarde el ordenador en entregar lo que se pidió.
+async function within(p, test, ms = 1000) {
+  for (let spent = 0; spent < ms; spent += 50) {
+    if (await test()) return true;
+    await p.page.clock.runFor(50);
   }
-  const st = getComputedStyle(n), r = n.getBoundingClientRect();
-  return st.visibility !== "hidden" && r.width > 0 && r.height > 0;
-}, sel);
+  return p.until(test);
+}
+const labels = p => p.page.locator("#markers [aria-label]").evaluateAll(list => list.map(el => el.getAttribute("aria-label")).join(" | "));
 
-const numeros = (t) => (String(t).match(/\d+/g) || []);
-const tieneNumero = (t, n) => numeros(t).includes(String(n));
-
-bench("REFRESCO", async ({ open, check, part, recorded }) => {
-  // --- Datos de prueba con la forma de api.json -------------------------------------------
-  const base = { state: recorded[S1].body, map: recorded[M1].body,
-    incidents: recorded["GET /api/servers/nexo-1/incidents?state=open&limit=200"].body };
-
-  // Jugador del directorio. `conLive: false` deja el jugador sin la clave live_position (central viejo).
-  function jugador(steam64, name, opciones = {}) {
-    const { event = [100, 200, 10], conLive = false, live = null, ...resto } = opciones;
-    const p = {
-      uid: "uid-" + steam64, steam64, name, group_id: "", group_name: "", role: "member", join_uptime_ms: 1000,
-      alive: 1, in_players_db: true, adm_name: name, online: false, online_since: null, position: event,
-      last_event: { kind: "disconnected", at: "2026-12-22T09:45:00Z", text: "has been disconnected", position: event },
-      dead: false, dayz_name: name, steam_name: name, avatar_url: "",
-      notes: { notes: "", twitch: "", alias: "", updated_at: null, updated_by: null }, can_edit_notes: false,
-    };
-    if (conLive) p.live_position = live;
-    return { ...p, ...resto };
+bench("REFRESCO", async ({ open, part, recorded }) => {
+  function photo(name = "Ana") {
+    const data = copy(recorded[state].body);
+    data.health.online_source = "slplayers";
+    Object.assign(data.players[0], { uid: "ana", name, dayz_name: name, alive: true, online: true, live_position: [6123, 8234, 117] });
+    Object.assign(data.players[1], { uid: "berto", online: false, online_since: null, live_position: null });
+    data.players[1].last_event.position = [10734, 5240, 256];
+    return data;
   }
-  function estado(players, extra = {}) {
-    const s = copy(base.state);
-    s.players = players;
-    s.counts = { ...s.counts, players: players.length, online: players.filter((p) => p.online).length };
-    return { ...s, ...extra };
+  function points(name = "Ana") {
+    const data = copy(recorded[map].body);
+    Object.assign(data.players[0], { uid: "ana", name, x: 6123, z: 8234, online: true, live: true, age_seconds: 91 });
+    Object.assign(data.players[1], { uid: "berto", name: "Berto", x: 10734, z: 5240, online: false, live: false, age_seconds: 37, steam64: BERTO });
+    return data;
   }
-  // Jugador del mapa. `conLive: false` deja al jugador sin la clave live (central viejo).
-  function enMapa(uid, name, opciones = {}) {
-    const { steam64 = null, x = 4000, z = 5000, age_seconds = 30, online = false, conLive = false, live = false } = opciones;
-    const p = { uid, steam64, name, x, z, event: "disconnected", age_seconds, online, group_id: null };
-    if (conLive) p.live = live;
-    return p;
-  }
-  function mapa(players, extra = {}) {
-    const m = copy(base.map);
-    m.players = players;
-    return { ...m, ...extra };
-  }
-  const cambiarServidores = (servidores, cambios) => ({ ...servidores, servers: servidores.servers.map((s) => ({ ...s, ...cambios(s) })) });
+  const panel = (answers = {}, options = {}) => open({ clock: true, perms, answers: { [state]: photo(), [map]: points(), ...answers }, ...options }).then(ready);
 
-  // ===========================================================================================
-  // R1. Una petición colgada no para el panel: a los 45 s como mucho vuelve a pedir lo mismo y
-  //     enseña lo nuevo. Las órdenes (POST/PUT/DELETE) no se cortan aunque tarden 60 s.
-  // ===========================================================================================
-  await part("R1", async (check) => {
-    const uno = estado([jugador(ANA, "Ana Primera", { event: [111, 222, 3] })]);
-    const dos = estado([jugador(ANA, "Ana Segunda", { event: [333, 444, 5] })]);
-    const orden = "POST /api/incidents/" + base.incidents.incidents[0].id + "/close";
-
-    // a) /state cuelga una vez (n=2) y las siguientes traen otro nombre de jugador.
-    const stColgado = open({ clock: true, answers: { [S1]: ({ n }) => (n === 1 ? uno : n === 2 ? HANG : dos) } });
-    // b) /api/me cuelga una vez (n=2) y las siguientes traen otra cuenta.
-    const meColgado = open({ clock: true, answers: {
-      [ME]: ({ n, recorded: guardado }) => (n === 1 ? guardado : n === 2 ? HANG : { ...guardado, name: "Cuenta Nueva" }),
-    } });
-    // c) /api/servers cuelga una vez (n=2) y las siguientes traen el servidor con otro estado.
-    const svColgado = open({ clock: true, answers: {
-      [SV]: ({ n, recorded: guardado }) => (n === 1 ? guardado : n === 2 ? HANG : cambiarServidores(guardado, (s) => ({ status: "agent_down" }))),
-    } });
-    // d) /map cuelga una vez (n=2), con el mapa abierto; las siguientes traen otro jugador.
-    const mapaUno = mapa([enMapa("u1", "Mapa Primero", { steam64: ANA, conLive: true, live: true })]);
-    const mapaDos = mapa([enMapa("u1", "Mapa Segundo", { steam64: ANA, conLive: true, live: true })]);
-    const mapColgado = open({ clock: true, answers: { [M1]: ({ n }) => (n === 1 ? mapaUno : n === 2 ? HANG : mapaDos) } });
-
-    // a)
-    {
-      const p = await stColgado;
-      await p.until(() => p.page.evaluate(() => document.querySelector("#players-body").textContent.includes("Ana Primera")), 2000);
-      await p.advance(45000);
-      const n = p.count(S1);
-      check(n >= 3, `con /state colgado una vez, a los 45 s se esperaba que lo hubiera vuelto a pedir (${n} peticiones a /state)`);
-      const visto = await texto(p, "#players-body");
-      check(visto.includes("Ana Segunda"), `con /state colgado una vez, a los 45 s se esperaba ver «Ana Segunda»; se ve «${(visto || "").slice(0, 90)}»`);
-      await p.close();
-    }
-    // b)
-    {
-      const p = await meColgado;
-      // La carga inicial terminada (lista pintada) antes de mover el reloj: si no, se adelantaría a la página.
-      await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      await p.advance(45000);
-      const n = p.count(ME);
-      check(n >= 3, `con /api/me colgado una vez, a los 45 s se esperaba que lo hubiera vuelto a pedir (${n} peticiones a /api/me)`);
-      const cuenta = await texto(p, "#account-name");
-      check((cuenta || "").includes("Cuenta Nueva"), `con /api/me colgado una vez, a los 45 s se esperaba ver la cuenta nueva; se ve «${cuenta}»`);
-      await p.close();
-    }
-    // c)
-    {
-      const p = await svColgado;
-      await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      await p.advance(45000);
-      const n = p.count(SV);
-      check(n >= 3, `con /api/servers colgado una vez, a los 45 s se esperaba que lo hubiera vuelto a pedir (${n} peticiones a /api/servers)`);
-      const actual = (await texto(p, "#server-current")) || "";
-      check(actual !== "En línea" && /sin conexión|caído|sin datos|desconocido/i.test(actual),
-        `con /api/servers colgado una vez, a los 45 s se esperaba ver el estado nuevo del servidor (agent_down); se ve «${actual}»`);
-      await p.close();
-    }
-    // d)
-    {
-      const p = await mapColgado;
-      await p.tab("map");
-      await p.until(() => p.count(M1) >= 1, 1000);
-      await p.until(() => p.page.evaluate(() => [...document.querySelectorAll("#markers [aria-label]")].some((b) => (b.getAttribute("aria-label") || "").includes("Mapa Primero"))), 1000);
-      await p.advance(45000);
-      const n = p.count(M1);
-      check(n >= 3, `con /map colgado una vez, a los 45 s se esperaba que lo hubiera vuelto a pedir (${n} peticiones a /map)`);
-      const etiquetas = await p.page.evaluate(() => [...document.querySelectorAll("#markers [aria-label]")].map((b) => b.getAttribute("aria-label") || ""));
-      check(etiquetas.some((e) => e.includes("Mapa Segundo")), `con /map colgado una vez, a los 45 s se esperaba ver «Mapa Segundo» en los marcadores; hay ${JSON.stringify(etiquetas).slice(0, 160)}`);
-      await p.close();
-    }
-    // e) La orden «Ignorar» tarda 60 s en contestar: no se corta y al contestar se da por hecha.
-    {
-      const tarde = deferred();
-      const incidencia = base.incidents.incidents[0];
-      const lista = copy(base.incidents);
-      const p = await open({ clock: true, answers: {
-        [orden]: () => tarde.promise,
-        "GET /api/servers/nexo-1/incidents": () => lista,
-      } });
-      await p.tab("incidents");
-      const boton = `#incidents-body tr[data-incident="${incidencia.id}"] [data-incident-ignore]`;
-      await p.page.waitForSelector(boton);
-      await p.page.click(boton);
-      await p.until(() => p.count(orden) >= 1, 2000);
-      check(p.count(orden) === 1, `al pulsar «Ignorar» se esperaba una orden ${orden} (van ${p.count(orden)})`);
-      // 60 s de reloj con la orden todavía sin contestar: el panel no puede darla por perdida.
-      await p.advance(60000);
-      const sigue = await p.page.evaluate((sel) => {
-        const b = document.querySelector(sel);
-        return b ? { hay: true, ocupado: b.disabled || b.getAttribute("aria-busy") === "true", texto: b.textContent } : { hay: false };
-      }, `#incidents-body tr[data-incident="${incidencia.id}"] [data-incident-ignore]`);
-      check(p.count(orden) === 1, `la orden «Ignorar» de 60 s no se puede cortar ni repetir; hay ${p.count(orden)} peticiones a ${orden}`);
-      check(sigue.hay && sigue.ocupado, `a los 60 s de espera la orden «Ignorar» se esperaba todavía en curso (botón ocupado); hay=${sigue.hay} ocupado=${sigue.ocupado}`);
-      // Contesta tarde: la incidencia cerrada desaparece de la bandeja de abiertas.
-      lista.incidents = lista.incidents.filter((i) => i.id !== incidencia.id);
-      tarde.resolve({ incident: { ...incidencia, state: "closed", closed_at: 1797892000, closed_iso: "2026-12-22T10:26:40Z", closed_by: "Dev", note: "Ignorada a mano" } });
-      const hecha = await p.until(() => p.page.evaluate((id) => !document.querySelector(`#incidents-body tr[data-incident="${id}"]`), incidencia.id), 2000);
-      check(hecha, `cuando la orden «Ignorar» contesta, la incidencia ${incidencia.id} se esperaba dada por hecha (fuera de las abiertas) y sigue en la bandeja`);
-      await p.close();
-    }
+  // R1. Una petición colgada no para el panel: se corta, se vuelve a pedir y sale lo nuevo.
+  for (const route of [me, servers, state, map]) await part("R1 " + route, async check => {
+    let stuck = false;
+    const p = await panel({
+      [route]: ({ n, recorded }) => {
+        if (n === 2) { stuck = true; return HANG; }
+        if (route === servers && n > 2) Object.assign(recorded.servers[0], { name: "Recuperado", status: "agent_down" });
+        if (route === state) return photo(n > 2 ? "Recuperada" : "Ana");
+        if (route === map) {
+          const data = points(n > 2 ? "Recuperada" : "Ana");
+          if (n > 2) data.players[0].x = 7123;
+          return data;
+        }
+        if (route === me && n > 2) recorded.name = "Recuperada";
+        return recorded;
+      },
+    });
+    if (route === map) await showMap(p);
+    await p.page.evaluate(path => {
+      const original = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === path) {
+          window.fetch = original;
+          const started = performance.now();
+          options.signal?.addEventListener("abort", () => { window.cutoff = performance.now() - started; });
+        }
+        return original(url, options);
+      };
+    }, route.slice(4));
+    if (route === servers) await p.advance(5500);
+    else await wake(p);
+    check(await p.until(() => stuck), "no se llegó a la petición colgada");
+    await p.advance(26000);
+    const cutoff = await p.page.evaluate(() => window.cutoff);
+    if (route === map) check(cutoff >= 14000 && cutoff < 17000, "el siguiente sondeo no sustituye al mapa colgado: " + cutoff);
+    else check(Math.abs(cutoff - 20000) < 100, "no cancela a los 20 segundos: " + cutoff);
+    check(await p.until(() => p.count(route) >= 3), "no reintenta en el siguiente sondeo");
+    const selector = route === map ? "#map-player-list" : route === me ? "#account-name" : route === servers ? "#server-list" : "#players-body";
+    check(await p.until(async () => (await text(p, selector)).includes(route === map ? "7123" : route === servers ? "Recuperado" : "Recuperada")), "no llega la respuesta nueva");
+    if (route === map) check(await p.until(async () => (await labels(p)).includes("Recuperada")), "los marcadores siguen con la respuesta anterior: " + await labels(p));
+    if (route === servers) check(await p.until(async () => /sin conexión/i.test(await text(p, "#server-current"))), "la cabecera sigue diciendo " + await text(p, "#server-current"));
+    await p.close();
   });
 
-  // ===========================================================================================
-  // R2. Al volver, refresca: al verse la pestaña o volver la red, /state en < 1 s y /map si el
-  //     mapa está abierto. Al ocultarse no pide nada.
-  // ===========================================================================================
-  await part("R2", async (check) => {
-    const st = estado([jugador(ANA, "Ana R2", { event: [111, 222, 3] })]);
-    const mp = mapa([enMapa("u1", "Ana R2", { steam64: ANA, x: 4000, z: 5000 })]);
-    const p = await open({ clock: true, answers: { [S1]: st, [M1]: mp } });
-    await p.tab("map");
-    await p.until(() => p.count(S1) >= 1 && p.count(M1) >= 1, 2000);
-    await p.page.waitForSelector("#markers [aria-label]", { state: "attached" });
-    await dormir(200);
+  await part("R1 cuerpo, señales y órdenes", async check => {
+    const deferredOrder = deferred();
+    const p = await panel({
+      "GET /api/me/sessions": HANG,
+      "POST /api/session/touch": () => deferredOrder.promise,
+      ["PUT /api/players/" + ANA + "/notes"]: () => deferredOrder.promise,
+      ["DELETE /api/me/alts/" + BERTO]: () => deferredOrder.promise,
+    });
+    await p.page.evaluate(([ana, berto]) => {
+      const fetchOriginal = window.fetch;
+      window.results = {};
+      window.fetch = async (path, opts) => {
+        if (path === "/api/state") return { ok: true, status: 200, json: () => new Promise((resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(opts.signal.reason));
+        }) };
+        return fetchOriginal(path, opts);
+      };
+      const save = key => error => { results[key] = error.message; };
+      request("/api/state").catch(save("body"));
+      request("/api/me/sessions").catch(save("normal"));
+      const control = new AbortController();
+      request("/api/me/sessions", undefined, "GET", control.signal).catch(save("own"));
+      for (const [verb, url] of [["POST", "/api/session/touch"], ["PUT", "/api/players/" + ana + "/notes"], ["DELETE", "/api/me/alts/" + berto]]) {
+        request(url, {}, verb).then(() => { results[verb] = "ok"; }, save(verb));
+      }
+    }, [ANA, BERTO]);
+    await p.advance(18500);
+    check(await p.page.evaluate(() => !results.body), "corta el cuerpo antes de 20 s");
+    await p.advance(3000);
+    check(await p.page.evaluate(() => /tardó|tiempo|espera/i.test(results.body) && !/signal/i.test(results.body)), "el cuerpo no tiene un límite comprensible");
+    await p.advance(20500);
+    check(await p.page.evaluate(() => !results.normal), "corta los demás GET antes de 45 s");
+    await p.advance(5000);
+    check(await p.page.evaluate(() => !!results.normal && !results.own && !results.POST && !results.PUT && !results.DELETE), "señal o plazos incorrectos");
+    deferredOrder.resolve({ ok: true, notes: "", alias: "", twitch: "" });
+    check(await p.until(() => p.page.evaluate(() => ["POST", "PUT", "DELETE"].every(k => results[k] === "ok"))), "alguna orden no llegó a completarse");
+    await p.close();
+  });
 
-    // Cambia la visibilidad como el navegador: propiedades propias y su evento.
-    const visibilidad = (visible) => p.page.evaluate((v) => {
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (v ? "visible" : "hidden") });
+  await part("R1 una orden tarda 60 s", async check => {
+    const inbox = copy(recorded[base + "incidents?state=open&limit=200"].body), incident = inbox.incidents[0], late = deferred();
+    const order = "POST /api/incidents/" + incident.id + "/close", row = `#incidents-body tr[data-incident="${incident.id}"]`;
+    const p = await open({ clock: true, answers: { [order]: () => late.promise, [base + "incidents"]: () => inbox } });
+    await p.tab("incidents");
+    await p.page.click(row + " [data-incident-ignore]");
+    check(await p.until(() => p.count(order) === 1), "«Ignorar» no da la orden");
+    await p.advance(60000);
+    const button = await p.page.evaluate(s => { const b = document.querySelector(s); return b && (b.disabled || b.getAttribute("aria-busy") === "true"); }, row + " [data-incident-ignore]");
+    check(p.count(order) === 1, `a los 60 s la orden se ha repetido: ${p.count(order)} veces`);
+    check(button, "a los 60 s la orden sigue en curso y el botón ya no lo dice");
+    inbox.incidents = inbox.incidents.filter(i => i.id !== incident.id);
+    late.resolve({ incident: { ...incident, state: "closed", closed_at: 1797892000, closed_iso: "2026-12-22T10:26:40Z", closed_by: "Dev", note: "Ignorada a mano" } });
+    check(await p.until(async () => !await p.page.locator(row).count()), "al contestar, la incidencia sigue en la bandeja");
+    await p.close();
+  });
+
+  // R2. Al volver a la pestaña o a la red, refresca en menos de 1 s; el mapa, solo si está abierto. Al ocultarse no pide nada.
+  await part("R2", async check => {
+    const p = await panel();
+    const seen = visible => p.page.evaluate(v => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v ? "visible" : "hidden" });
       Object.defineProperty(document, "hidden", { configurable: true, get: () => !v });
       document.dispatchEvent(new Event("visibilitychange"));
     }, visible);
+    for (const open of [true, false]) {
+      if (open) await showMap(p); else await p.tab("players");
+      const where = open ? "con el mapa abierto" : "con el mapa cerrado";
+      for (const event of ["visibilitychange", "online"]) {
+        const before = [p.count(state), p.count(map)];
+        if (event === "visibilitychange") {
+          await seen(false);
+          await p.page.waitForTimeout(80);
+          check(p.count(state) === before[0] && p.count(map) === before[1], "refresca al ocultarse, " + where);
+          await seen(true);
+        } else await wake(p);
+        check(await within(p, () => p.count(state) > before[0] && (!open || p.count(map) > before[1])), `no reacciona en menos de 1 s a ${event}, ${where}`);
+        await idle(p);
+        if (!open) check(p.count(map) === before[1], "pide el mapa sin estar abierto, tras " + event);
+      }
+    }
+    await p.close();
+  });
 
-    let nS = p.count(S1), nM = p.count(M1);
-    await visibilidad(false);
-    await dormir(200);
-    check(p.count(S1) === nS && p.count(M1) === nM, `al ocultarse la pestaña no se esperaba ninguna petición (state ${p.count(S1) - nS}, map ${p.count(M1) - nM})`);
+  // R3. Sigue a la foto del servidor elegido. Sin foto nueva, cada 15 s. Nunca dos /state a la vez.
+  await part("R3", async check => {
+    let version = 0, slow = false;
+    const hold = deferred();
+    const p = await panel({
+      [servers]: ({ n, recorded }) => {
+        recorded.servers[1].last_snapshot_at = String(n);
+        recorded.servers[0].last_snapshot_at = "2026-12-22T10:00:" + ["00", "10", "20"][version] + "Z";
+        return recorded;
+      },
+      [state]: () => slow ? hold.promise : photo("Ana " + version),
+      [map]: () => points("Ana " + version),
+    });
+    await showMap(p);
+    await p.advance(5500);
+    check(p.count(state) === 1 && p.count(map) === 1, "refresca por otro servidor");
+    for (version = 1; version <= 2; version++) {
+      const before = p.count(servers);
+      await p.advance(5000);
+      check(p.count(servers) === before + 1 && await p.until(() => p.count(state) === version + 1 && p.count(map) === version + 1), "no sigue la foto " + version);
+      check(await p.until(async () => (await labels(p)).includes("Ana " + version)), "el mapa no enseña la foto " + version + ": " + await labels(p));
+      await idle(p);
+      await p.advance(5000);
+      check(p.count(state) === version + 1 && p.count(map) === version + 1, "refresco adicional por reloj");
+    }
+    version = 2;
+    await p.advance(10500);
+    check(await p.until(() => p.count(state) === 4 && p.count(map) === 4), "no recupera la cadencia de 15 s");
+    await idle(p);
+    slow = true;
+    await wake(p);
+    check(await p.until(() => p.count(state) === 5), "no se retuvo /state");
+    await wake(p);
+    await wake(p);
+    await p.advance(1500);
+    check(p.count(state) === 5, "dos /state simultáneos");
+    slow = false;
+    hold.resolve(photo());
+    await idle(p);
+    check(p.count(state) === 6, "no agrupa los avisos pendientes en un refresco");
+    await p.close();
+  });
 
-    await visibilidad(true);
-    let t = await esperar(p, () => p.count(S1) > nS && p.count(M1) > nM, 1000);
-    check(t >= 0, `al volver a verse la pestaña se esperaba /state y /map en menos de 1 s (state ${p.count(S1) - nS}, map ${p.count(M1) - nM} en 1 s)`);
+  await part("R3 sin foto nueva", async check => {
+    const p = await panel();
+    await p.advance(10000);
+    check(p.count(state) === 1, `en 10 s y con dos /api/servers iguales pide /state ${p.count(state) - 1} veces de más`);
+    await p.advance(50000);
+    check(p.count(state) >= 4 && p.count(state) <= 5, `en 60 s tendría que pedir /state 4 o 5 veces, una cada 15 s: ${p.count(state)}`);
+    await p.close();
+  });
 
-    // Y con la red de vuelta, sin tocar la visibilidad.
-    nS = p.count(S1); nM = p.count(M1);
-    await p.page.evaluate(() => window.dispatchEvent(new Event("online")));
-    t = await esperar(p, () => p.count(S1) > nS && p.count(M1) > nM, 1000);
-    check(t >= 0, `al volver la red (online) se esperaba /state y /map en menos de 1 s (state ${p.count(S1) - nS}, map ${p.count(M1) - nM} en 1 s)`);
+  await part("R3 /state no contesta", async check => {
+    const p = await panel({ [state]: ({ n }) => n === 1 ? photo() : HANG });
+    await p.page.evaluate(() => {
+      const original = window.fetch;
+      window.reads = { now: 0, peak: 0 };
+      window.fetch = (url, opts) => {
+        if (!url.endsWith("/state")) return original(url, opts);
+        reads.peak = Math.max(reads.peak, ++reads.now);
+        return original(url, opts).finally(() => { reads.now--; });
+      };
+    });
+    await p.advance(45000);
+    const peak = await p.page.evaluate(() => reads.peak);
+    check(p.count(state) >= 3 && peak === 1, `lo vuelve a pedir, y nunca dos veces a la vez: ${p.count(state)} peticiones, ${peak} a la vez`);
+    await p.close();
+  });
 
-    // Con el mapa cerrado, al volver solo se pide /state: nada de /map.
+  // R4. Un fallo suelto no vacía la pantalla, y se dice de cuándo es lo que se ve. Pasados 60 s, o con 401, 403 o 404, sí.
+  const warnings = async p => Promise.all(["#state-error", "#map-status"].map(s => text(p, s)));
+  const warned = async (p, check, why) => {
+    const all = await warnings(p);
+    check(all.every(t => /no se pudieron actualizar.*hace \d+ s/i.test(t)), `no avisa con la antigüedad de cada lectura ${why}: ${all.join(" | ")}`);
+    check(await p.page.locator("#map-status").isVisible() && await p.page.locator("#state-error").isVisible(), `el aviso no está a la vista ${why}`);
+    check(await p.page.locator("#markers .player:visible").count() === 2, `pierde marcadores ${why}`);
     await p.tab("players");
-    await dormir(200);
-    nS = p.count(S1); nM = p.count(M1);
-    await visibilidad(false);
-    await dormir(200);
-    check(p.count(S1) === nS && p.count(M1) === nM, `al ocultarse con el mapa cerrado no se esperaba ninguna petición (state ${p.count(S1) - nS}, map ${p.count(M1) - nM})`);
-    await visibilidad(true);
-    t = await esperar(p, () => p.count(S1) > nS, 1000);
-    check(t >= 0, `al volver a verse, con el mapa cerrado, se esperaba /state en menos de 1 s (${p.count(S1) - nS} /state en 1 s)`);
-    check(p.count(M1) === nM, `con el mapa cerrado no se esperaba ninguna petición a /map al volver (hubo ${p.count(M1) - nM})`);
-    await p.close();
-  });
-
-  // ===========================================================================================
-  // R3. Sigue a la foto: si last_snapshot_at cambia, /state (y /map) en < 1 s; si no cambia,
-  //     ritmo de cada 15 s (máximo 5 /state en 60 s). Nunca dos /state a la vez.
-  // ===========================================================================================
-  await part("R3", async (check) => {
-    // a) last_snapshot_at nuevo en cada respuesta de /api/servers: pide /state y /map en < 1 s.
-    {
-      const p = await open({ clock: true, answers: {
-        [SV]: ({ n, recorded: guardado }) => cambiarServidores(guardado, () => ({ last_snapshot_at: "2026-12-22T10:00:0" + (n % 10) + "Z" })),
-        [S1]: ({ n }) => estado([jugador(ANA, "Ana Foto " + n, { event: [10 * n, 20 * n, 1] })]),
-        [M1]: ({ n }) => mapa([enMapa("u1", "Mapa Foto " + n, { steam64: ANA, x: 4000, z: 5000, conLive: true, live: true })]),
-      } });
-      await p.tab("map");
-      await p.until(() => p.page.evaluate(() => {
-        const marcas = [...document.querySelectorAll("#markers [aria-label]")].map((b) => b.getAttribute("aria-label") || "").join(" | ");
-        return marcas.includes("Mapa Foto 1") && (document.querySelector("#players-body").textContent || "").includes("Ana Foto 1");
-      }), 3000);
-      const nV = p.count(SV), nS = p.count(S1), nM = p.count(M1);
-      const hasta = await esperar(p, () => p.count(SV) > nV, 6000, 100);
-      check(hasta >= 0, "el panel no ha vuelto a pedir /api/servers en 6 s");
-      const t = await esperar(p, () => p.count(S1) > nS && p.count(M1) > nM, 1000);
-      check(t >= 0, `con last_snapshot_at nuevo se esperaba /state y /map en menos de 1 s (state ${p.count(S1) - nS}, map ${p.count(M1) - nM} en 1 s)`);
-      // Que lo nuevo llegue a verse (las respuestas ya están pedidas; se espera sin tocar el reloj).
-      const enElMapa = await p.until(() => p.page.evaluate((mapa) => [...document.querySelectorAll("#markers [aria-label]")].some((b) => (b.getAttribute("aria-label") || "").includes("Mapa Foto " + mapa)), p.count(M1)), 3000);
-      const marcas = await p.page.evaluate(() => [...document.querySelectorAll("#markers [aria-label]")].map((b) => b.getAttribute("aria-label") || "").join(" | "));
-      // Una tabla que no está a la vista no se repinta (R7): la lista se mira al abrirla.
-      await p.tab("players");
-      const loNuevo = enElMapa && await p.until(() => p.page.evaluate((estado) => (document.querySelector("#players-body").textContent || "").includes("Ana Foto " + estado), p.count(S1)), 3000);
-      const jugadores = await texto(p, "#players-body");
-      check(loNuevo, `con la foto nueva se esperaba ver en pantalla el /state y el /map nuevos; marcadores «${marcas.slice(0, 110)}», lista «${(jugadores || "").slice(0, 80)}»`);
-      await p.close();
-    }
-    // b) last_snapshot_at siempre igual: cada 15 s y como mucho 5 /state en 60 s.
-    {
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => estado([jugador(ANA, "Ana Ritmo " + n, { event: [10 * n, 20 * n, 1] })]) } });
-      await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      await dormir(150);
-      const n0 = p.count(S1);
-      await p.advance(10000);
-      check(p.count(S1) === n0, `sin foto nueva no se esperaban /state de más: en 10 s y con dos /api/servers hubo ${p.count(S1) - n0} (antes ${n0})`);
-      await p.advance(50000);
-      const n = p.count(S1);
-      check(n <= 5, `sin foto nueva no puede haber más de 5 /state en 60 s (hubo ${n})`);
-      check(n >= 4, `sin foto nueva se esperaba el ritmo de cada 15 s: al menos 4 /state en 60 s (hubo ${n})`);
-      await p.close();
-    }
-    // c) Nunca dos /state a la vez: con /state sin contestar no se lanza otro encima.
-    {
-      const pendientes = [];
-      // La primera foto contesta normal; de la segunda en adelante se queda colgada.
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => {
-        if (n === 1) return estado([jugador(ANA, "Ana Tarde")]);
-        const d = deferred(); pendientes.push(d); return d.promise;
-      } } });
-      await p.page.waitForSelector("#players-body .row-link", { state: "attached" });
-      // Cuenta en la propia página las llamadas a /state que siguen sin respuesta.
-      await p.page.evaluate(() => {
-        const original = window.fetch.bind(window);
-        window.__state = { ahora: 0, max: 0 };
-        window.fetch = (...args) => {
-          const url = String(args[0] && args[0].url ? args[0].url : args[0]);
-          if (!/\/state(\?|$)/.test(url)) return original(...args);
-          window.__state.ahora++;
-          window.__state.max = Math.max(window.__state.max, window.__state.ahora);
-          const fin = () => { window.__state.ahora--; };
-          return original(...args).then((r) => { fin(); return r; }, (e) => { fin(); throw e; });
-        };
-      });
-      await p.advance(45000);
-      const vistos = await p.page.evaluate(() => window.__state);
-      check(p.count(S1) >= 2, `con /state sin contestar se esperaba volver a pedirlo; solo hubo ${p.count(S1)} petición`);
-      check(vistos.max <= 1, `nunca puede haber dos /state a la vez; se vieron ${vistos.max} sin contestar a la vez`);
-      for (const d of pendientes) d.resolve(estado([jugador(ANA, "Ana Tarde")]));
-      await p.close();
-    }
-  });
-
-  // ===========================================================================================
-  // R4. Un fallo suelto no vacía la pantalla: la lista y los marcadores siguen y se avisa de
-  //     cuánto hace de lo que se ve. Más de 60 s sin respuesta buena, se vacía como hoy.
-  //     401/403/404 y el cambio de servidor, como hoy y al momento.
-  // ===========================================================================================
-  await part("R4", async (check) => {
-    const st = estado([jugador(ANA, "Ana Estable", { event: [111, 222, 3] })]);
-    const stNueva = estado([jugador(ANA, "Ana Renovada", { event: [444, 555, 7] })]);
-    const mp = mapa([enMapa("u1", "Ana Mapa", { steam64: ANA, x: 4000, z: 5000, conLive: true, live: true })]);
-    const fallo500 = { status: 500, body: { ok: false, error: "Fallo interno de prueba" } };
-    const verLista = (p, nombre) => p.until(() => p.page.evaluate((n) => document.querySelector("#players-body").textContent.includes(n), nombre), 3000);
-
-    // Aviso de datos viejos: dice que no se han podido actualizar y cuánto hace de los que se ven.
-    const AVISO = /actualiz/i, HACE = /hace\s+\d+\s*(s\b|seg|min)/i;
-    const revisarAviso = async (p, nombre) => {
-      const lista = (await texto(p, "#players-body")) || "";
-      check(lista.includes("Ana Estable"), `con ${nombre} en /state se esperaba que la lista de jugadores siguiera ahí; se ve «${lista.slice(0, 110)}»`);
-      check(await aLaVista(p, "#players-body"), `con ${nombre} en /state la lista de jugadores se esperaba a la vista`);
-      const aviso = (await texto(p, "#state-error")) || "";
-      check(await aLaVista(p, "#state-error") && AVISO.test(aviso) && HACE.test(aviso),
-        `con ${nombre} en /state se esperaba #state-error a la vista, avisando de que no se han podido actualizar los datos y de cuánto hace de los que se ven; se ve «${aviso.slice(0, 120)}»`);
-    };
-
-    // Cada escenario abre su propio panel. Se corren en dos tandas para que la prueba entera tarde poco.
-    // Un 500 y un DOWN sueltos: primero el aviso, luego la recuperación con los datos nuevos.
-    const listaConFallo = async (nombre, fallo) => {
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => (n === 1 ? st : n === 2 ? fallo : stNueva) } });
-      await verLista(p, "Ana Estable");
-      await dormir(150);
-      await p.advance(16000);
-      await revisarAviso(p, nombre);
-      await p.advance(15000);
-      const lista = (await texto(p, "#players-body")) || "";
-      check(lista.includes("Ana Renovada"), `tras un ${nombre} y volver a contestar bien, se esperaba ver los datos nuevos; se ve «${lista.slice(0, 110)}»`);
-      check(!(await aLaVista(p, "#state-error")), `tras recuperarse de ${nombre}, #state-error se esperaba oculto; se ve «${((await texto(p, "#state-error")) || "").slice(0, 110)}»`);
-      await p.close();
-    };
-    // Un HANG suelto: a los 30 s del cuelgue ya avisa y la lista sigue.
-    const listaColgada = async () => {
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => (n === 1 ? st : HANG) } });
-      await verLista(p, "Ana Estable");
-      await dormir(150);
-      await p.advance(45000);
-      await revisarAviso(p, "un HANG");
-      await p.close();
-    };
-    // Más de 60 s seguidos fallando: se vacía como hoy.
-    const listaVaciaTras60 = async () => {
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => (n === 1 ? st : fallo500) } });
-      await verLista(p, "Ana Estable");
-      await dormir(150);
-      await p.advance(76000);
-      const lista = (await texto(p, "#players-body")) || "";
-      check(/no se pudo cargar el directorio/i.test(lista), `tras más de 60 s sin una respuesta buena se esperaba vaciar la lista con «No se pudo cargar el directorio.»; se ve «${lista.slice(0, 130)}»`);
-      check(!lista.includes("Ana Estable"), `tras más de 60 s sin una respuesta buena no se esperaban jugadores en la lista; se ve «${lista.slice(0, 130)}»`);
-      await p.close();
-    };
-    await Promise.all([listaConFallo("un 500", fallo500), listaConFallo("un DOWN", DOWN), listaColgada(), listaVaciaTras60()]);
-
-    // Un 403 y un 404: se vacía al momento, sin esperar 60 s.
-    const listaConCodigo = async (codigo) => {
-      const p = await open({ clock: true, answers: { [S1]: ({ n }) => (n === 1 ? st : { status: codigo, body: { ok: false, error: "Respuesta de prueba " + codigo } }) } });
-      await verLista(p, "Ana Estable");
-      await dormir(150);
-      await p.advance(16000);
-      const lista = (await texto(p, "#players-body")) || "";
-      check(/no se pudo cargar el directorio/i.test(lista) && !lista.includes("Ana Estable"),
-        `con un ${codigo} en /state se esperaba vaciar la lista al momento con «No se pudo cargar el directorio.»; se ve «${lista.slice(0, 130)}»`);
-      await p.close();
-    };
-    // Un /map que falla: los marcadores siguen y #map-status avisa. Igual con 500, DOWN y HANG.
-    const mapaConFallo = async (nombre, fallo, espera) => {
-      const p = await open({ clock: true, answers: { [M1]: ({ n }) => (n === 1 ? mp : fallo) } });
-      await p.tab("map");
-      await p.until(() => p.page.evaluate(() => document.querySelectorAll("#markers button").length > 0), 3000);
-      await dormir(150);
-      await p.advance(espera);
-      const marcadores = await p.page.evaluate(() => [...document.querySelectorAll("#markers button")].map((b) => ({ visible: !b.hidden && b.getClientRects().length > 0, etiqueta: b.getAttribute("aria-label") || "" })));
-      const vivos = marcadores.filter((m) => m.visible && m.etiqueta.includes("Ana Mapa"));
-      check(vivos.length > 0, `con ${nombre} en /map se esperaba que los marcadores siguieran a la vista; hay ${marcadores.filter((m) => m.visible).length} de ${marcadores.length} a la vista`);
-      const aviso = (await texto(p, "#map-status")) || "";
-      check(await aLaVista(p, "#map-status") && /no se (pudo|pudieron|ha podido|han podido)|error|fallo|sin actualizar/i.test(aviso),
-        `con ${nombre} en /map se esperaba #map-status a la vista avisando del fallo; se ve «${aviso.slice(0, 120)}»`);
-      await p.close();
-    };
-    // Cambiar de servidor con datos viejos en pantalla: no se pueden ver los jugadores del otro.
-    const cambioDeServidor = async () => {
-      const lento = deferred();
-      const stDos = estado([jugador(BERTO, "Beto Dos", { event: [10, 20, 30] })]);
-      const p = await open({ clock: true, answers: { [S1]: st, [S2]: () => lento.promise } });
-      await verLista(p, "Ana Estable");
-      await dormir(150);
-      await p.page.evaluate(() => {
-        const select = document.getElementById("server-select");
-        select.value = "nexo-2";
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-      const pidio = await p.until(() => p.count(S2) >= 1, 2000);
-      check(pidio, "al cambiar de servidor no se pidió /state del servidor nuevo");
-      const lista = (await texto(p, "#players-body")) || "";
-      check(!lista.includes("Ana Estable"), `al cambiar de servidor no se pueden ver los jugadores del servidor anterior; se ve «${lista.slice(0, 120)}»`);
-      lento.resolve(stDos);
-      const llega = await p.until(() => p.page.evaluate(() => document.querySelector("#players-body").textContent.includes("Beto Dos")), 3000);
-      check(llega, `cuando /state del servidor nuevo contesta se esperaban sus jugadores; se ve «${((await texto(p, "#players-body")) || "").slice(0, 120)}»`);
-      await p.close();
-    };
-    await Promise.all([listaConCodigo(403), listaConCodigo(404), mapaConFallo("un 500", fallo500, 16000),
-      mapaConFallo("un DOWN", DOWN, 16000), mapaConFallo("un HANG", HANG, 45000), cambioDeServidor()]);
-  });
-
-  // ===========================================================================================
-  // R5. Posición en vivo: la columna «Posición» de Jugadores usa live_position y, si es null o
-  //     no viene, la del último evento. La ficha dice «En vivo» o que es la del último evento.
-  //     Y los nombres con HTML se leen tal cual, sin ejecutarse.
-  // ===========================================================================================
-  await part("R5", async (check) => {
-    const st = estado([
-      jugador(ANA, "Ana Viva", { event: [11, 22, 1], conLive: true, live: [1111, 2222, 33] }),
-      jugador(BERTO, "Beto Nulo", { event: [3333, 4444, 5], conLive: true, live: null }),
-      jugador(CARLA, "Carla Antigua", { event: [5555, 6666, 7] }),
-      jugador(CUARTO, XSS, { event: [77, 88, 1], conLive: true, live: [7777, 8888, 9] }),
-    ]);
-    const p = await open({ clock: true, answers: { [S1]: st } });
-    await p.until(() => p.page.evaluate(() => document.querySelector("#players-body").textContent.includes("Carla Antigua")), 3000);
-
-    // Columna «Posición»: la celda data-label de #players-body de cada jugador.
-    const celdas = await p.page.evaluate(() => [...document.querySelectorAll("#players-body tr")].map((tr) => {
-      const celda = [...tr.querySelectorAll("td")].find((td) => /posici[oó]n/i.test(td.getAttribute("data-label") || ""));
-      return { fila: tr.textContent.replace(/\s+/g, " ").trim(), posicion: celda ? celda.textContent : null };
-    }));
-    const celdaDe = (nombre) => (celdas.find((c) => c.fila.includes(nombre)) || {}).posicion;
-    const revisarCelda = (nombre, esperados, sobran) => {
-      const celda = celdaDe(nombre);
-      if (!check(celda != null, `no se encontró la celda data-label «Posición» de «${nombre}» en #players-body`)) return;
-      check(esperados.every((n) => tieneNumero(celda, n)), `la columna «Posición» de «${nombre}» se esperaba con [${esperados.join(", ")}]; se ve «${celda}»`);
-      check(sobran.every((n) => !tieneNumero(celda, n)), `la columna «Posición» de «${nombre}» no debería enseñar [${sobran.join(", ")}] (la del último evento); se ve «${celda}»`);
-    };
-    revisarCelda("Ana Viva", [1111, 2222], [11, 22]);          // con live_position
-    revisarCelda("Beto Nulo", [3333, 4444], []);               // live_position: null -> último evento
-    revisarCelda("Carla Antigua", [5555, 6666], []);           // sin la clave -> último evento
-    revisarCelda(XSS, [7777, 8888], [77, 88]);                 // nombre con HTML, también con live_position
-
-    // El nombre con HTML se lee tal cual y no se ha ejecutado.
-    const listaEscrita = (await texto(p, "#players-body")) || "";
-    check(listaEscrita.includes(XSS), `el nombre «${XSS}» se esperaba leer tal cual en #players-body; se ve «${listaEscrita.slice(0, 140)}»`);
-    check(await p.page.evaluate(() => typeof window.__xss === "undefined"), "el nombre con <img onerror> se ha ejecutado en la lista de jugadores (window.__xss existe)");
-
-    // Ficha: el apartado de la posición dice «En vivo» o que es la del último evento.
-    const abrirFicha = async (nombre) => {
-      const pulsado = await p.page.evaluate((nm) => {
-        const fila = [...document.querySelectorAll("#players-body tr")].find((tr) => tr.textContent.includes(nm));
-        const boton = fila && fila.querySelector("button[data-card], button.row-link");
-        if (!boton) return false;
-        boton.click();
-        return true;
-      }, nombre);
-      if (!check(pulsado, `no se encontró cómo abrir la ficha de «${nombre}» en #players-body`)) return false;
-      const abierta = await p.until(() => p.page.evaluate(() => Boolean(document.querySelector("#detail") && document.querySelector("#detail").open)), 3000);
-      return check(abierta, `al pulsar «${nombre}» en Jugadores no se abrió la ficha (#detail)`);
-    };
-    const cerrarFicha = async () => {
-      await p.page.keyboard.press("Escape");
-      await p.until(() => p.page.evaluate(() => !(document.querySelector("#detail") && document.querySelector("#detail").open)), 2000);
-    };
-    // El apartado de la posición: el bloque más pequeño de la ficha que menciona «Posición» y enseña esas coordenadas.
-    const apartadoPosicion = (nums) => p.page.evaluate((ns) => {
-      const detail = document.querySelector("#detail");
-      if (!detail) return null;
-      const candidatos = [...detail.querySelectorAll("*")].filter((n) => /posici[oó]n/i.test(n.textContent || ""));
-      const conNumeros = candidatos.filter((n) => ns.every((v) => (n.textContent.match(/\d+/g) || []).includes(String(v))));
-      const menor = conNumeros.sort((a, b) => a.textContent.length - b.textContent.length)[0];
-      return { menciona: candidatos.length > 0, bloque: menor ? menor.textContent.replace(/\s+/g, " ").trim() : null };
-    }, nums);
-
-    let visto = await abrirFicha("Ana Viva");
-    if (visto) {
-      let apartado = await apartadoPosicion([1111, 2222]);
-      check(apartado && apartado.bloque, `en la ficha de «Ana Viva» no se encontró el apartado de la posición con [1111, 2222]`);
-      const bloque = (apartado && apartado.bloque) || "";
-      check(/en vivo/i.test(bloque), `en la ficha de un jugador con live_position el apartado de la posición se esperaba que dijera «En vivo»; se ve «${bloque.slice(0, 140)}»`);
-      await cerrarFicha();
-    }
-    visto = await abrirFicha("Beto Nulo");
-    if (visto) {
-      const apartado = await apartadoPosicion([3333, 4444]);
-      const bloque = (apartado && apartado.bloque) || "";
-      check(Boolean(apartado && apartado.bloque), `en la ficha de «Beto Nulo» no se encontró el apartado de la posición con [3333, 4444]`);
-      check(/[uú]ltimo evento/i.test(bloque), `en la ficha de un jugador con live_position null el apartado de la posición se esperaba que dijera que es la del último evento; se ve «${bloque.slice(0, 140)}»`);
-      check(!/en vivo/i.test(bloque), `en la ficha de un jugador sin posición en vivo no debería decir «En vivo»; se ve «${bloque.slice(0, 140)}»`);
-      await cerrarFicha();
-    }
-    visto = await abrirFicha("Carla Antigua");
-    if (visto) {
-      const apartado = await apartadoPosicion([5555, 6666]);
-      const bloque = (apartado && apartado.bloque) || "";
-      check(Boolean(apartado && apartado.bloque), `en la ficha de «Carla Antigua» no se encontró el apartado de la posición con [5555, 6666]`);
-      check(/[uú]ltimo evento/i.test(bloque) && !/en vivo/i.test(bloque), `en la ficha de un jugador sin la clave live_position el apartado de la posición se esperaba el del último evento y sin «En vivo»; se ve «${bloque.slice(0, 140)}»`);
-      await cerrarFicha();
-    }
-    visto = await abrirFicha(XSS);
-    if (visto) {
-      const ficha = await p.page.evaluate(() => document.querySelector("#detail").textContent.replace(/\s+/g, " "));
-      check(ficha.includes(XSS), `el nombre «${XSS}» se esperaba leer tal cual en la ficha; se ve «${ficha.slice(0, 140)}»`);
-      check(await p.page.evaluate(() => typeof window.__xss === "undefined"), "el nombre con <img onerror> se ha ejecutado en la ficha (window.__xss existe)");
-      await cerrarFicha();
-    }
-    await p.close();
-  });
-
-  // ===========================================================================================
-  // R6. Mapa: live true/false/sin clave en la etiqueta del marcador y en la lista lateral.
-  //     La nota de las capas ya no dice que todos van con la última posición ADM.
-  // ===========================================================================================
-  await part("R6", async (check) => {
-    const mp = mapa([
-      enMapa("u1", "Mapa Vivo", { steam64: ANA, x: 4000, z: 5000, age_seconds: 5, conLive: true, live: true }),
-      enMapa("u2", "Mapa Quieto", { steam64: BERTO, x: 6000, z: 7000, age_seconds: 120, conLive: true, live: false }),
-      enMapa("u3", "Mapa Clásico", { steam64: CARLA, x: 8000, z: 9000, age_seconds: 300 }),
-      enMapa("u4", XSS, { steam64: CUARTO, x: 10000, z: 11000, age_seconds: 3, conLive: true, live: true }),
-    ]);
-    const p = await open({ clock: true, answers: { [M1]: mp, [S1]: estado([jugador(ANA, "Mapa Vivo")]) } });
+    check(await p.page.locator("#players-body .row-link", { hasText: "Ana" }).isVisible(), `pierde jugadores ${why}`);
     await p.tab("map");
-    await p.until(() => p.page.evaluate(() => document.querySelectorAll("#markers button").length >= 4), 3000);
+    return all;
+  };
+  await part("R4 fallos y recuperación", async check => {
+    let badState, badMap, name = "Ana";
+    const p = await panel({ [state]: () => badState || photo(name), [map]: () => badMap || points(name) });
+    await showMap(p);
+    badState = DOWN;
+    badMap = fail(503);
+    await p.advance(5200);
+    await refresh(p);
+    const first = await warned(p, check, "sin red y con un 503");
+    check(first.every(t => /hace [45] s/.test(t)), "la antigüedad no es la de la última lectura buena: " + first.join(" | "));
+    await p.advance(3300);
+    const later = await warnings(p);
+    check(later.every((t, i) => t !== first[i] && /hace [789] s/.test(t)), "el aviso no avanza solo: " + later.join(" | "));
+    badState = badMap = null;
+    name = "Ana Renovada";
+    await refresh(p);
+    check(await p.until(() => p.page.evaluate(() => ["state-error", "map-status"].every(id => document.getElementById(id).hidden))), "sigue avisando al recuperarse");
+    check((await labels(p)).includes("Ana Renovada"), "al recuperarse, el mapa no enseña lo nuevo: " + await labels(p));
+    await p.tab("players");
+    check((await text(p, "#players-body")).includes("Ana Renovada"), "al recuperarse, Jugadores no enseña lo nuevo");
+    await p.tab("map");
+    await refresh(p);
+    badState = fail(500);
+    badMap = DOWN;
+    await p.advance(55000);
+    await warned(p, check, "con un 500 y sin red, a los 55 s");
+    await p.tab("players");
+    await p.advance(7000);
+    const empty = await text(p, "#players-body");
+    check(empty.includes("No se pudo cargar el directorio.") && !empty.includes("Ana"), "conserva el directorio más de 60 s");
+    check(await p.page.locator("#markers .player").count() === 0, "conserva marcadores más de 60 s");
+    await p.close();
+  });
 
-    const etiquetas = await p.page.evaluate(() => [...document.querySelectorAll("#markers button")].map((b) => b.getAttribute("aria-label") || ""));
-    const etiqueta = (nombre) => etiquetas.find((e) => e.includes(nombre)) || "";
-    const vivo = etiqueta("Mapa Vivo"), quieto = etiqueta("Mapa Quieto"), clasico = etiqueta("Mapa Clásico");
-    check(/en vivo/i.test(vivo), `la etiqueta del marcador de un jugador con live: true se esperaba que dijera «En vivo»; se ve «${vivo}»`);
-    check(!/[uú]ltimo registro hace/i.test(vivo), `la etiqueta del marcador de un jugador en vivo no puede decir «Último registro hace…»; se ve «${vivo}»`);
-    check(/hace\s+(2\s*min|120\s*s)/i.test(quieto) && !/en vivo/i.test(quieto), `la etiqueta del marcador de un jugador con live: false y age_seconds 120 se esperaba «hace 2 min» y sin «En vivo»; se ve «${quieto}»`);
-    check(/hace\s+(5\s*min|300\s*s)/i.test(clasico) && !/en vivo/i.test(clasico), `la etiqueta del marcador de un jugador sin la clave live (age_seconds 300) se esperaba «hace 5 min» y sin «En vivo»; se ve «${clasico}»`);
-    check(etiqueta(XSS).includes(XSS), `la etiqueta del marcador se esperaba con el nombre «${XSS}» tal cual; se ve «${etiqueta(XSS)}»`);
-    check(await p.page.evaluate(() => typeof window.__xss === "undefined"), "el nombre con <img onerror> se ha ejecutado en los marcadores (window.__xss existe)");
+  await part("R4 sin respuesta", async check => {
+    const p = await panel({ [state]: ({ n }) => n === 1 ? photo() : HANG, [map]: ({ n }) => n === 1 ? points() : HANG });
+    await showMap(p);
+    await p.advance(45000);
+    await warned(p, check, "con las dos lecturas colgadas");
+    await p.close();
+  });
 
-    // Lista lateral de jugadores (#map-player-list, pestaña #map-side-tab-players).
-    await p.page.click("#map-side-tab-players");
-    await p.until(() => p.page.evaluate(() => { const l = document.querySelector("#map-player-list"); return Boolean(l) && !l.hidden && l.children.length >= 4; }), 3000);
-    const filas = await p.page.evaluate(() => [...document.querySelectorAll("#map-player-list li")].map((li) => li.textContent.replace(/\s+/g, " ").trim()));
-    const fila = (nombre) => filas.find((f) => f.includes(nombre)) || "";
-    const filaViva = fila("Mapa Vivo"), filaQuieta = fila("Mapa Quieto"), filaClasica = fila("Mapa Clásico");
-    check(/en vivo/i.test(filaViva), `la lista lateral se esperaba que dijera «En vivo» para un jugador con live: true; se ve «${filaViva}»`);
-    check(!/[uú]ltimo registro hace/i.test(filaViva), `la lista lateral no puede decir «Último registro hace…» de un jugador en vivo; se ve «${filaViva}»`);
-    check(/hace\s+(2\s*min|120\s*s)/i.test(filaQuieta) && !/en vivo/i.test(filaQuieta), `la lista lateral de un jugador con live: false y age_seconds 120 se esperaba «hace 2 min» y sin «En vivo»; se ve «${filaQuieta}»`);
-    check(/hace\s+(5\s*min|300\s*s)/i.test(filaClasica) && !/en vivo/i.test(filaClasica), `la lista lateral de un jugador sin la clave live (age_seconds 300) se esperaba «hace 5 min» y sin «En vivo»; se ve «${filaClasica}»`);
-    check(fila(XSS).includes(XSS), `la lista lateral se esperaba con el nombre «${XSS}» tal cual; se ve «${fila(XSS)}»`);
+  await part("R4 sesión caducada", async check => {
+    const p = await panel({ [state]: ({ n }) => n === 1 ? photo() : fail(401) });
+    await wake(p);
+    check(await p.until(() => p.page.url().endsWith("/login#sesion-caducada")), "el 401 no sale del panel");
+    await p.close();
+  });
 
-    // La nota de las capas ya no puede decir que todos van con la última posición ADM.
-    const nota = await p.page.evaluate(() => /[uú]ltima posici[oó]n ADM/i.test(document.querySelector("#tab-map").textContent || ""));
-    check(!nota, "la nota de las capas del mapa todavía dice que todos los jugadores van con la última posición ADM");
+  await part("R4 descarga interrumpida", async check => {
+    const p = await panel();
+    await p.page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (url, opts) => url.endsWith("/state") ?
+        new Response(new ReadableStream({ start(c) { c.error(new TypeError("red interrumpida")); } })) : original(url, opts);
+    });
+    await refresh(p);
+    check((await text(p, "#players-body")).includes("Ana") && /hace/.test(await text(p, "#state-error")), "borra la foto al cortarse el cuerpo tras un 200");
+    await p.close();
+  });
+
+  for (const status of [403, 404]) await part("R4 " + status, async check => {
+    const p = await panel({ [state]: ({ n }) => n === 1 ? photo() : fail(status), [map]: ({ n }) => n === 1 ? points() : fail(status) });
+    await showMap(p);
+    await refresh(p);
+    check(await p.page.locator("#markers .player").count() === 0 && !/hace/.test(await text(p, "#map-status")), "mantiene las posiciones");
+    await p.tab("players");
+    const list = await text(p, "#players-body");
+    check(list.includes("No se pudo cargar el directorio.") && !list.includes("Ana"), "mantiene el directorio");
+    await p.close();
+  });
+
+  await part("R4 cambio de servidor", async check => {
+    const hold = deferred();
+    const p = await panel({
+      [state]: ({ n }) => n === 1 ? photo() : fail(502),
+      [map]: ({ n }) => n === 1 ? points() : DOWN,
+      [next + "state"]: ({ n }) => n === 1 ? hold.promise : photo("Vecina"), [next + "map"]: fail(503),
+      [next + "cftools/info"]: {}, [next + "server-events"]: { events: [] },
+    });
+    await showMap(p);
+    await refresh(p);
+    check(/hace/.test(await text(p, "#state-error")) && /hace/.test(await text(p, "#map-status")), "faltan avisos antes de cambiar");
+    await click(p, '[data-server="nexo-2"]');
+    check(await p.until(() => p.count(next + "state") === 1), "no cambia de servidor");
+    await p.frame();
+    check(await p.page.locator("#markers .player").count() === 0 && !(await text(p, "#players-body")).includes("Ana"), "mezcla servidores con una petición en vuelo");
+    check(await p.until(async () => !(await text(p, "#state-error")) && !/hace/.test(await text(p, "#map-status"))), "quedan avisos del anterior");
+    hold.resolve(fail(500));
+    await idle(p);
+    await p.tab("players");
+    check((await text(p, "#players-body")).includes("No se pudo cargar el directorio."), "reutiliza la foto del anterior");
+    await refresh(p);
+    check((await text(p, "#players-body")).includes("Vecina"), "no enseña a los jugadores del servidor nuevo cuando contesta");
+    await p.close();
+  });
+
+  // R5. La posición es la de ahora si se sabe; si no, la del último evento, y se dice cuál es.
+  async function card(p, steam) {
+    const button = p.page.locator('#players-body [data-card="' + steam + '"]');
+    await button.focus();
+    await button.press("Enter");
+    await p.page.waitForSelector("#detail[open] .profile-xy");
+    return button;
+  }
+  async function closeCard(p, button, check) {
+    await p.page.keyboard.press("Escape");
+    check(await p.until(() => button.evaluate(node => node === document.activeElement)), "no devuelve el foco al cerrar la ficha");
+  }
+  const cardRoutes = Object.assign({}, ...[[BERTO, "Berto"], [CARLA, "Carla"], [CUARTO, XSS]].flatMap(([steam64, name]) => ["identity", "cftools"].map(route => {
+    const body = copy(recorded[base + "players/" + ANA + "/" + route].body);
+    return { [base + "players/" + steam64 + "/" + route]: Object.assign(body, { steam64, name, dayz_name: name }) };
+  })));
+  await part("R5", async check => {
+    const data = photo();
+    const more = (steam64, name, live, event) => {
+      const player = { ...copy(data.players[1]), uid: "uid-" + steam64, steam64, name, dayz_name: name, steam_name: name, live_position: live };
+      player.last_event.position = event;
+      data.players.push(player);
+      return player;
+    };
+    delete more(CARLA, "Carla", null, [5555, 6666, 7]).live_position; // Un central antiguo no manda la clave.
+    more(CUARTO, XSS, [7777, 8888, 9], [1200, 1300, 1]);
+    const p = await panel({ ...cardRoutes, [state]: data });
+    for (const [steam, position, old, live] of [[ANA, "6123, 8234, 117", "4319", true], [BERTO, "10734, 5240, 256", "—", false], [CARLA, "5555, 6666, 7", "—", false], [CUARTO, "7777, 8888, 9", "1200", true]]) {
+      const cell = await text(p, `#players-body tr:has([data-card="${steam}"]) [data-label="Posición"]`);
+      check(cell.includes(position) && !cell.includes(old), "orden o procedencia de las coordenadas: " + cell);
+      const button = await card(p, steam);
+      const section = await text(p, "#detail .profile-facts section:last-child"), [x, z, y] = position.split(", ").map(n => n.replace(/(?<=\d)(?=\d{3}$)/, "\\.?"));
+      check(new RegExp((live ? "En vivo" : "último evento") + `.*X ${x}(?!\\d).*Z ${z}(?!\\d).*Altura · ${y} m`, "is").test(section) && live === /en vivo/i.test(section), "posición incorrecta en la ficha " + section);
+      if (steam === CUARTO) check((await text(p, "#detail-title")).includes(XSS), "el nombre con HTML no se lee tal cual en la ficha: " + await text(p, "#detail-title"));
+      await closeCard(p, button, check);
+    }
+    check((await text(p, "#players-body")).includes(XSS) && await p.page.evaluate(() => !("__xss" in window)), "el nombre con HTML no se lee tal cual, o se ha ejecutado");
+    await p.close();
+  });
+
+  // R6. El marcador, su etiqueta y la lista dicen «En vivo» o de hace cuánto es la posición.
+  await part("R6", async check => {
+    const data = points();
+    const more = (uid, steam64, name, age_seconds, x) => { const player = { ...data.players[1], uid, steam64, name, age_seconds, x, z: 9000 }; data.players.push(player); return player; };
+    delete more("carla", CARLA, "Carla", 300, 3000).live; // Un central antiguo no manda la clave.
+    more("cuarto", CUARTO, XSS, 3, 5000).live = true;
+    more("eva", "76561190000000005", "Eva", 120, 13000);
+    const p = await panel({ [map]: data });
+    await showMap(p);
+    for (const [id, name, age] of [["ana", "Ana"], ["berto", "Berto", "37 s"], ["carla", "Carla", "5 min"], ["cuarto", XSS], ["eva", "Eva", "2 min"]]) {
+      const marker = p.page.locator('#markers [data-id="' + id + '"]');
+      await marker.focus();
+      const places = [await marker.getAttribute("aria-label"), await text(p, "#map-tip"), await text(p, '#map-player-list [data-marker="player:' + id + '"]')];
+      check(places.every(s => s.includes(name) && (age ? s.includes("hace " + age) && !/En vivo/.test(s) : /En vivo/.test(s) && !/hace|Último registro/.test(s))), "marcador, etiqueta o lista de " + id + ": " + places.join(" | "));
+    }
+    check(await p.page.evaluate(() => !("__xss" in window)), "el nombre con HTML se ha ejecutado en el mapa");
+    check(!/última posición ADM/i.test(await text(p, "#tab-map")), "nota antigua de las capas");
+    await p.close();
+  });
+
+  // R7. Un refresco no repinta lo que no está a la vista ni lo que no ha cambiado, y al abrirlo sale lo último.
+  await part("R7", async check => {
+    let version = "uno";
+    const p = await panel({ [state]: () => {
+      const data = photo("Ana " + version);
+      data.groups[0].name = "Grupo " + version;
+      return data;
+    } });
+    const observe = (...selectors) => p.page.evaluate(selectors => {
+      window.changes = [];
+      window.observer?.disconnect();
+      window.observer = new MutationObserver(list => changes.push(...list.map(r => r.target.nodeName)));
+      for (const s of selectors) observer.observe(document.querySelector(s), { childList: true, subtree: true, attributes: true, characterData: true });
+    }, selectors);
+    const quiet = () => p.page.evaluate(() => !changes.length);
+    await p.tab("groups");
+    await showMap(p);
+    await p.advance(300);
+    await observe("#players-body", "#groups-body", "#markers", "#map-player-list");
+    await refresh(p);
+    check(await quiet(), "reescribe las tablas o los marcadores con datos idénticos");
+    version = "dos";
+    await refresh(p);
+    check(await quiet(), "reescribe las tablas ocultas al cambiar /state");
+    await p.tab("groups");
+    check((await text(p, "#groups-body")).includes("Grupo dos"), "abre Grupos desactualizado");
+    await observe("#groups-body", "#players-body");
+    await refresh(p);
+    check(await quiet(), "reescribe Grupos sin cambios");
+    version = "tres";
+    await refresh(p);
+    check((await text(p, "#groups-body")).includes("Grupo tres") && !(await text(p, "#players-body")).includes("Ana tres"), "no aísla Grupos de Jugadores");
+    await p.tab("players");
+    check((await text(p, "#players-body")).includes("Ana tres"), "abre Jugadores desactualizado");
+    await observe("#groups-body", "#players-body");
+    await refresh(p);
+    check(await quiet(), "reescribe Jugadores sin cambios");
+    version = "cuatro";
+    await refresh(p);
+    check((await text(p, "#players-body")).includes("Ana cuatro"), "con Jugadores a la vista no sale lo último");
+    await p.close();
+  });
+
+  await part("Versiones anteriores y permisos", async check => {
+    const p = await panel({ [state]: recorded[state].body, [map]: recorded[map].body });
+    check((await text(p, "#players-body")).includes("4319, 4915, 267"), "pierde la posición sin live_position");
+    const button = await card(p, ANA);
+    check((await text(p, "#detail")).includes("Posición del último evento"), "falta el origen de la posición antigua");
+    await closeCard(p, button, check);
+    await showMap(p);
+    check(!/En vivo/.test(await text(p, "#map-player-list")), "deduce live sin esa clave");
+    await p.close();
+    const data = photo(XSS);
+    for (const player of data.players) { delete player.live_position; delete player.last_event.position; }
+    const limited = await panel({ [state]: data }, { perms: ["players.view"] });
+    await refresh(limited);
+    check(!limited.count(map) && !await limited.page.locator("#nav-map").count(), "mapa sin permiso");
+    check(!(await limited.page.locator("#players-body img").count()) && (await text(limited, "#players-body")).includes("<img"), "nombre sin escapar");
+    await limited.close();
+  });
+
+  await part("Panel local", async check => {
+    let bad = false;
+    const p = await panel({
+      [servers]: fail(404), [localState]: () => bad ? DOWN : photo(), [localMap]: () => bad ? fail(500) : points(),
+      "GET /api/server-events": { events: [] },
+      ["GET /api/players/" + ANA + "/card"]: { steam64: ANA, name: "Ana", actions: [], online: true },
+    });
+    check((await text(p, "#players-body")).includes("6123, 8234, 117"), "falta la posición local");
+    const button = await card(p, ANA);
+    check(/En vivo.*X 6123.*Z 8234/s.test(await text(p, "#detail")), "ficha local sin posición en vivo");
+    await closeCard(p, button, check);
+    await showMap(p);
+    bad = true;
+    await refresh(p);
+    check(p.count(localState) === 2 && p.count(localMap) === 2 && p.count(servers) === 1, "sondeo local incorrecto");
+    check(/hace/.test(await text(p, "#state-error")) && /hace/.test(await text(p, "#map-status")) && /En vivo/.test(await text(p, "#map-player-list")), "no conserva el mapa o el directorio local");
+    await p.close();
+  });
+
+  for (const width of [1440, 390, 360]) await part("Presentación " + width, async check => {
+    let bad = false;
+    const mobile = width < 500;
+    const p = await panel({ ...cardRoutes, [state]: () => bad ? DOWN : photo(), [map]: () => bad ? fail(503) : points() },
+      { width, height: mobile ? 844 : 1000, touch: mobile });
+    const shot = async label => {
+      check(await p.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "desborda " + label);
+      if (width !== 360) await p.shot(width + "-" + label);
+    };
+    const scroll = selector => p.page.locator(selector).evaluate(node => node.scrollIntoView({ block: "center" }));
+    if (mobile) await scroll("#players-body");
+    await shot("jugadores");
+    for (const steam of [ANA, BERTO]) {
+      const button = await card(p, steam);
+      await shot(steam === ANA ? "ficha-vivo" : "ficha-evento");
+      await closeCard(p, button, check);
+    }
+    await showMap(p);
+    if (mobile) await scroll("#map-stage");
+    for (const id of ["ana", "berto"]) {
+      await p.page.locator('#markers [data-id="' + id + '"]').evaluate(node => node.focus({ preventScroll: true }));
+      await shot("mapa-" + id);
+    }
+    await p.page.keyboard.press("Escape");
+    if (mobile) {
+      await scroll("#map-player-list");
+      check(await p.page.locator("#map-player-list").evaluate(list => list.clientHeight >= list.firstElementChild.offsetHeight &&
+        [...list.querySelectorAll(".map-player-meta")].every(meta => meta.scrollWidth <= meta.clientWidth)), "lista lateral oculta o cortada");
+      await shot("lateral");
+    }
+    bad = true;
+    await p.advance(6500);
+    await refresh(p);
+    if (mobile) await scroll("#map-stage");
+    await shot("mapa-aviso");
+    await p.tab("players");
+    await shot("jugadores-aviso");
+    await click(p, 'input[name="theme"][value="light"]');
+    await shot("jugadores-claro");
     await p.close();
   });
 });

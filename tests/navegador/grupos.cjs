@@ -1,7 +1,8 @@
 // Prueba de navegador de la parte 2 del contrato (Grupos): G1 a G7.
 // Comprueba lo que ve y hace una persona: textos, foco, peticiones a la API y posiciones en pantalla.
 "use strict";
-const { bench, copy } = require("./banco.cjs");
+const { bench, copy, deferred, ANA, BERTO } = require("./banco.cjs");
+const example = require("./grupos-ejemplo.json");
 
 const XSS = '<img src=x onerror="window.__xss=1">';
 const GRP = {
@@ -220,7 +221,7 @@ const INCIDENCIA = {
   title: "Máximo de jugadores por grupo",
   evidence: JSON.stringify({
     group_id: GRP.norte, group_name: "Los del Norte", limit: 11, minutes: 25, online: 14, peak: 17,
-    since: INCIDENCIA_SINCE, checked_at: "2026-12-21T08:30:00Z",
+    since: INCIDENCIA_SINCE - 1500, checked_at: "2026-12-21T08:30:00Z",
     members: [{ steam64: STEAM.berto, name: "Berto Rivas" }, { steam64: STEAM.duna, name: "Duna Sol" }],
   }),
   state: "open", opened_at: INCIDENCIA_SINCE, opened_iso: "2026-12-21T08:00:00+00:00",
@@ -231,10 +232,65 @@ const INCIDENCIA = {
   server_id: "nexo-1", source: "central",
 };
 
-bench("GRUPOS", async ({ open, part, check, recorded }) => {
-  const base = recorded["GET /api/servers/nexo-1/state"].body;
+// --- Con grupos-ejemplo.json: cinco grupos, uno disuelto y sus cambios en cuatro días ---------------
+const HISTORY = "GET /api/servers/nexo-1/group-history";
+const base = "GET /api/servers/nexo-1/", route = HISTORY, all = example[route];
+const live = example.groups[0], gone = all.items[0], title = "Máximo de jugadores por grupo";
+const groupButton = (id) => `button[data-group-card="${id}"]`;
+const playerButton = (id) => `button[data-card="${id}"]`;
+const card = "#group-history", feed = "#groups-history";
+const changes = (root) => root + " [data-event-id]";
+const focused = (page, selector) => page.evaluate((s) => document.activeElement.matches(s), selector);
+const text = (page, selector) => page.locator(selector).innerText();
+const ready = (page, root) => page.locator(changes(root)).first().waitFor({ state: "attached" });
+function pageOf(url, items = all.items, size = 50) {
+  const id = url.searchParams.get("group_id"), before = url.searchParams.get("before");
+  const rows = items.filter((x) => (!id || x.group_id === id) && (!before || x.id < Number(before)));
+  return { ...all, items: rows.slice(0, size), next_before: rows.length > size ? rows[size - 1].id : null };
+}
+function exampleState(s, groups = example.groups) {
+  s.groups = copy(groups);
+  s.counts.groups = groups.length;
+  s.health.rcon.ok = true;
+  Object.assign(s.players[0], { name: "Ana", dayz_name: "Ana", group_id: live.id, group_name: groups[0].name, role: "member", online: true });
+  Object.assign(s.players[1], { group_id: "otro", group_name: "No disponible" });
+  return s;
+}
+function answers(overrides = {}) {
+  return {
+    [base + "state"]: ({ recorded }) => exampleState(recorded),
+    [route]: ({ url }) => pageOf(url),
+    [base + "incidents"]: ({ recorded }) => ({ ...recorded, incidents: [example.incident] }),
+    ...overrides,
+  };
+}
+async function escapeDialog(p, selector = "#detail") {
+  await p.page.keyboard.press("Escape");
+  await p.page.locator(selector).waitFor({ state: "hidden" });
+  // El navegador devuelve el foco al cerrar y el panel lo repite al llegar el evento «close»: hay que dejarlo pasar antes de pulsar otra cosa.
+  await p.frame();
+}
+async function openGroups(p) {
+  await p.page.waitForSelector("#players-body tr[data-player]", { state: "attached" });
+  await p.tab("groups");
+}
+async function assertFits(page, check, selector) {
+  const problems = await page.locator(selector).evaluate((root) => {
+    const bad = [];
+    if (root.scrollWidth > root.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth) bad.push("desbordamiento horizontal");
+    for (const el of root.querySelectorAll("[data-group-card], .group-log button, .group-log summary, .group-online button, #jump-group-history, #group-query")) {
+      const rect = el.getBoundingClientRect();
+      if (!rect.height) continue;
+      if (rect.height < (el.closest("p, td") ? 24 : 40) || parseFloat(getComputedStyle(el).fontSize) < 12 || rect.right > innerWidth + 1) bad.push(el.outerHTML.slice(0, 100));
+    }
+    return bad;
+  });
+  check(!problems.length, selector + " a ancho móvil: " + problems.join(", "));
+}
+
+bench("GRUPOS", async ({ open, part, recorded }) => {
   function snapshot({ groups = GRUPOS, players = JUGADORES } = {}) {
-    const s = copy(base);
+    const s = copy(recorded["GET /api/servers/nexo-1/state"].body);
     s.players = copy(players); s.groups = copy(groups);
     s.counts = { ...s.counts, players: players.length, groups: groups.length };
     return s;
@@ -242,11 +298,11 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
   const abrirGrupo = async (p, gid) => {
     // La ficha del grupo se abre desde la tabla de Grupos (botón con el nombre o data-group-card).
     await p.page.click(`#groups-body tr[data-group="${gid}"] button`);
-    return p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Ficha de grupo")), 2000);
+    return p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Ficha de grupo")));
   };
 
   // ---------------------------------------------------------------------------------------------
-  const g1 = (async () => part("G1", async (check) => {
+  await part("G1", async (check) => {
     const p = await open({ answers: { "GET /api/servers/nexo-1/state": snapshot(), "GET /api/servers/nexo-1/group-history": historiador() } });
     await instalar(p);
     await p.tab("players");
@@ -265,6 +321,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       };
     }, { steam: STEAM, aguilas: GRP.aguilas });
 
+    check(p.count(HISTORY) === 0, "leer Jugadores no debía pedir el historial de grupos");
     check(t.ana.fila, "no está la fila de Ana en #players-body");
     check(t.ana.boton && t.ana.texto.includes("Los Águilas"), `en Jugadores se esperaba un botón [data-group-card="${GRP.aguilas}"] con «Los Águilas» en la fila de Ana; hay boton=${t.ana.boton} texto=${JSON.stringify(t.ana.texto)}`);
     check(t.javi.fila && t.javi.texto.includes("Grupo Fantasma") && t.javi.tarjetas === 0 && t.javi.clics === 0, `el jugador con un grupo que no está en groups[] debía ver «Grupo Fantasma» como texto normal (sin [data-group-card] ni botón/enlace); hay ${JSON.stringify({ tarjetas: t.javi.tarjetas, clics: t.javi.clics, tiene: t.javi.texto.includes("Grupo Fantasma") })}`);
@@ -273,13 +330,13 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     if (t.ana.boton) {
       // 1) Con ratón, desde la tabla de Jugadores.
       await p.page.click(`#players-body tr[data-player="${STEAM.ana}"] [data-group-card="${GRP.aguilas}"]`);
-      await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open), 2000);
-      const det = await ev(p, () => ({ open: !!document.querySelector("#detail")?.open, kind: document.querySelector("#detail-kind")?.textContent || "", texto: (document.querySelector("#detail")?.textContent || "").replace(/\s+/g, " ").trim() }));
-      check(det.open && det.texto.includes("Ficha de grupo"), `al pulsar el grupo se esperaba #detail abierto con «Ficha de grupo»; hay open=${det.open} #detail-kind=${JSON.stringify(det.kind)}`);
-      check(det.texto.includes("Los Águilas"), `la ficha del grupo debía enseñar «Los Águilas»; hay ${JSON.stringify(det.texto.slice(0, 140))}`);
+      await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open));
+      const det = await ev(p, () => ({ open: !!document.querySelector("#detail")?.open, kind: document.querySelector("#detail-kind")?.textContent.trim() || "", title: document.querySelector("#detail-title")?.textContent.trim() || "" }));
+      check(det.open && det.kind === "Ficha de grupo" && det.title === "Los Águilas", `al pulsar el grupo se esperaba #detail abierto con «Ficha de grupo» y «Los Águilas»; hay ${JSON.stringify(det)}`);
+      check(!p.count(`GET /api/servers/nexo-1/players/${STEAM.ana}/identity`), "pulsar el grupo no debía abrir también la ficha del jugador");
       await p.page.click("#detail-close");
-      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)), 1500);
-      await p.until(async () => ev(p, (gid) => { const a = document.activeElement; return a?.getAttribute?.("data-group-card") === gid && !!a?.closest?.("#players-body"); }, GRP.aguilas), 1500);
+      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)));
+      await p.until(async () => ev(p, (gid) => { const a = document.activeElement; return a?.getAttribute?.("data-group-card") === gid && !!a?.closest?.("#players-body"); }, GRP.aguilas));
       const foco = await ev(p, () => { const a = document.activeElement; return { grupo: a?.getAttribute?.("data-group-card") || "", enTabla: !!a?.closest?.("#players-body"), tag: a?.tagName || "" }; });
       check(foco.grupo === GRP.aguilas && foco.enTabla, `al cerrar la ficha el foco debía volver al botón [data-group-card="${GRP.aguilas}"] que la abrió en Jugadores; está en ${JSON.stringify(foco)}`);
     }
@@ -287,42 +344,46 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       // 2) Con teclado: Intro sobre el botón abre; Escape cierra y devuelve el foco.
       await ev(p, ({ steam, gid }) => document.querySelector(`#players-body tr[data-player="${steam.hugo}"] [data-group-card="${gid}"]`).focus(), { steam: STEAM, gid: GRP.aguilas });
       await p.page.keyboard.press("Enter");
-      const abierto = await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Ficha de grupo")), 1500);
+      const abierto = await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Ficha de grupo")));
       check(abierto, "con Intro sobre el botón del grupo (fila de Hugo) se esperaba abrir la ficha del grupo; no se abrió");
       await p.page.keyboard.press("Escape");
-      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)), 1500);
-      await p.until(async () => ev(p, () => { const a = document.activeElement; return !!a?.getAttribute?.("data-group-card") && !!a?.closest?.("#players-body"); }), 1500);
+      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)));
+      await p.until(async () => ev(p, () => { const a = document.activeElement; return !!a?.getAttribute?.("data-group-card") && !!a?.closest?.("#players-body"); }));
       const foco2 = await ev(p, () => { const a = document.activeElement; return { grupo: a?.getAttribute?.("data-group-card") || "", enTabla: !!a?.closest?.("#players-body") }; });
       check(foco2.grupo === GRP.aguilas && foco2.enTabla, `al cerrar con Escape el foco debía volver al botón del grupo (fila de Hugo); está en ${JSON.stringify(foco2)}`);
     }
-    // 3) Desde la ficha del jugador.
-    const hayFicha = await ev(p, ({ ana }) => !!document.querySelector(`#players-body [data-card="${ana}"]`), { ana: STEAM.ana });
+    // 3) Desde la ficha del jugador, sin soltar el teclado. Al cerrar, el foco vuelve a quien abrió la primera ficha.
+    const enlace = `#players-body [data-card="${STEAM.ana}"]`, enFicha = `#detail [data-group-card="${GRP.aguilas}"]`;
+    const hayFicha = await p.page.locator(enlace).count() > 0;
     check(hayFicha, "no hay enlace [data-card] a la ficha de Ana en Jugadores");
     if (hayFicha) {
-      await p.page.click(`#players-body [data-card="${STEAM.ana}"]`);
-      await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open), 2000);
-      const ficha = await ev(p, ({ gid }) => { const d = document.querySelector("#detail"), b = d?.querySelector(`[data-group-card="${gid}"]`); return { kind: document.querySelector("#detail-kind")?.textContent || "", boton: !!b, texto: (b?.textContent || "").trim() }; }, { gid: GRP.aguilas });
-      check(ficha.boton && ficha.texto.includes("Los Águilas"), `en la ficha de Ana se esperaba un botón [data-group-card="${GRP.aguilas}"] con «Los Águilas»; hay boton=${ficha.boton} texto=${JSON.stringify(ficha.texto)} (ficha: ${JSON.stringify(ficha.kind)})`);
+      await p.page.focus(enlace);
+      await p.page.keyboard.press("Enter");
+      await p.page.waitForSelector("#detail[open]");
+      const ficha = await ev(p, (s) => { const b = document.querySelector(s); return { boton: !!b, texto: (b?.textContent || "").trim() }; }, enFicha);
+      check(ficha.boton && ficha.texto.includes("Los Águilas"), `en la ficha de Ana se esperaba un botón [data-group-card="${GRP.aguilas}"] con «Los Águilas»; hay ${JSON.stringify(ficha)}`);
       if (ficha.boton) {
-        await p.page.click(`#detail [data-group-card="${GRP.aguilas}"]`);
-        const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (d.textContent || "").includes("Ficha de grupo"); }), 1500);
-        const texto = await textoDe(p, "#detail");
-        check(ok && texto.includes("Los Águilas"), `pulsar el grupo desde la ficha del jugador debía abrir su ficha de grupo; hay ${JSON.stringify(texto.slice(0, 140))}`);
-        await p.page.click("#detail-close").catch(() => {});
-        await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)), 1500);
-      }
+        await p.page.focus(enFicha);
+        check(await p.page.locator(enFicha).evaluate((b) => getComputedStyle(b).outlineStyle !== "none"), "el botón del grupo en la ficha no enseña el recuadro del teclado");
+        await p.page.keyboard.press("Space");
+        await ready(p.page, card);
+        check(await text(p.page, "#detail-kind") === "Ficha de grupo" && await text(p.page, "#detail-title") === "Los Águilas", "con la barra espaciadora sobre el grupo de la ficha se esperaba su ficha de grupo");
+        check(await focused(p.page, "#detail-close"), "al cambiar de ficha con el teclado el foco debía ir a #detail-close");
+        await escapeDialog(p);
+        check(await p.until(() => focused(p.page, enlace)), "al cerrar, el foco debía volver al enlace de Ana, que abrió la primera ficha");
+      } else await escapeDialog(p);
       // La ficha del jugador cuyo grupo no existe: nombre como texto normal, sin botón de grupo.
       await ev(p, ({ javi }) => document.querySelector(`#players-body [data-card="${javi}"]`)?.click(), { javi: STEAM.javi });
-      await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Javi Muro")), 2000);
+      await p.until(async () => ev(p, () => !!document.querySelector("#detail")?.open && (document.querySelector("#detail")?.textContent || "").includes("Javi Muro")));
       const sin = await ev(p, () => { const d = document.querySelector("#detail"); return { botones: d?.querySelectorAll("[data-group-card]").length ?? -1, texto: (d?.textContent || "").replace(/\s+/g, " ").trim() }; });
       check(sin.botones === 0 && sin.texto.includes("Grupo Fantasma"), `la ficha de Javi (grupo fuera de groups[]) debía enseñar «Grupo Fantasma» como texto normal y sin [data-group-card]; hay botones=${sin.botones} tiene=${sin.texto.includes("Grupo Fantasma")} ${JSON.stringify(sin.texto.slice(0, 120))}`);
       await p.page.click("#detail-close").catch(() => {});
     }
     await p.close();
-  }))();
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g2 = (async () => part("G2", async (check) => {
+  await part("G2", async (check) => {
     const nuevo = grupo("grp-norte-7", "Norte Salvaje", "", "", [], 1);
     const p = await open({ clock: true, answers: {
       "GET /api/servers/nexo-1/state": ({ n }) => (n >= 2 ? snapshot({ groups: [...GRUPOS, nuevo] }) : snapshot()),
@@ -376,7 +437,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       const texto = e.textos[0] || "";
       check(e.textos.length === 1 && (norm(texto).includes(norm(NOMBRE_GRUPO[gid])) || q === GRP.fuego), `la búsqueda «${q}» debía dejar solo el grupo ${gid} (${NOMBRE_GRUPO[gid].slice(0, 20)}); hay ${e.textos.length} fila(s): ${JSON.stringify(e.textos.map((x) => x.slice(0, 50)))}`);
       check(new RegExp(`(^|\\D)1(\\D|$)`).test(e.cuenta) && new RegExp(`(^|\\D)6(\\D|$)`).test(e.cuenta), `con la búsqueda «${q}» #groups-count debía decir 1 de 6; dice ${JSON.stringify(e.cuenta)}`);
-      if (["carla", "ÁVILA", "76561191000000202"].includes(q)) check(texto.includes("Carla Ávila") || (q.length === 17 && texto.includes(q)), `el grupo que coincide solo por su miembro «Carla Ávila» (búsqueda «${q}») debía decir qué miembro coincide en la fila; fila: ${JSON.stringify(texto)}`);
+      if (["carla", "ÁVILA", "76561191000000202"].includes(q)) check(texto.includes("Carla Ávila"), `el grupo que coincide solo por su miembro «Carla Ávila» (búsqueda «${q}») debía decir qué miembro coincide en la fila; fila: ${JSON.stringify(texto)}`);
       if (q === "sur") check(!texto.includes("Sur Pez"), `si el grupo coincide por su nombre («sur» → Sur Extremo), la fila no debía presentar al miembro «Sur Pez» como coincidencia; fila: ${JSON.stringify(texto)}`);
       if (q === "pez") check(texto.includes("Sur Pez"), `el grupo que solo coincide por el miembro «Sur Pez» debía nombrarlo en la fila; fila: ${JSON.stringify(texto)}`);
     }
@@ -386,10 +447,13 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     await p.page.keyboard.press("Escape");
     await p.page.waitForTimeout(60);
     const trasEsc = await estado();
-    check(trasEsc.valor === "" && trasEsc.textos.length === 6, `Escape debía vaciar #group-query y dejar los 6 grupos; hay valor=${JSON.stringify(trasEsc.valor)} filas=${trasEsc.textos.length}`);
+    check(trasEsc.valor === "" && trasEsc.textos.length === 6 && trasEsc.cuenta === "6", `Escape debía vaciar #group-query y dejar los 6 grupos; hay valor=${JSON.stringify(trasEsc.valor)} filas=${trasEsc.textos.length} cuenta=${JSON.stringify(trasEsc.cuenta)}`);
+    check(trasEsc.foco === "group-query", `tras Escape el foco debía seguir en #group-query; está en ${JSON.stringify(trasEsc.foco)}`);
     // Sin resultados.
     const vacio = await buscar("zzzz");
     check(vacio.textos.length === 0 && vacio.cuerpo.includes("Ningún grupo coincide con la búsqueda."), `sin resultados se esperaba «Ningún grupo coincide con la búsqueda.»; hay filas=${vacio.textos.length} texto=${JSON.stringify(vacio.cuerpo.slice(0, 120))}`);
+    check(vacio.cuenta === "0 de 6", `sin resultados #groups-count debía decir «0 de 6»; dice ${JSON.stringify(vacio.cuenta)}`);
+    check(p.count(HISTORY) === 1, `buscar no debía volver a pedir el historial; peticiones: ${p.count(HISTORY)}`);
     // Con el reloj congelado: el filtro y el foco siguen con datos nuevos.
     await p.page.fill("#group-query", "norte");
     await p.page.focus("#group-query");
@@ -397,8 +461,8 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     check(antes.textos.length === 1, `la búsqueda «norte» debía dejar 1 grupo; hay ${antes.textos.length}`);
     await p.advance(16000);
     // El refresco del panel es asíncrono: se espera a que llegue y se pinte el dato nuevo.
-    await p.until(async () => p.count("GET /api/servers/nexo-1/state") >= 2, 4000);
-    await p.until(async () => ev(p, () => (document.querySelector("#groups-body")?.textContent || "").includes("Norte Salvaje")), 4000);
+    await p.until(async () => p.count("GET /api/servers/nexo-1/state") >= 2);
+    await p.until(async () => ev(p, () => (document.querySelector("#groups-body")?.textContent || "").includes("Norte Salvaje")));
     const despues = await estado();
     const nState = p.count("GET /api/servers/nexo-1/state");
     check(nState >= 2, `tras 16 s con el reloj congelado se esperaba una nueva petición de /state; hay ${nState}`);
@@ -407,10 +471,10 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     check(despues.textos.length === 2 && despues.textos.some((x) => x.includes("Los del Norte")) && despues.textos.some((x) => x.includes("Norte Salvaje")), `tras 16 s, con el filtro «norte» y el grupo nuevo, se esperaban 2 filas (Los del Norte y Norte Salvaje); hay ${JSON.stringify(despues.textos.map((x) => x.slice(0, 40)))}`);
     check(/2/.test(despues.cuenta) && /7/.test(despues.cuenta), `#groups-count debía decir 2 de 7 tras llegar el grupo nuevo; dice ${JSON.stringify(despues.cuenta)}`);
     await p.close();
-  }))();
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g3 = (async () => part("G3", async (check) => {
+  await part("G3", async (check) => {
     // El segundo /state trae un jugador más: así se sabe que el refresco de los 16 s ya se ha pintado.
     const conZoe = snapshot({ players: [...JUGADORES, jugador("76561191000000113", "Zoe Tardía", GRP.norte, "Los del Norte", "member")] });
     const p = await open({ clock: true, answers: {
@@ -422,10 +486,10 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     await p.page.waitForSelector("#groups-body tr[data-group]");
     const abierta = await abrirGrupo(p, GRP.aguilas);
     check(abierta, "la ficha del grupo no se abrió desde la tabla de Grupos");
-    const hay = await p.until(async () => ev(p, () => !!document.querySelector("#group-history")), 2000);
+    const hay = await p.until(async () => ev(p, () => !!document.querySelector("#group-history")));
     check(hay, "la ficha del grupo no tiene #group-history (el historial del contrato)");
     if (!hay) { await p.close(); return; }
-    await p.until(async () => (await lee(p, "#group-history")).total === 6, 2500);
+    await p.until(async () => (await lee(p, "#group-history")).total === 6);
     let r = await lee(p, "#group-history");
     check(r.total === 6, `la primera página del historial debía traer 6 cambios; #group-history tiene ${r.total}`);
     // Primera petición: el historial del grupo, sin before (las del servidor no llevan group_id).
@@ -439,7 +503,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     if (!(await hayMas())) { await p.close(); return; }
     // Segunda página: before=101.
     await p.page.click("#group-history-more");
-    await p.until(async () => (await lee(p, "#group-history")).total >= 9, 2500);
+    await p.until(async () => (await lee(p, "#group-history")).total >= 9);
     L = soloGrupo(p);
     check(L.length === 2 && L[1].before === "101" && L[1].group_id === GRP.aguilas, `la segunda página debía pedirse con before=101 y group_id=${GRP.aguilas}; peticiones: ${JSON.stringify(L)}`);
     r = await lee(p, "#group-history");
@@ -448,13 +512,13 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     if (await hayMas()) {
       // Tercera página: before=51, next_before null.
       await p.page.click("#group-history-more");
-      await p.until(async () => (await lee(p, "#group-history")).total >= 10, 2500);
+      await p.until(async () => (await lee(p, "#group-history")).total >= 10);
     }
     L = soloGrupo(p);
     check(L.length === 3 && L[2].before === "51" && L[2].group_id === GRP.aguilas, `la tercera página debía pedirse con before=51 y group_id=${GRP.aguilas}; peticiones: ${JSON.stringify(L)}`);
     const r3 = await lee(p, "#group-history");
     check(r3.total === 10, `tras las tres páginas se esperaban 10 cambios; hay ${r3.total}`);
-    const fuera = await p.until(async () => ev(p, () => { const b = document.querySelector("#group-history-more"); return !b || !window.__t.visible(b); }), 1500);
+    const fuera = await p.until(async () => ev(p, () => { const b = document.querySelector("#group-history-more"); return !b || !window.__t.visible(b); }));
     check(fuera, "sin más páginas (next_before null) #group-history-more debía desaparecer; sigue a la vista");
 
     // Orden (del más nuevo al más viejo), horas y texto de cada tipo de cambio.
@@ -493,7 +557,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     check(enfocado, "no se encontró el enlace de Carla Ávila (página 3) en #group-history para poner el foco");
     if (enfocado) {
       await p.advance(16000);
-      await p.until(async () => ev(p, () => (document.querySelector("#players-body")?.textContent || "").includes("Zoe Tardía")), 4000);
+      await p.page.waitForSelector("#refresh[aria-busy]", { state: "detached" });
       const r4 = await lee(p, "#group-history");
       check(p.count("GET /api/servers/nexo-1/state") >= 2, `tras 16 s con el reloj congelado se esperaba una nueva petición de /state; hay ${p.count("GET /api/servers/nexo-1/state")}`);
       check(r4.total === 10, `tras 16 s de refresco el historial debía seguir con los 10 cambios; hay ${r4.total}`);
@@ -506,25 +570,25 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     // El jugador del historial abre su ficha.
     const clic = await ev(p, ({ steam }) => { const b = document.querySelector(`#group-history [data-card="${steam}"]`); if (!b) return false; b.click(); return true; }, { steam: STEAM.hugo });
     if (clic) {
-      const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (document.querySelector("#detail-kind")?.textContent || "").includes("Ficha de jugador"); }), 2000);
+      const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (document.querySelector("#detail-kind")?.textContent || "").includes("Ficha de jugador"); }));
       const t = await textoDe(p, "#detail");
       check(ok && t.includes("Hugo Cielo"), `pulsar el jugador del historial debía abrir su ficha (Ficha de jugador con «Hugo Cielo»); hay ${JSON.stringify(t.slice(0, 140))}`);
     }
     await p.close();
-  }))();
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g4 = (async () => part("G4", async (check) => {
+  await part("G4", async (check) => {
     const p = await open({ clock: true, answers: {
       "GET /api/servers/nexo-1/state": snapshot(),
       "GET /api/servers/nexo-1/group-history": historiador(),
     } });
     await instalar(p);
     await p.tab("groups");
-    const hay = await p.until(async () => ev(p, () => !!document.querySelector("#groups-history")), 2500);
+    const hay = await p.until(async () => ev(p, () => !!document.querySelector("#groups-history")));
     check(hay, "la vista Grupos no tiene la tarjeta #groups-history");
     if (!hay) { await p.close(); return; }
-    await p.until(async () => (await lee(p, "#groups-history")).total >= 6, 2500);
+    await p.until(async () => (await lee(p, "#groups-history")).total >= 6);
     const r = await lee(p, "#groups-history");
     check(r.total === 6, `#groups-history debía enseñar los 6 cambios de la primera página; hay ${r.total}`);
     const todo = r.items.map((i) => i.texto).join(" ‖ ");
@@ -561,7 +625,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     });
     check(abrible.pulsado, "en #groups-history el nombre del grupo disuelto «Grupo Ocaso» debía poder pulsarse para abrir su ficha");
     if (abrible.pulsado) {
-      await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); const h = d?.querySelector("#group-history"); return !!d?.open && !!h && h.querySelectorAll("time").length >= 2; }), 2500);
+      await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); const h = d?.querySelector("#group-history"); return !!d?.open && !!h && h.querySelectorAll("time").length >= 2; }));
       const det = await ev(p, () => { const d = document.querySelector("#detail"), h = d?.querySelector("#group-history"); return { open: !!d?.open, texto: (d?.textContent || "").replace(/\s+/g, " ").trim(), historia: !!h, horas: h ? h.querySelectorAll("time").length : 0 }; });
       check(det.open && det.texto.includes("Grupo Ocaso"), `la ficha del grupo disuelto debía abrirse con su nombre «Grupo Ocaso»; hay ${JSON.stringify(det.texto.slice(0, 140))}`);
       check(det.texto.includes("Grupo disuelto"), `la ficha del grupo disuelto debía decir «Grupo disuelto»; hay ${JSON.stringify(det.texto.slice(0, 200))}`);
@@ -569,7 +633,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       const L2 = llamaHistorial(p);
       check(L2.some((l) => l.group_id === GRP.ocaso), `al abrir el grupo disuelto debía pedirse group-history con group_id=${GRP.ocaso}; peticiones: ${JSON.stringify(L2)}`);
       await p.page.click("#detail-close").catch(() => {});
-      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)), 1500);
+      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)));
     }
     // La búsqueda de G2 también filtra #groups-history entre lo cargado.
     await p.page.fill("#group-query", "ocaso");
@@ -585,14 +649,14 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     const vis2 = tras.items.filter((i) => i.visible);
     check(vis2.length === 6, `al vaciar la búsqueda con Escape debían volver los 6 cambios a #groups-history; hay ${vis2.length}`);
     await p.close();
-  }))();
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g5 = (async () => part("G5", async (check) => {
+  await part("G5", async (check) => {
     const p = await open({ answers: { "GET /api/servers/nexo-1/state": snapshot(), "GET /api/servers/nexo-1/group-history": historiador() } });
     await instalar(p);
     await p.tab("groups");
-    const hay = await p.until(async () => (await lee(p, "#groups-history")).total >= 4, 2500);
+    const hay = await p.until(async () => (await lee(p, "#groups-history")).total >= 4);
     check(hay, "no se cargó #groups-history con cambios para comprobar la hora aproximada");
     if (!hay) { await p.close(); return; }
     const r = await lee(p, "#groups-history");
@@ -614,26 +678,26 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       revisaHoras(check, exacto, "cambio sin not_before (Hugo Cielo)");
     }
     await p.close();
-  }))();
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g6 = (async () => part("G6", async (check) => {
+  await part("G6", async (check) => {
     const NO_CAMBIOS = /no hay cambios|sin cambios|ning[uú]n cambio/i;
     // (a) Vacío con started_at: dice que no hay cambios y desde cuándo se miran.
     {
       const p = await open({ clock: true, answers: { "GET /api/servers/nexo-1/state": snapshot(), "GET /api/servers/nexo-1/group-history": { server_id: "nexo-1", started_at: STARTED, items: [], next_before: null } } });
       await instalar(p);
       await p.tab("groups");
-      await p.until(async () => ev(p, (iso) => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#groups-history")?.textContent || ""), STARTED), 2500);
+      await p.until(async () => ev(p, (iso) => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#groups-history")?.textContent || ""), STARTED));
       const reg = await ev(p, (iso) => { const r = window.__t.region("#groups-history"); return r ? { existe: true, texto: r.textContent.replace(/\s+/g, " ").trim(), desde: window.__t.muestraInstante(r, iso) } : { existe: false, texto: "" }; }, STARTED);
       check(reg.existe, "la vista Grupos no tiene #groups-history");
       check(NO_CAMBIOS.test(reg.texto), `sin cambios y con started_at, #groups-history debía avisar de que no hay cambios; texto: ${JSON.stringify(reg.texto)}`);
-      check(reg.desde, `sin cambios debía decir desde cuándo se miran (started_at ${STARTED}); texto: ${JSON.stringify(reg.texto)}`);
+      check(reg.desde && await p.page.locator(`#groups-history time[datetime^="${STARTED.slice(0, 19)}"][title*=UTC]`).count() === 1, `sin cambios debía decir desde cuándo se miran (started_at ${STARTED}), con la hora UTC en el title; texto: ${JSON.stringify(reg.texto)}`);
       if (reg.existe) {
         const abierta = await abrirGrupo(p, GRP.aguilas);
-        const hayH = abierta && await p.until(async () => ev(p, () => !!document.querySelector("#group-history")), 2000);
+        const hayH = abierta && await p.until(async () => ev(p, () => !!document.querySelector("#group-history")));
         if (hayH) {
-          await p.until(async () => ev(p, () => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#group-history")?.textContent || "")), 2500);
+          await p.until(async () => ev(p, () => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#group-history")?.textContent || "")));
           const g = await ev(p, (iso) => { const r = window.__t.region("#group-history"); return r ? { texto: r.textContent.replace(/\s+/g, " ").trim(), desde: window.__t.muestraInstante(r, iso) } : null; }, STARTED);
           check(NO_CAMBIOS.test(g?.texto || ""), `la ficha del grupo sin cambios debía avisar de que no hay cambios; texto: ${JSON.stringify(g?.texto)}`);
           check(!!g?.desde, `la ficha del grupo sin cambios debía decir desde cuándo se miran (started_at); texto: ${JSON.stringify(g?.texto)}`);
@@ -646,7 +710,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       const p = await open({ clock: true, answers: { "GET /api/servers/nexo-1/state": snapshot(), "GET /api/servers/nexo-1/group-history": { server_id: "nexo-1", started_at: null, items: [], next_before: null } } });
       await instalar(p);
       await p.tab("groups");
-      await p.until(async () => ev(p, () => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#groups-history")?.textContent || "")), 2500);
+      await p.until(async () => ev(p, () => /no hay cambios|sin cambios|ning[uú]n cambio/i.test(window.__t.region("#groups-history")?.textContent || "")));
       const reg = await ev(p, () => { const r = window.__t.region("#groups-history"); return r ? { existe: true, texto: r.textContent.replace(/\s+/g, " ").trim() } : { existe: false, texto: "" }; });
       check(reg.existe, "la vista Grupos no tiene #groups-history");
       check(NO_CAMBIOS.test(reg.texto), `sin cambios y started_at null, #groups-history debía avisar de que no hay cambios; texto: ${JSON.stringify(reg.texto)}`);
@@ -662,7 +726,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       await p.until(async () => ev(p, () => {
         const r = window.__t.region("#groups-history"); if (!r) return false;
         return [...r.querySelectorAll("button")].some((x) => window.__t.visible(x) && /reintent|volver a intentar|otra vez/i.test(x.textContent));
-      }), 2500);
+      }));
       const info = await ev(p, () => {
         const r = window.__t.region("#groups-history");
         const b = r ? [...r.querySelectorAll("button")].find((x) => window.__t.visible(x) && /reintent|volver a intentar|otra vez/i.test(x.textContent)) : null;
@@ -677,7 +741,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
           const r = window.__t.region("#groups-history");
           [...r.querySelectorAll("button")].find((x) => window.__t.visible(x) && /reintent|volver a intentar|otra vez/i.test(x.textContent)).click();
         });
-        await p.until(async () => (await lee(p, "#groups-history")).total >= 6, 2500);
+        await p.until(async () => (await lee(p, "#groups-history")).total >= 6);
         const r = await lee(p, "#groups-history");
         check(r.total === 6, `tras reintentar con éxito debían aparecer los 6 cambios en #groups-history; hay ${r.total}`);
         check(p.count("GET /api/servers/nexo-1/group-history") === 2, `reintentar debía repetir la petición (2 en total); hay ${p.count("GET /api/servers/nexo-1/group-history")}`);
@@ -702,17 +766,25 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       check(!reducida.jugadores, `la cuenta de prueba debía quedarse sin players.view tras recargar; pestañas: ${JSON.stringify(reducida.pestañas)}`);
       const antesState = p.count("GET /api/servers/nexo-1/state");
       await p.advance(16000);
-      await p.until(async () => p.count("GET /api/servers/nexo-1/state") > antesState, 4000);
+      await p.until(async () => p.count("GET /api/servers/nexo-1/state") > antesState);
       const nh = p.count("GET /api/servers/nexo-1/group-history");
       check(nh === 0, `una cuenta sin players.view no debía pedir el historial de grupos; ha hecho ${nh} peticiones`);
       const nav = await ev(p, () => ({ grupos: !!document.querySelector("#nav-groups") && !document.querySelector("#nav-groups").hidden, tarjetas: document.querySelectorAll("[data-group-card]").length }));
       check(!nav.grupos, `sin players.view la pestaña Grupos no debía estar a la vista; hay ${JSON.stringify(nav)}`);
       await p.close();
     }
-  }))();
+    // (e) Un central anterior no tiene esa ruta: se dice sin tono de error y sin botón para reintentar.
+    {
+      const p = await open({ answers: { "GET /api/servers/nexo-1/state": snapshot(), [HISTORY]: { status: 404, body: {} } } });
+      await p.page.click(`#players-body tr[data-player="${STEAM.ana}"] [data-group-card="${GRP.aguilas}"]`);
+      await p.page.locator(card).getByText("Este servidor no ofrece historial de grupos.").waitFor();
+      check(!await p.page.locator(card + " :is(.error, button)").count(), "con un central que no tiene el historial (404) no debía haber un error en rojo ni un botón para reintentar");
+      await p.close();
+    }
+  });
 
   // ---------------------------------------------------------------------------------------------
-  const g7 = (async () => part("G7", async (check) => {
+  await part("G7", async (check) => {
     const estado = snapshot();
     estado.incidents = INCIDENCIA_CUENTAS;
     const p = await open({ answers: {
@@ -722,7 +794,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
     } });
     await instalar(p);
     await p.tab("incidents");
-    const conFila = await p.until(async () => ev(p, () => !!document.querySelector("#incidents-body tr[data-incident]")), 3000);
+    const conFila = await p.until(async () => ev(p, () => !!document.querySelector("#incidents-body tr[data-incident]")));
     check(conFila, "la bandeja de incidencias no pintó ninguna fila");
     if (!conFila) { await p.close(); return; }
     const bandeja = await ev(p, () => {
@@ -740,7 +812,7 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       return true;
     });
     await abrirIncidencia();
-    await p.until(async () => ev(p, () => !!document.querySelector("#incident-detail")?.open), 2000);
+    await p.until(async () => ev(p, () => !!document.querySelector("#incident-detail")?.open));
     const det = await ev(p, () => {
       const d = document.querySelector("#incident-detail");
       const clon = d.cloneNode(true);
@@ -753,48 +825,231 @@ bench("GRUPOS", async ({ open, part, check, recorded }) => {
       };
     });
     check(det.open && det.titulo === "Máximo de jugadores por grupo", `el detalle debía titularse «Máximo de jugadores por grupo»; #incident-title dice ${JSON.stringify(det.titulo)}`);
-    const tiene = (n) => new RegExp(`(^|\\D)${n}(\\D|$)`).test(det.texto);
-    check(tiene(14), `el detalle debía enseñar los conectados (14); texto: ${JSON.stringify(det.texto.slice(0, 320))}`);
-    check(tiene(11), `el detalle debía enseñar el máximo permitido (11); texto: ${JSON.stringify(det.texto.slice(0, 320))}`);
-    check(tiene(17), `el detalle debía enseñar el pico (17); texto: ${JSON.stringify(det.texto.slice(0, 320))}`);
-    const sinceMs = Date.parse("2026-12-21T08:00:00Z");
-    check(det.times.some((t) => t.ms === sinceMs), `el detalle debía enseñar desde cuándo (2026-12-21T08:00:00Z) como <time>; hay ${JSON.stringify(det.times.map((t) => t.datetime))}`);
+    for (const [que, n] of [["Conectados", 14], ["Máximo permitido", 11], ["Pico de conectados", 17]]) check(new RegExp(`${que}\\s*${n}(\\D|$)`).test(det.texto), `el detalle debía decir «${que} ${n}»; texto: ${JSON.stringify(det.texto.slice(0, 320))}`);
+    check(det.texto.includes("25 min"), `el detalle debía decir los minutos (25 min); texto: ${JSON.stringify(det.texto.slice(0, 320))}`);
+    const sinceMs = Date.parse("2026-12-21T07:35:00Z");
+    check(det.times.some((t) => t.ms === sinceMs && t.title.includes("UTC")), `el detalle debía enseñar desde cuándo (2026-12-21T07:35:00Z) como <time> con la hora UTC en el title; hay ${JSON.stringify(det.times.map((t) => t.datetime))}`);
     check(det.cards.some((c) => c.steam === STEAM.berto && c.texto.includes("Berto Rivas")) && det.cards.some((c) => c.steam === STEAM.duna && c.texto.includes("Duna Sol")), `el detalle debía enlazar a la ficha de los miembros (Berto Rivas y Duna Sol); hay ${JSON.stringify(det.cards)}`);
     // El miembro abre su ficha.
     const hayBerto = det.cards.some((c) => c.steam === STEAM.berto);
     if (hayBerto) {
       await ev(p, ({ steam }) => document.querySelector(`#incident-detail [data-card="${steam}"]`)?.click(), { steam: STEAM.berto });
-      const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (document.querySelector("#detail-kind")?.textContent || "").includes("Ficha de jugador") && (d.textContent || "").includes("Berto Rivas"); }), 2000);
+      const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (document.querySelector("#detail-kind")?.textContent || "").includes("Ficha de jugador") && (d.textContent || "").includes("Berto Rivas"); }));
       const t = await textoDe(p, "#detail");
       check(ok, `pulsar el miembro Berto Rivas debía abrir su ficha (Ficha de jugador con «Berto Rivas»); hay ${JSON.stringify(t.slice(0, 140))}`);
       await p.page.click("#detail-close").catch(() => {});
-      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)), 1500);
+      await p.until(async () => !(await ev(p, () => document.querySelector("#detail")?.open)));
     }
-    // El grupo de la incidencia abre su ficha.
+    // El grupo de la incidencia abre su ficha y, al cerrarla, el foco vuelve a la incidencia.
     await abrirIncidencia();
-    await p.until(async () => ev(p, () => !!document.querySelector("#incident-detail")?.open), 2000);
-    const grupo = await ev(p, ({ gid }) => {
-      const d = document.querySelector("#incident-detail");
-      if (!d) return { pulsado: false };
-      const directo = d.querySelector(`[data-group-card="${gid}"]`);
-      const porNombre = [...d.querySelectorAll("button, a, [role=button]")].find((b) => window.__t.visible(b) && window.__t.norm(b.textContent).includes("los del norte"));
-      const ficha = [...d.querySelectorAll("button")].find((b) => window.__t.visible(b) && /ficha de grupo|abrir ficha/i.test(b.textContent));
-      const boton = directo || porNombre || ficha;
-      if (!boton) return { pulsado: false, texto: d.textContent.replace(/\s+/g, " ").slice(0, 220) };
-      boton.click();
-      return { pulsado: true, texto: boton.textContent.trim() };
-    }, { gid: GRP.norte });
-    check(grupo.pulsado, `en el detalle de la incidencia el grupo «Los del Norte» debía abrir su ficha con un botón; hay ${JSON.stringify(grupo)}`);
-    if (grupo.pulsado) {
-      const ok = await p.until(async () => ev(p, () => { const d = document.querySelector("#detail"); return !!d?.open && (document.querySelector("#detail-kind")?.textContent || "").includes("Ficha de grupo") && (d.textContent || "").includes("Los del Norte"); }), 2000);
-      const t = await textoDe(p, "#detail");
-      check(ok, `pulsar el grupo de la incidencia (${JSON.stringify(grupo.texto)}) debía abrir su ficha (Ficha de grupo con «Los del Norte»); hay ${JSON.stringify(t.slice(0, 160))}`);
+    await p.page.waitForSelector("#incident-detail[open]");
+    const boton = "#incident-facts " + groupButton(GRP.norte);
+    if (check(await p.page.locator(boton).count() === 1, "en el detalle de la incidencia el grupo «Los del Norte» debía abrir su ficha con un botón")) {
+      await p.page.press(boton, "Enter");
+      await ready(p.page, card).catch(() => {});
+      check(await text(p.page, "#detail-kind") === "Ficha de grupo" && await text(p.page, "#detail-title") === "Los del Norte", `pulsar el grupo de la incidencia debía abrir la ficha de «Los del Norte»; hay ${JSON.stringify((await textoDe(p, "#detail")).slice(0, 160))}`);
+      await escapeDialog(p);
+      check(await p.until(() => focused(p.page, boton)), "al cerrar la ficha del grupo el foco debía volver a la incidencia");
     }
     await p.close();
-  }))();
+  });
 
-  // Por tandas de tres: siete paneles a la vez hacían que el arranque de Chromium superase el tope del banco.
-  await Promise.all([g1, g2, g3]);
-  await Promise.all([g4, g5, g6]);
-  await Promise.all([g7]);
+  // --- Con grupos-ejemplo.json --------------------------------------------------------------------
+  await part("G3 · solape, refresco y cambio de nivel", async (check) => {
+    let tier = 2;
+    const p = await open({ clock: true, answers: answers({
+      [base + "state"]: ({ recorded, n }) => {
+        const s = exampleState(recorded);
+        s.groups[0].tier = tier;
+        s.groups[0].members[0].online = n % 2 === 1;
+        return s;
+      },
+      [route]: ({ url }) => {
+        const items = tier === 2 ? all.items : [{ ...all.items.find((i) => i.kind === "tier"), at: "2026-12-22T01:00:00Z", id: 19, data: { from: 2, to: 1 } }, ...all.items];
+        const data = pageOf(url, items, 4);
+        if (url.searchParams.has("before")) data.items.unshift(items.find((i) => i.id === Number(url.searchParams.get("before"))));
+        return data;
+      },
+    }) }), { page } = p;
+    await page.click("#players-body " + groupButton(live.id));
+    await ready(page, card);
+    const rows = page.locator(changes(card)), more = page.locator("#group-history-more");
+    check(await rows.count() === 4 && p.calls.some((c) => c.path.endsWith("/group-history") && new URLSearchParams(c.search).get("group_id") === live.id), "primera página asociada al grupo");
+    await more.press("Enter");
+    await more.waitFor({ state: "detached" });
+    const expected = example[route + "?group_id=" + live.id].items;
+    check(await focused(page, `#group-history [data-event-id="${expected[4].id}"]`), "al paginar el foco sigue por el primer evento añadido");
+    check(p.calls.some((c) => c.search.includes("before=" + expected[3].id)) && await rows.count() === expected.length, "cursor, final y solapamiento sin duplicados");
+    const detail = await text(page, card);
+    for (const phrase of ["Berto salió", "Farah entró", "Carla", "Ana", "Los Lobos", "subió del nivel 1 al 2", "ya existía"]) check(detail.includes(phrase), phrase);
+    check(!detail.includes("Cuervos") && await page.locator(changes(card) + " time[datetime][title*=UTC]").count() >= expected.length, "horas y aislamiento");
+    const ana = page.locator(card + " " + playerButton(ANA)).last();
+    await ana.focus();
+    const top = await page.locator("#detail").evaluate((el) => el.scrollTop);
+    await p.advance(16000);
+    check(p.count(route) === 2 && await rows.count() === expected.length && top > 0 && await page.locator("#detail").evaluate((el) => el.scrollTop) === top && await ana.evaluate((el) => el === document.activeElement), "refresco sin reinicio, petición ni pérdida de foco");
+    tier = 1;
+    await p.advance(16000);
+    check(await p.until(async () => (await text(page, card)).includes("bajó del nivel 2 al 1")) && p.count(route) === 3 && await rows.count() === expected.length + 1, "se actualiza el grupo sin perder páginas");
+    check(await ana.evaluate((el) => el === document.activeElement) && !await more.count(), "conserva el foco y el final tras insertar un cambio");
+    await ana.press("Enter");
+    check(await text(page, "#detail-kind") === "Ficha de jugador" && !await page.locator(card).isVisible(), "enlace al jugador desde el historial");
+    await p.close();
+  });
+
+  await part("G4 · páginas, días y filtro", async (check) => {
+    const p = await open({ clock: true, answers: answers({
+      [route]: ({ url }) => url.search ? pageOf(url) : example[route + "?limit=8"],
+    }) }), { page } = p;
+    await openGroups(p);
+    await ready(page, feed);
+    check(await page.locator(changes(feed)).count() === 8, "primera página global");
+    await page.click("#groups-history-more");
+    await page.waitForSelector("#groups-history details");
+    check(p.calls.some((c) => c.search === "?before=11") && !await page.locator("#groups-history-more").count(), "siguiente página global");
+    const days = await page.locator(feed + " .group-day").allTextContents();
+    check(days.length === 4 && days[0].includes("21") && days[3].includes("18"), "días locales descendentes");
+    const summary = page.locator(feed + " summary");
+    check(await summary.count() === 1 && (await summary.innerText()).includes("6 grupos"), "agrupa los seis grupos iniciales");
+    await summary.press("Enter");
+    check(await page.locator(feed + " details[open] [data-group-card]").count() === 6, "los seis grupos son navegables");
+    await p.advance(16000);
+    check(p.count(route) === 2 && await page.locator(feed + " details[open]").count() === 1, "conserva el despliegue y las páginas");
+    const approximate = page.locator(feed + ' [data-kind="created"]');
+    const words = await approximate.innerText();
+    check(words.includes("Iria") && words.includes("puso la bandera") && /entre .*19:00:20\s+y\s+.*01:00:20/s.test(words), "intervalo en hora de Madrid entre dos días");
+    for (const iso of [all.items[2].not_before, all.items[2].at]) {
+      check(await approximate.locator(`time[datetime="${iso}"][title*="UTC"]`).count() === 1, "extremo " + iso);
+    }
+    await page.fill("#group-query", BERTO);
+    check((await text(page, feed)).includes("Berto") && !(await text(page, feed)).includes(gone.group_name), "filtra cambios por Steam64");
+    check((await summary.innerText()).includes("6 grupos") && await page.locator(feed + " details[open] [data-group-card]").count() === 1, "el filtro no altera el total de grupos iniciales");
+    await page.fill("#group-query", "CUÉRVOS");
+    check((await text(page, feed)).includes("Subieron la bandera") && !(await text(page, feed)).includes("Berto") && p.count(route) === 2, "filtro local por nombre");
+    const link = page.locator(feed + " " + groupButton(gone.group_id)).first();
+    await link.press("Enter");
+    await ready(page, card);
+    check(await text(page, "#detail-title") === gone.group_name && (await text(page, "#detail-overview")).includes("Grupo disuelto"), "ficha del grupo disuelto");
+    check(await page.locator(changes(card)).count() === 4 && (await text(page, card)).includes("Bajaron la bandera") &&
+      await page.locator(card + ' time[datetime="2027-01-26T17:30:20Z"][title*="UTC"]').count() === 1, "cambios de bandera y caducidad");
+    await escapeDialog(p);
+    check(await p.until(() => link.evaluate((el) => document.activeElement === el)), "foco al grupo disuelto");
+    await p.close();
+  });
+
+  await part("G6 · al paginar", async (check) => {
+    const p = await open({ answers: answers({
+      [route]: ({ n, url }) => n === 2 ? { status: 500, body: {} } : pageOf(url, all.items, 5),
+    }) }), { page } = p;
+    await page.click("#players-body " + groupButton(live.id));
+    await page.click("#group-history-more");
+    const retry = page.locator(card).getByRole("button", { name: "Reintentar" });
+    await retry.waitFor();
+    check(await page.locator(changes(card)).count() === 5, "la página anterior sigue visible tras el error");
+    await retry.press("Enter");
+    await retry.waitFor({ state: "detached" });
+    const pages = p.calls.filter((c) => c.path.endsWith("group-history"));
+    check(pages.length === 3 && pages[1].search === pages[2].search && await page.locator(changes(card)).count() === 8, "reintenta el mismo cursor en el mismo grupo");
+    await p.close();
+  });
+
+  await part("G7 · sin players.view", async (check) => {
+    // open espera #nav-players. La segunda carga entra con una cuenta que carece de ese botón.
+    let restricted = false;
+    const p = await open({ answers: answers({
+      "GET /api/me": ({ recorded }) => restricted ? { ...recorded, owner: false, perms: ["incidents.view"] } : recorded,
+      [base + "state"]: ({ recorded }) => restricted ? { me: {}, health: recorded.health } : recorded,
+    }) }), { page } = p;
+    restricted = true;
+    await page.reload();
+    await page.waitForSelector("#nav-incidents", { state: "attached" });
+    await p.tab("incidents");
+    await page.locator("#incidents-body").getByText(title, { exact: true }).click();
+    check(!await page.locator("#nav-groups, #incident-detail [data-card], #incident-detail [data-group-card], #incidents-body [data-group-card]").count() &&
+      !await page.locator("#incident-profile").isVisible() && !p.count(route), "sin players.view no hay enlaces ni consultas de grupos");
+    await p.close();
+  });
+
+  await part("Panel local", async (check) => {
+    const s = exampleState(copy(recorded[base + "state"].body));
+    const own = { ...s.players[0], self: true, actions: [], group: { ...live, role: "member" } };
+    const p = await open({ answers: {
+      "GET /api/me": ({ recorded }) => ({ ...recorded, steam64: ANA, owner: false, perms: ["players.view"] }),
+      "GET /api/me/card": own,
+      "GET /api/servers": { status: 404, body: {} }, "GET /api/state": s,
+      ["GET /api/players/" + ANA + "/card"]: { ...s.players[0], actions: [], group: { ...live, role: "member" } },
+    } }), { page } = p;
+    await page.click("#players-body " + playerButton(ANA));
+    await page.click("#player-summary " + groupButton(live.id));
+    check(await text(page, "#detail-title") === live.name && !await page.locator(card).isVisible(), "enlace desde la ficha local");
+    await escapeDialog(p);
+    await p.tab("groups");
+    await page.fill("#group-query", "Dani");
+    check(await text(page, "#groups-count") === "1 de 5" && !await page.locator(feed).isVisible() && !p.calls.some((c) => c.path.includes("group-history")), "búsqueda sin historial en local");
+    await p.tab("self");
+    const ownButton = "#self-mount " + groupButton(live.id);
+    await page.press(ownButton, "Enter");
+    await escapeDialog(p);
+    check(await p.until(() => focused(page, ownButton)), "al cerrar se recupera el foco en Mi personaje");
+    await p.close();
+  });
+
+  await part("Nombres y teclado a 360 px", async (check) => {
+    const bad = 'Jara <img src=x onerror="window.intruso=1"> & ' + "Ñ".repeat(115);
+    const groups = copy(example.groups);
+    groups[0].name = groups[0].members[0].name = bad;
+    const items = copy(all.items);
+    for (const i of items) {
+      i.group_name = bad;
+      if (i.kind === "renamed") i.data.from = bad;
+      if (i.kind === "left") i.name = bad;
+      if (i.data.leader) i.data.leader.name = bad;
+    }
+    const p = await open({ width: 360, height: 844, touch: true, answers: answers({
+      [base + "state"]: ({ recorded }) => exampleState(recorded, groups),
+      [route]: ({ url }) => pageOf(url, items),
+      [base + "incidents"]: ({ recorded }) => {
+        const incident = copy(example.incident);
+        incident.evidence.members[0].name = bad;
+        return { ...recorded, incidents: [incident] };
+      },
+    }) }), { page } = p;
+    await page.click("#players-body " + playerButton(ANA));
+    await assertFits(page, check, "#detail");
+    await page.click("#detail " + groupButton(live.id));
+    await ready(page, card);
+    check((await text(page, card)).includes(bad) && await text(page, "#detail-title") === bad, "nombre de jugador y grupo literal");
+    await assertFits(page, check, "#detail");
+    await escapeDialog(p);
+    await openGroups(p);
+    await ready(page, feed);
+    await page.locator(feed + " summary").click();
+    await assertFits(page, check, "#tab-groups");
+    await page.fill("#group-query", "jara");
+    check((await text(page, feed)).includes(bad), "conserva el nombre literal en la búsqueda");
+    await p.tab("incidents");
+    await page.locator("#incidents-body").getByText(title, { exact: true }).click();
+    await assertFits(page, check, "#incident-detail");
+    check((await text(page, "#incident-evidence")).includes(bad) && !await page.locator("img[src=x], [onerror]").count() && !await page.evaluate(() => window.intruso), "los nombres no generan etiquetas ni atributos");
+    await p.close();
+  });
+
+  await part("G3 · respuesta tardía", async (check) => {
+    const late = deferred();
+    const p = await open({ answers: answers({
+      [route]: ({ url }) => url.searchParams.get("group_id") === live.id ? late.promise : pageOf(url),
+    }) }), { page } = p;
+    await page.click("#players-body " + groupButton(live.id));
+    await p.until(() => p.count(route) === 1);
+    await escapeDialog(p);
+    await openGroups(p);
+    await ready(page, feed);
+    await page.locator(feed + " " + groupButton(gone.group_id)).first().click();
+    await ready(page, card);
+    late.resolve(example[route + "?group_id=" + live.id]);
+    await p.until(() => p.calls.filter((c) => c.path.endsWith("group-history")).every((c) => c.done));
+    await page.waitForTimeout(80);
+    check(await text(page, "#detail-title") === gone.group_name && !(await text(page, card)).includes("Berto") && await page.locator(changes(card)).count() === 4, "la ficha anterior no contamina la actual");
+    await p.close();
+  });
 });

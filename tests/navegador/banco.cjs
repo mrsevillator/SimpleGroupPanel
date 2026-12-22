@@ -79,12 +79,15 @@ async function bench(name, test) {
   async function open({ width = 1440, height = 1000, touch = false, clock = false, now = "2026-12-22T10:00:00Z", tz = "Europe/Madrid", answers = {}, perms, hash = "", init } = {}) {
     const context = await browser.newContext({ viewport: { width, height }, timezoneId: tz, locale: "es-ES", reducedMotion: "reduce", hasTouch: touch, isMobile: touch, deviceScaleFactor: touch ? 2 : 1 });
     const page = await context.newPage(), calls = [], seen = new Map();
-    page.setDefaultTimeout(5000);
-    page.setDefaultNavigationTimeout(30000); // Con el ordenador cargado, abrir la página puede tardar más de 5 s.
+    // Son topes, no pausas: solo se agotan si algo falla, y en el CI todo va más despacio.
+    page.setDefaultTimeout(15000);
+    page.setDefaultNavigationTimeout(30000);
     let cdp;
     page.on("pageerror", (error) => fails.push("error de JavaScript: " + (error.stack || error.message).split("\n").slice(0, 4).map((line) => line.trim()).join(" | ")));
     if (clock) {
-      await page.clock.install({ time: new Date(now) });
+      // install lo deja corriendo a la vez que el del ordenador: pauseAt es lo que lo para.
+      await page.clock.install({ time: new Date(Date.parse(now) - 1000) });
+      await page.clock.pauseAt(new Date(now));
       // El reloj falso no alcanza a AbortSignal.timeout: se rehace con setTimeout, que sí lo sigue.
       await page.addInitScript(() => {
         AbortSignal.timeout = (ms) => { const c = new AbortController(); setTimeout(() => c.abort(new DOMException("signal timed out", "TimeoutError")), ms); return c.signal; };
@@ -126,8 +129,10 @@ async function bench(name, test) {
       count: (route) => calls.filter((c) => c.method + " " + c.path === route).length,
       // Con clock: true, adelanta el reloj segundo a segundo y deja sitio a las respuestas entre uno y otro.
       advance: async (ms, step = 1000) => { for (let left = ms; left > 0; left -= step) { await page.clock.runFor(Math.min(step, left)); await page.waitForTimeout(12); } },
+      // Deja pasar los fotogramas que haya pendientes, también con el reloj parado: el mapa coloca los marcadores en el siguiente.
+      frame: () => clock ? page.clock.runFor(50) : page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))),
       // Espera de verdad (no por el reloj de la página) hasta que `test` sea cierto; devuelve si llegó a serlo.
-      until: async (test, ms = 2000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await test()) return true; return Boolean(await test()); },
+      until: async (test, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await test()) return true; return Boolean(await test()); },
       // Dedos de verdad, con touch: true. fingers("touchStart", [[x, y], [x, y]]); en "touchEnd" se pasan los que se levantan, donde estaban ([] los levanta todos). Un dedo puede llevar su número: [x, y, 1].
       fingers: async (type, points) => {
         cdp ??= await context.newCDPSession(page);

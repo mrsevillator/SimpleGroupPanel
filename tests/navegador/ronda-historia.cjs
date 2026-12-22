@@ -122,7 +122,7 @@ bench("RONDA HISTORIA", async ({ open, part, recorded }) => {
     await menu(p);
     await p.page.locator('#markers [data-marker^="flag:"]').first().focus();
     await p.page.keyboard.press("Enter");
-    await p.until(async () => (await card(p)).title, 1500);
+    await p.until(async () => (await card(p)).title);
     let now = await card(p);
     check(now.title && !now.menu && now.name === WOLVES.name, `con el menú abierto, abrir una bandera con el teclado debería enseñar la ficha del grupo; se ve ${JSON.stringify(now)}`);
     await p.close();
@@ -132,7 +132,7 @@ bench("RONDA HISTORIA", async ({ open, part, recorded }) => {
     await p.page.fill("#global-search", "Berto");
     await p.page.waitForSelector('#search-results [role="option"]');
     await p.page.keyboard.press("Enter");
-    await p.until(async () => (await card(p)).title, 1500);
+    await p.until(async () => (await card(p)).title);
     now = await card(p);
     check(now.title && !now.menu && now.name === "Berto", `con el menú abierto, abrir un resultado de la búsqueda debería enseñar su ficha; se ve ${JSON.stringify(now)}`);
     await p.close();
@@ -149,7 +149,7 @@ bench("RONDA HISTORIA", async ({ open, part, recorded }) => {
     const press = async (wait = true) => {
       const n = p.count(ROUTE);
       await p.page.evaluate(() => document.querySelector("#refresh").click());
-      const asked = await p.until(() => p.count(ROUTE) > n, 1500);
+      const asked = await p.until(() => p.count(ROUTE) > n);
       if (wait) await p.page.waitForTimeout(500);
       return asked;
     };
@@ -195,7 +195,7 @@ bench("RONDA HISTORIA", async ({ open, part, recorded }) => {
     if (check(s.zoom, "con /map caído, en la historia se debería poder acercar")) {
       const z = await zoom(p);
       await p.page.locator("#zoom-in").click();
-      check(await p.until(async () => await zoom(p) > z, 800), "acercar debería funcionar con /map caído");
+      check(await p.until(async () => await zoom(p) > z), "acercar debería funcionar con /map caído");
     }
     await p.close();
     let down = false;

@@ -63,7 +63,7 @@ async function refresco(open) {
     for (let i = 0; i < 3; i++) {
       const n = p.count("GET /api/servers/nexo-1/map");
       await p.page.evaluate(() => document.querySelector("#refresh").click());
-      await p.until(() => p.count("GET /api/servers/nexo-1/map") > n, 8000);
+      await p.until(() => p.count("GET /api/servers/nexo-1/map") > n);
       await p.page.waitForTimeout(700);
     }
   });

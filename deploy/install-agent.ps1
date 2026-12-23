@@ -293,17 +293,48 @@ function Get-TaskAccount($task) {
     if ($account -ne "SYSTEM") { return $account }
 }
 
-# Avisa si los demás usuarios del equipo tienen permiso propio (no heredado) para abrir esto: así lo dejaban
-# los instaladores de antes en Windows Server 2025. Actualizar no cambia permisos: dice cómo quitarlo.
-function Show-OpenToUsers([string[]]$paths, $task) {
+# Los usuarios del equipo a los que sus permisos dejan abrir algo de esto: Usuarios, Usuarios autentificados y Todos. Lo que no
+# se deja ni mirar no está abierto a todos.
+function Get-OpenUser([string[]]$paths, [switch]$own) {
+    foreach ($path in $paths) {
+        try { Get-Writer $path -own:$own -read | Where-Object { $_ -in "S-1-5-32-545", "S-1-5-11", "S-1-1-0" } } catch {}
+    }
+}
+
+# Avisa si los demás usuarios del equipo pueden abrir esto, que lleva claves: así lo dejaban los instaladores de antes en
+# Windows Server 2025, y así queda en un panel montado a mano, que lo hereda de su carpeta. Actualizar no cambia permisos:
+# dice cómo quitarlo. Va después de Show-OpenFolder, porque al dejar de heredar cada cosa se queda con los permisos que tenga
+# la carpeta en ese momento. La de un agente ($private) es privada: si está abierta, las órdenes de esa función cierran también
+# lo que hereda de ella.
+function Show-OpenToUsers([string[]]$paths, $task, [string[]]$dayz, [string]$private) {
     $account = Get-TaskAccount $task
+    $closes = $private -and -not (Test-SharedFolder $private $dayz)
+    $open, $orders = @(), @()
     foreach ($path in $paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
-        try { $sddl = Get-ExactAcl $path } catch { continue }  # si no se dejan ni leer, no están abiertos a todos
-        if ($sddl -notmatch '\(A;(OI|CI|NP|IO)*;[^;]*;;;(BU|AU)\)') { continue }
-        $target, $rights = if (Test-Path -LiteralPath $path -PathType Container) { $path, "(OI)(CI)M" } else { "$path*", "R" }  # con sus copias
-        $keep = if ($account) { " /grant `"${account}:$rights`"" }
-        Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. Para quitárselo, en una consola de administrador:"
-        Write-Host "  icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`"$keep"
+        $folder = Test-Path -LiteralPath $path -PathType Container
+        $files = @($path)
+        if (-not $folder) {  # con sus copias (panel.toml.<fecha>.bak): llevan lo mismo, y pueden tener otros permisos
+            $files += Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter "$(Split-Path -Leaf $path)*" -File -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.FullName }
+        }
+        $own, $all = @(Get-OpenUser $files -own), @(Get-OpenUser $files)
+        $inside = $closes -and $path.StartsWith($private.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+        if ($inside -and (Get-OpenUser $private)) { $all = $own }
+        if (-not $all) { continue }
+        if ($folder -and (Test-SharedFolder $path $dayz)) {
+            Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. No cierres esa carpeta: ahí hay más cosas. Pon data_dir en una solo para eso."
+            continue
+        }
+        $open += if (Get-OpenUser $path) { $path } else { "las copias de $path" }
+        $target, $full, $rights = if ($folder) { $path, "(OI)(CI)F", "(OI)(CI)M" } else { "$path*", "F", "R" }
+        $keep = if ($account) { " `"${account}:$rights`"" }
+        # En dos órdenes: juntas, icacls dice que ha ido bien y no quita nada.
+        if ($all.Count -gt $own.Count) { $orders += "icacls `"$target`" /inheritance:d" }
+        $orders += "icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`" `"*S-1-1-0`" /grant `"*S-1-5-18:$full`" `"*S-1-5-32-544:$full`"$keep"
+    }
+    if ($orders) {
+        Write-Warn "Cualquier usuario de este equipo puede abrir $($open -join ', '), y ahí hay claves. Para quitárselo, en una consola de administrador y en este orden:"
+        $orders | ForEach-Object { Write-Host "  $_" }
     }
 }
 
@@ -637,8 +668,10 @@ if ($existing) {
 }
 if ($Keep) {
     Show-UnusedParameters $PSBoundParameters @("DayZDir", "ProfileDir", "CentralUrl", "AgentId", "Mission", "InstanceId", "Port", "WorldSize", "BattlEyeCfg") $true
-    Show-OpenToUsers @($ConfigPath, $Config.token_file, $Config.data_dir) $Task
     Show-OpenFolder $InstallDir $Exe $Config.data_dir $Task $DayZ -agent
+    # Con una tarea nueva, data la cierra el instalador más abajo, y a lo que quede fuera de su carpeta solo entra SYSTEM.
+    $data, $starts = if ($NewTask) { $null, @{ Principal = @{ UserId = "SYSTEM" } } } else { $Config.data_dir, $Task }
+    Show-OpenToUsers @($ConfigPath, $Config.token_file, $data) $starts $DayZ $InstallDir
 }
 
 # --- 2. Binario ---

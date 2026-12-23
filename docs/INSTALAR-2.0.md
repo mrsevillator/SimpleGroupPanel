@@ -30,8 +30,9 @@ Detalle técnico del protocolo: [`AGENT-PROTOCOL.md`](AGENT-PROTOCOL.md).
 
 Necesitas una máquina siempre encendida con un dominio público (un VPS pequeño basta) y el mismo montaje que
 el panel 1.x en modo Steam: Caddy delante, el panel en loopback. Sigue
-[`deploy/DEPLOY.md`](../deploy/DEPLOY.md) §1–§3 (dominio, puertos 80/443 y Caddy) y §5–§6 (cuenta de servicio
-y arranque como servicio). Lo único distinto es el `panel.toml`:
+[`deploy/DEPLOY.md`](../deploy/DEPLOY.md) §1–§3 (dominio, puertos 80/443 y Caddy), crea `C:\SGPanel` y ciérrala
+**antes** de poner nada dentro, con las órdenes del principio de §4, y acaba con §5–§6 (cuenta de servicio y arranque
+como servicio). Lo único distinto es el `panel.toml`:
 
 ```toml
 [role]
@@ -90,9 +91,10 @@ está**, con una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la ve
 tocar nada. Si no puede cambiar el programa, vuelve a arrancar el de antes. Si al central no lo arranca una tarea
 programada, añade `-NoTask -NoFirewall` y arráncalo tú.
 
-**Si avisa de que cualquier usuario puede cambiar el programa**, ejecuta las órdenes que da, en ese orden y en una
-consola de administrador: desde entonces solo podrán los administradores. No hace falta parar el central. El instalador
-no lo hace solo porque la cuenta del central puede depender de esos permisos.
+**Si avisa de que cualquier usuario puede cambiar el programa o abrir `panel.toml` y `data`**, ejecuta las órdenes que
+da, en ese orden y en una consola de administrador: desde entonces solo podrán los administradores y, lo que necesita, la
+cuenta del central. No hace falta pararlo. Son las de `deploy/DEPLOY.md` §5. El instalador no lo hace solo porque la cuenta
+del central puede depender de esos permisos.
 
 **Para volver a una versión anterior, cambia solo `sgpanel-server.exe`.** Los instaladores hasta la 2.0.0a22 escriben
 `panel.toml` desde cero y borrarían tus servidores y agentes.

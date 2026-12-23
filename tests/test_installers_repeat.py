@@ -72,7 +72,7 @@ def server(tmp_path: Path) -> DayzServer:
 
 def _installed(folder: Path, config: str, token: str | None = None) -> Path:
     """Una instalación que ya existe: su exe, sus datos y un `panel.toml` escrito por el dueño."""
-    (folder / "data").mkdir(parents=True)
+    (folder / "data").mkdir(parents=True, exist_ok=True)
     (folder / "data" / "panel.db").write_bytes(b"datos")
     (folder / "sgpanel-server.exe").write_bytes(OLD_EXE)
     if token is not None:
@@ -649,18 +649,18 @@ def test_an_update_says_when_any_user_can_open_the_secrets(
     config = _installed(folder, _config_for(script, server), token=TOKEN)
     secrets = [config, folder / "data", folder / "data" / "panel.db", folder / "agent.token"]
     update = (release / script, *_switches(script), "-InstallDir", folder)
-    # Lo heredado no lo puso el instalador, y esa orden no lo quitaría.
+    # Si solo pueden leer, y lo heredan: en la carpeta del panel puede cualquiera, así que se cierran las claves; la del
+    # agente se cierra entera, y con ella lo que tiene dentro.
     powershell(f"icacls '{tmp_path}' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null")
     result = run_installer(*update)
-    assert "BU" in accounts(config)
     assert result.returncode == 0, _output(result)
     assert "solo Administradores" not in result.stdout, "no es verdad"
+    assert all("BU" in accounts(path) for path in (folder, *secrets)), "actualizar no cambia permisos"
     if script == PANEL:
-        assert "icacls" not in result.stdout, _output(result)
-    else:  # el agente avisa también si solo pueden leerlo, aunque el permiso sea heredado
+        assert [order.split('"')[1] for order in _orders(result.stdout)] == [f"{config}*"] * 2 + [str(folder / "data")] * 2
+    else:
         assert "Cualquier usuario de este equipo puede leer lo que hay en" in result.stdout, _output(result)
         assert len(_orders(result.stdout)) == 5, _output(result)
-        assert "BU" in accounts(folder), "actualizar no cambia permisos"
     powershell(f"icacls '{tmp_path}' /remove:g '*S-1-5-32-545' | Out-Null")
 
     # Los ficheros no heredan nada: la cuenta que arranca el programa los lee gracias a los permisos que se van a quitar.
@@ -679,6 +679,46 @@ def test_an_update_says_when_any_user_can_open_the_secrets(
     (copy,) = _copies(config)
     assert not any({"BU", "AU"} & accounts(path) for path in (copy, *secrets))
     assert all("LS" in accounts(path) for path in (*files, *secrets[1:3])), "la cuenta que lo arranca tiene que seguir pudiendo"
+    assert not _orders(run_installer(*update).stdout)
+
+
+def _guide_blocks(guide: Path) -> list[str]:
+    return re.findall(r"```powershell\n(.*?)```", guide.read_text(encoding="utf-8"), re.DOTALL)
+
+
+def test_an_update_says_how_to_close_the_secrets_of_a_panel_mounted_by_hand(
+    release: Path, server: DayzServer, tmp_path: Path
+):
+    """La guía cerraba la carpeta y dejaba leerla a los usuarios: `panel.toml`, sus copias y `data` lo heredan."""
+    folder = tmp_path / "SGPanel"
+    config = _installed(folder, _local_config(server))
+    exe, data, old_copy = folder / "sgpanel-server.exe", folder / "data", folder / "panel.toml.20260101-000000.bak"
+    old_copy.write_bytes(b"la clave de antes")
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    set_access({folder: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;{me})"})
+    before = tree_access(folder)
+    assert all("BU" in accounts(path) for path in (config, old_copy, data, data / "panel.db"))
+    update = (release / PANEL, "-NoTask", "-NoFirewall", "-InstallDir", folder)
+
+    result = run_installer(*update)
+
+    assert result.returncode == 0, _output(result)
+    after = tree_access(folder)
+    assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
+    assert f"puede abrir {config}, {data}, y " in result.stdout, _output(result)
+    orders = _orders(result.stdout)
+    as_in_guide = "\n".join(orders).replace(str(folder), r"C:\SGPanel").replace("<la cuenta que lo arranca>", "svc-sgpanel")
+    assert len(orders) == 4 and any(block.endswith(f"{as_in_guide}\n") for block in _guide_blocks(DEPLOY / "DEPLOY.md")), orders
+    _follow(orders)
+
+    (copy,) = set(_copies(config)) - {old_copy}
+    for path in (config, copy, old_copy):
+        assert accounts(path) - {me, "LA"} == {"SY", "BA", "LS"}, f"{path}: {accounts(path)}"
+        assert "S-1-5-19" not in tree_access(folder)[path].writers, "la cuenta del panel solo lo lee"
+    for path in (data, data / "panel.db"):
+        assert accounts(path) - {me, "LA"} == {"SY", "BA", "LS"}, f"{path}: {accounts(path)}"
+        assert "S-1-5-19" in tree_access(folder)[path].writers, "la cuenta del panel tiene que escribir en data"
+    assert "BU" in accounts(folder) and "BU" in accounts(exe), "el programa se sigue pudiendo leer"
     assert not _orders(run_installer(*update).stdout)
 
 
@@ -862,6 +902,77 @@ def test_a_task_that_does_not_stop_is_an_error(tmp_path: Path):
 def test_permissions_that_cannot_be_read_do_not_stop_the_update(tmp_path: Path):
     call = f"function Get-ExactAcl {{ throw 'acceso denegado' }}; Show-OpenToUsers @('{tmp_path}'); 'sigue'"
     assert _with_fake_scheduler(tmp_path, call, []) == (0, "sigue")
+
+
+def test_the_secrets_outside_the_folder_of_the_agent_get_their_own_orders(tmp_path: Path):
+    """Lo de dentro que solo heredan lo cierran las órdenes de la carpeta; lo de fuera, no. Y si dentro está DayZ, tampoco."""
+    folder, outside = tmp_path / "SGPanel-Agent", tmp_path / "SGPanel-Agent-claves"
+    for path in (folder, outside):
+        path.mkdir()
+        (path / "agent.token").write_bytes(b"x")
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    anyone_reads = f"D:P(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)(A;OICI;FA;;;{me})"
+    set_access({folder: anyone_reads, outside: anyone_reads})
+    paths = f"@('{str(folder).upper()}\\agent.token', '{outside}\\agent.token')"  # en panel.toml puede estar escrita de otra forma
+
+    def targets(dayz: str) -> list[str]:
+        code, output = _with_fake_scheduler(tmp_path, f"Show-OpenToUsers {paths} $null @('{dayz}') '{folder}\\'", [])
+        assert code == 0, output
+        return [order.split('"')[1].replace(str(folder).upper(), str(folder)) for order in _orders(output)]
+
+    assert targets(r"X:\DayZServer") == [rf"{outside}\agent.token*"] * 2
+    assert targets(rf"{folder}\DayZServer") == [rf"{path}\agent.token*" for path in (folder, outside) for _ in range(2)]
+
+    # Los permisos propios no se los quitan las órdenes de la carpeta.
+    powershell(f"icacls '{folder}\\agent.token' /grant '*S-1-1-0:R' | Out-Null")
+    assert targets(r"X:\DayZServer") == [rf"{folder}\agent.token*"] + [rf"{outside}\agent.token*"] * 2
+    powershell(f"icacls '{folder}\\agent.token' /reset | Out-Null")
+
+    # Con la carpeta ya cerrada no hay órdenes para ella, y un fichero que se mueve conserva lo que heredaba donde estaba.
+    set_access({folder: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"})
+    (outside / "agent.token").replace(folder / "agent.token")
+    assert "WD" in accounts(folder / "agent.token")
+    assert targets(r"X:\DayZServer") == [rf"{folder}\agent.token*"] * 2
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["cerrado", "abierto-con-un-permiso-propio"])
+def test_the_copies_of_the_config_are_closed_too(tmp_path: Path, own: bool):
+    """Llevan la misma clave y pueden tener otros permisos: un instalador de antes cerraba `panel.toml` y no las copias que hubiera.
+
+    Una de la que no se puedan leer los permisos no calla a las demás.
+    """
+    config, copy = tmp_path / "SGPanel" / "panel.toml", tmp_path / "SGPanel" / "panel.toml.20260101-000000.bak"
+    config.parent.mkdir()
+    config.write_bytes(b"la clave")
+    copy.write_bytes(b"la clave de antes")
+    config.with_name("panel.toml.20250101-000000.bak").write_bytes(b"la de mucho antes")
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    ours = f"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"
+    set_access({config.parent: f"D:P{ours}(A;OICI;0x1200a9;;;BU)"})
+    set_access({config: f"D:P{ours.replace('OICI', '')}{'(A;;FR;;;BU)' if own else ''}"})
+    unreadable = "if ($path -like '*.2025*') { throw 'acceso denegado' }"
+    fakes = f"$real = ${{function:Get-ExactAcl}}; function Get-ExactAcl($path) {{ {unreadable}; & $real $path }}"
+    call = f"{fakes}; Show-OpenToUsers @('{config}')"
+
+    code, output = _with_fake_scheduler(tmp_path, call, [])
+
+    what = str(config) if own else f"las copias de {config}"
+    assert code == 0 and output.startswith(f"AVISO: Cualquier usuario de este equipo puede abrir {what}, y "), output
+    _follow(_orders(output))
+    assert all("BU" not in accounts(path) for path in (config, copy))
+    assert _with_fake_scheduler(tmp_path, call, []) == (0, "")
+
+
+def test_the_folder_of_dayz_is_not_closed_even_if_the_data_is_there(tmp_path: Path):
+    """El servidor no podría guardar la partida."""
+    server = tmp_path / "DayZServer"
+    server.mkdir()
+    powershell(f"icacls '{server}' /grant '*S-1-5-11:(OI)(CI)M' | Out-Null")
+
+    code, output = _with_fake_scheduler(tmp_path, f"Show-OpenToUsers @('{server}') $null @('', '{server}\\profiles')", [])
+
+    assert code == 0 and output.startswith("AVISO: Cualquier usuario") and "No cierres esa carpeta" in output, output
+    assert not _orders(output)
 
 
 @pytest.mark.parametrize(("state", "started_again"), [("Running", True), ("Ready", False)])
@@ -1157,9 +1268,9 @@ def test_an_update_says_how_to_close_a_folder_where_anyone_can_write(
     after = tree_access(folder)
     assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
     orders = _orders(result.stdout)
-    assert len(orders) == 6 and orders[5] == f'icacls "{exe}" /reset', _output(result)
-    account, guide = "<la cuenta que lo arranca>", (DEPLOY / "DEPLOY.md").read_text(encoding="utf-8")
-    assert "\n".join(orders[:5]).replace(str(folder), r"C:\SGPanel").replace(account, "svc-sgpanel") in guide, "la guía da otras"
+    assert len(orders) == 10 and orders[5] == f'icacls "{exe}" /reset', _output(result)
+    usual = "\n".join(orders[:5] + orders[6:]).replace(str(folder), r"C:\SGPanel")
+    assert f"{usual}\n".replace("<la cuenta que lo arranca>", "svc-sgpanel") in _guide_blocks(DEPLOY / "DEPLOY.md"), "la guía da otras"
     _follow(orders)
 
     closed = tree_access(folder)
@@ -1168,6 +1279,8 @@ def test_an_update_says_how_to_close_a_folder_where_anyone_can_write(
     assert all(ADMINS <= closed[path].writers for path in (folder, exe, data)), "los administradores tienen que poder"
     assert "S-1-5-19" in closed[data / "panel.db"].writers, "la cuenta del panel tiene que escribir en data"
     assert "BU" in accounts(exe), "y poder leer el programa"
+    for path in (folder / "panel.toml", *_copies(folder / "panel.toml"), data, data / "panel.db"):
+        assert accounts(path) - {me, "LA"} == {"SY", "BA", "LS"}, f"{path}: nadie más lo lee"
     assert not _orders(run_installer(*update).stdout)
 
     set_access(open_exe)
@@ -1285,15 +1398,18 @@ def test_the_account_of_the_task_keeps_its_access(server: DayzServer, tmp_path: 
     task = {**_fake_task("SimpleGroupPanel"), "Principal": {"UserId": account}}
     find = f"(Find-InstalledTask '{EXE}')"
 
+    private = folder if agent else ""
     code, output = _with_fake_scheduler(
-        tmp_path, f"\nShow-OpenToUsers @('{config}', '{data}') {find}{_show(folder, find, agent=agent)}", [task]
+        tmp_path, f"{_show(folder, find, agent=agent)}\nShow-OpenToUsers @('{config}', '{data}') {find} @() '{private}'", [task]
     )
 
     assert code == 0 and "<" not in output, output
     grants = [(order.split('"')[1], order.count(f'"{account}:')) for order in _orders(output)]
     keeps = int(account != "SYSTEM")
     closing = [(str(folder), 0)] * 3 + [(str(folder), keeps if agent else 0)]  # en la del panel leen todos los usuarios
-    assert grants == [(f"{config}*", keeps), (str(data), keeps), *[(str(data), 1)] * keeps, *closing], output
+    # En la del agente lo heredado ya no está, y queda lo propio; en la del panel, antes hay que dejar de heredar.
+    secrets = [entry for path in (f"{config}*", str(data)) for entry in [(path, 0)] * (not agent) + [(path, keeps)]]
+    assert grants == [*[(str(data), 1)] * keeps, *closing, *secrets], output
 
 
 def test_an_update_says_how_to_close_a_folder_that_another_account_keeps_for_itself(tmp_path: Path):
@@ -1743,23 +1859,37 @@ def test_what_another_account_left_stops_the_installation(
 
 
 @pytest.mark.parametrize(
-    "no_task", [["-NoTask"], pytest.param([], marks=on_a_clean_machine)], ids=["actualizar", "registrar-la-tarea"]
+    ("script", "data", "options"),
+    [
+        (PANEL, "data", ["-NoFirewall", "-NoTask"]),
+        (PANEL, ".", ["-NoFirewall", "-NoTask"]),
+        (AGENT, "data", ["-NoTask"]),
+        pytest.param(PANEL, "data", ["-NoFirewall"], marks=on_a_clean_machine),
+    ],
+    ids=["actualizar", "con-los-datos-ahi-mismo", "el-agente", "registrar-la-tarea"],
 )
-def test_a_panel_in_the_folder_of_dayz_leaves_it_open(release: Path, server: DayzServer, no_task: list[str]):
-    """El servidor no podría guardar la partida. Dónde está, lo dice `panel.toml`."""
-    _installed(server.dir, _local_config(server))
+def test_a_panel_in_the_folder_of_dayz_leaves_it_open(
+    release: Path, server: DayzServer, script: str, data: str, options: list[str]
+):
+    """El servidor no podría guardar la partida. Dónde está, lo dice `panel.toml`. Las claves de dentro sí se cierran."""
+    config = _full_agent_config(server) if script == AGENT else _local_config(server)
+    config = config.replace('data_dir = "data"', f'data_dir = "{data}"')
+    _installed(server.dir, config, token=TOKEN if script == AGENT else None)
     powershell(f"icacls '{server.dir}' /grant '*S-1-5-11:(OI)(CI)M' | Out-Null")
-    before = tree_access(server.dir)
+    before, no_task = tree_access(server.dir), "-NoTask" in options
 
     try:
-        result = run_installer(release / PANEL, "-NoFirewall", "-InstallDir", server.dir, *no_task)
+        result = run_installer(release / script, *options, "-InstallDir", server.dir)
     finally:
         if not no_task:  # no tenía que registrar la tarea, pero si falla, que no se quede
-            run_installer(release / PANEL, "-InstallDir", server.dir, "-Uninstall")
+            run_installer(release / script, "-InstallDir", server.dir, "-Uninstall")
 
     output, after = _output(result), tree_access(server.dir)
-    assert (result.returncode, "icacls" in output) == (0 if no_task else 1, False), output
+    assert result.returncode == (0 if no_task else 1), output
     assert ("No cierres esa carpeta" if no_task else "Elige con -InstallDir una solo para el panel") in output
+    assert ("Pon data_dir en una solo para eso" in output) is (data == ".")
+    secrets = ["panel.toml*", *(["agent.token*"] if script == AGENT else []), *(["data"] if data != "." else [])] if no_task else []
+    assert [order.split('"')[1] for order in _orders(output)] == [rf"{server.dir}\{name}" for name in secrets for _ in range(2)], output
     assert {path: after[path] for path in before} == before
 
 
@@ -1866,23 +1996,33 @@ def _run_the_service_account_script(folder: Path, *arguments: object) -> None:
     assert result.returncode == 0, _output(result) + _log(folder)
 
 
+#: Las claves de un panel. Con el panel en marcha, `panel.db` está abierta para escribir.
+SECRETS = {
+    f"leer {name}": f"[IO.File]::Open(\"$dir\\{name}\", 'Open', 'Read', 'ReadWrite, Delete').Dispose()"
+    for name in ("panel.toml", r"data\panel.db")
+}
+SECRETS["leer las copias"] = '[IO.Directory]::GetFiles($dir, "panel.toml.*.bak") | ForEach-Object { [IO.File]::OpenRead($_).Dispose() }'
+
+
 @on_a_clean_machine
-@pytest.mark.parametrize("by_hand", [False, True], ids=["cuenta-de-la-guia", "otra-cuenta"])
-def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
-    release: Path, default_folder: Path, by_hand: bool
-):
+@pytest.mark.parametrize("how", ["guia-de-antes", "guia-de-ahora", "otra-cuenta"])
+def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(release: Path, default_folder: Path, how: str):
     """Con las carpetas y la tarea de la guía: `C:\\SGPanel`, cuenta sin privilegios y Caddy delante.
 
     O con otra cuenta a la que nadie dio permisos: escribe en `data` porque en `C:\\` lo puede hacer cualquiera. Las dos
-    siguen funcionando al cerrar la carpeta con las órdenes que da el instalador.
+    siguen funcionando al cerrar la carpeta y las claves con las órdenes que da el instalador. Con la guía de ahora ya
+    nacen cerradas.
     """
-    folder = default_folder
+    folder, by_hand = default_folder, how == "otra-cuenta"
+    if how == "guia-de-ahora":
+        (create,) = [block for block in _guide_blocks(DEPLOY / "DEPLOY.md") if block.startswith(rf"New-Item -ItemType Directory {folder} ")]
+        powershell(create)
     assert subprocess.run(["net", "session"], capture_output=True).returncode == 0, "install.cmd pediría permisos"
     port = _free_port()
     login = f"http://127.0.0.1:{port}/login"
     config = _installed(folder, _central_config(port))
-    # Así lo dejaba un instalador de antes: no hereda, y la otra cuenta lo lee porque lo pueden leer todos.
-    set_access({config: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"})
+    if by_hand:  # así lo dejaba un instalador de antes: no hereda, y la otra cuenta lo lee porque lo pueden leer todos
+        set_access({config: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"})
     before = config.read_bytes()
     (folder / "data" / "panel.db").unlink()
     exe, log = folder / "sgpanel-server.exe", folder / "data" / "panel.log"
@@ -1913,8 +2053,13 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
         account = _task("SimpleGroupPanel").split("|")[1]
         assert account != "SYSTEM"
 
+        # Un usuario cualquiera: ni es administrador ni es la cuenta del panel.
+        anyone = "S-1-5-20" if by_hand else "S-1-5-19"
+        is_open = how != "guia-de-ahora"
+        done = _as_account(anyone, {**SECRETS, **LEAVE_A_DLL}, folder, exe.name)
+        assert ("hecho" in done.values(), set(done.values()) == {"hecho"}) == (is_open, is_open), done
+
         # La guía dice de pararlo antes, pero tampoco pasa nada si sigue en marcha.
-        assert _as_local_service(LEAVE_A_DLL) == {"dejar una DLL": "hecho"}
         for stopped in (False, True):
             process = powershell("(Get-Process sgpanel-server).Id")
             if stopped:
@@ -1929,12 +2074,15 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
             assert powershell("(Get-Process sgpanel-server).Id") != process, "sigue en marcha el programa de antes"
 
             # La primera vez la carpeta está abierta y otra cuenta ha dejado algo. Se hace lo que dice, y así arranca y
-            # se actualiza la segunda.
+            # se actualiza la segunda. Cinco órdenes son para la carpeta, y dos para data. Para panel.toml, otras dos, o una
+            # si no lo heredaba.
             orders, foreign = _orders(result.stdout), re.findall(r": (C:\\.*?)\. Borra", result.stdout)
-            assert (len(orders), foreign) == ((0, []) if stopped else (6, [rf"{folder}\otra.dll"])), _output(result)
+            expected = (8 if by_hand else 9, [rf"{folder}\otra.dll"]) if is_open and not stopped else (0, [])
+            assert (len(orders), foreign) == expected, _output(result)
             for order in orders:
                 powershell(order)
-            assert "BU" not in accounts(config)
+            done = _as_account(anyone, SECRETS, folder, exe.name)
+            assert "hecho" not in done.values(), done
             (folder / "otra.dll").unlink(missing_ok=True)
             if stopped and not by_hand:
                 _run_the_service_account_script(folder, "-NoTask")  # el script de la guía se puede repetir después
@@ -1943,9 +2091,12 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
             # Sin la tarea se registra otra. Los datos siguen siendo de la cuenta de antes, y no estorban.
             powershell("Stop-ScheduledTask SimpleGroupPanel; Unregister-ScheduledTask SimpleGroupPanel -Confirm:$false")
             assert not _who_writes(folder / "data") <= ADMINS
+            powershell(f"icacls '{folder}\\data' /reset")  # abierta otra vez: ahora la cierra el instalador, sin pedir nada
             result = install_cmd()
             assert result.returncode == 0 and _answers(login), _output(result) + _log(folder)
+            assert not _orders(result.stdout), _output(result)
             assert _task("SimpleGroupPanel") == "SimpleGroupPanel|SYSTEM|Running"
+            assert all(accounts(path) == {"SY", "BA"} for path in (config, *_copies(config), folder / "data")), "ahí hay claves"
         # Solo escucha en loopback: el puerto no se abre.
         assert powershell("@(Get-NetFirewallRule -DisplayName 'SimpleGroup Panel*' -ErrorAction SilentlyContinue).Count") == "0"
     finally:
@@ -2026,14 +2177,17 @@ def _assert_private(folder: Path) -> None:
 @on_a_clean_machine
 def test_only_administrators_can_open_the_folder_of_a_new_agent(release: Path, server: DayzServer):
     """Lo arranca SYSTEM. Si otra cuenta dejó algo dentro, la instalación se para sin tocar nada."""
-    folder = Path("C:/SGPanel-Agent-nexo-1")
-    assert not folder.exists()
+    folder, outside = Path("C:/SGPanel-Agent-nexo-1"), Path("C:/SGPanelPrueba-claves")
+    assert not folder.exists() and not outside.exists()
 
     def install() -> subprocess.CompletedProcess:
         return run_installer(
             release / AGENT, "-ServerId", "nexo-1", "-CentralUrl", f"http://127.0.0.1:{_free_port()}",
             "-DayZDir", server.dir, "-ProfileDir", server.profiles,
         )
+
+    def uninstall() -> None:
+        run_installer(release / AGENT, "-ServerId", "nexo-1", "-Uninstall")
 
     try:
         folder.mkdir()
@@ -2053,9 +2207,26 @@ def test_only_administrators_can_open_the_folder_of_a_new_agent(release: Path, s
         result = install()
         assert result.returncode == 0 and "/healthz: ok=True" in result.stdout, _output(result) + _log(folder)
         _assert_private(folder)
+
+        # Sin la tarea se registra otra, y las claves de dentro las cierra el instalador. Las de otra carpeta, no: da las órdenes.
+        uninstall()
+        outside.mkdir()
+        token, config = outside / "agent.token", folder / "panel.toml"
+        token.write_bytes((folder / "agent.token").read_bytes())
+        config.write_bytes(config.read_bytes().replace(b'"agent.token"', f"'{token}'".encode()))
+        powershell(f"icacls '{folder}\\data' /grant '*S-1-5-32-545:(OI)(CI)RX'")
+        for orders in ([f'icacls "{token}*" /inheritance:d', f'icacls "{token}*" /remove:g '], []):
+            result = run_installer(release / AGENT, "-ServerId", "nexo-1")
+            assert result.returncode == 0 and "/healthz: ok=True" in result.stdout, _output(result) + _log(folder)
+            given = _orders(result.stdout)
+            assert len(given) == len(orders) and all(map(str.startswith, given, orders)), _output(result)
+            for order in given:
+                powershell(order)
+        assert all(accounts(path) == {"SY", "BA"} for path in (token, folder / "data"))
     finally:
-        run_installer(release / AGENT, "-ServerId", "nexo-1", "-Uninstall")
+        uninstall()
         _delete(folder)
+        _delete(outside)
 
 
 @on_a_clean_machine

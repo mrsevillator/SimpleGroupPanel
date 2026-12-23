@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import threading
 import time
@@ -18,6 +19,32 @@ from sgpanel.config import AuthConfig, Config, DayzConfig, RconConfig, ResetConf
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def part_of(nodeids: list[str], part: str) -> set[str]:
+    """Las pruebas de la parte `part` («2/4»: la segunda de cuatro).
+
+    Por nombre: si la lista saliera en otro orden en cada máquina del CI, unas pruebas se
+    repetirían y otras faltarían.
+    """
+    index, total = (int(number) for number in part.split("/"))
+    if not 1 <= index <= total:
+        raise pytest.UsageError(f"SGPANEL_TEST_PART={part}: la parte va de 1 a {total}")
+    return set(sorted(nodeids)[index - 1 :: total])
+
+
+def pytest_collection_modifyitems(config, items):
+    """El CI reparte la batería entre varias máquinas: cada una pasa solo su parte."""
+    part = os.environ.get("SGPANEL_TEST_PART")
+    if not part:
+        return
+    nodeids = [item.nodeid for item in items]
+    mine = part_of(nodeids, part)
+    config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in mine])
+    items[:] = [item for item in items if item.nodeid in mine]
+    # Con la misma lista en todas las máquinas, entre todas pasan la batería entera: lo comprueba el CI.
+    if listing := os.environ.get("SGPANEL_TEST_LIST"):
+        Path(listing).write_text("\n".join(sorted(nodeids)), encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)

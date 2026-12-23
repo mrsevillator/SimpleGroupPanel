@@ -7,8 +7,8 @@ Cubre lo que se puede comprobar sin administrador ni una máquina de verdad:
 - la comprobación final del panel no usa `curl.exe` (Schannel) y fija el certificado;
 - `install-agent.ps1` deriva carpeta/tarea/puerto/id del `-ServerId`, escribe
   `[map] world_size` con su tabla y para el proceso por ruta exacta;
-- `New-PanelServiceAccount.ps1` no borra la tarea anterior antes de registrar la nueva,
-  no se pasa de los 48 caracteres de `New-LocalUser` y da lectura explícita a `panel.toml`;
+- `New-PanelServiceAccount.ps1` no se pasa de los 48 caracteres de `New-LocalUser` y
+  da lectura explícita a `panel.toml` (su comportamiento, en `test_install_service_account.py`);
 - la documentación cuenta lo mismo.
 """
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from .installer_helpers import accounts, permissions, powershell, run_installer, shared_functions, unzipped_release
+from .installer_helpers import accounts, permissions, powershell, run_installer, set_access, shared_functions, unzipped_release
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -119,17 +119,19 @@ def test_private_means_only_system_and_administrators(tmp_path: Path, shell: str
 
 @needs_windows
 def test_the_guide_leaves_the_token_of_a_manual_agent_private(tmp_path: Path):
-    """Los comandos de la guía, tal cual, en una carpeta en la que puede leer el grupo Usuarios."""
-    commands = re.findall(r"^icacls C:\\SGPanel-Agent\\agent\.token .*$", _text(INSTALAR_MD), re.MULTILINE)
-    powershell("icacls $env:TARGET /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null", TARGET=str(tmp_path))
-    token = tmp_path / "agent.token"
+    """Los comandos de la guía, tal cual: con la carpeta cerrada antes, un token creado después nace privado."""
+    blocks = re.findall("```powershell\n(.*?)```", _text(INSTALAR_MD), re.DOTALL)
+    (commands,) = [block for block in blocks if block.startswith(r"New-Item -ItemType Directory C:\SGPanel-Agent |")]
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    set_access({tmp_path: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;{me})"})
+    folder = tmp_path / "SGPanel-Agent"
+
+    powershell(commands.replace(r"C:\SGPanel-Agent", str(folder)))
+
+    token = folder / "agent.token"
     token.write_text("un-token", encoding="ascii")
-    assert commands and "BU" in accounts(token)
-
-    for command in commands:
-        powershell(command.replace("C:\\SGPanel-Agent\\agent.token", f"'{token}'"))
-
-    assert {"SY", "BA"} <= accounts(token) and "BU" not in accounts(token)
+    assert (folder / "data").is_dir()
+    assert accounts(token) - {me, "LA"} == {"SY", "BA"}
 
 
 # -- Comprobación final sin curl.exe ----------------------------------------
@@ -202,51 +204,25 @@ def test_install_agent_writes_world_size_from_the_known_maps_table():
 def test_install_agent_stops_the_process_by_exact_executable_path():
     """El prefijo de ruta mataba también C:\\SGPanel-Agent2 desde C:\\SGPanel-Agent."""
     script = _text(INSTALL_AGENT)
-
-    assert "StartsWith" not in script
-    assert "GetFullPath" in script
-    assert "[string]::Equals" in script
+    # Solo las que buscan y paran procesos: `Test-SharedFolder` usa el prefijo para otra cosa.
+    functions = "\n".join(
+        re.findall(r"function (?:Get-ProgramProcess|Stop-Program)\b.*?^\}", script, re.MULTILINE | re.DOTALL)
+    )
+    assert functions, "no están las funciones de procesos"
+    assert "StartsWith" not in functions
+    assert "GetFullPath" in functions
+    assert "[string]::Equals" in functions
 
 
 # -- New-PanelServiceAccount.ps1 --------------------------------------------
 
 
+@needs_powershell
 def test_service_account_description_fits_new_localuser_limit():
     """`New-LocalUser` rechaza descripciones de más de 48 caracteres."""
-    script = _text(SERVICE_PS1)
+    description = powershell(f". '{SERVICE_PS1.as_posix()}'; Get-AccountDescription")
 
-    descriptions = re.findall(r'-Description\s+"([^"]*)"', script)
-    assert descriptions, "no se encontró la descripción de la cuenta"
-    for description in descriptions:
-        assert len(description) <= 48, f"{description!r} tiene {len(description)} caracteres"
-
-
-def test_service_account_registers_the_new_task_before_deleting_the_old_one():
-    """El fallo: con S4U «Acceso denegado», decía «Hecho», salía con 0 y la tarea anterior ya no estaba."""
-    script = _text(SERVICE_PS1)
-
-    register = script.index("Register-ScheduledTask -TaskName $TaskName -Action $action")
-    # La definición anterior se guarda (para restaurarla) antes de tocar la tarea.
-    assert script.index("Export-ScheduledTask") < register
-    # Nada de borrar la tarea antes de registrar la nueva.
-    assert "Unregister-ScheduledTask" not in script.split("function Restore-PanelTask")[0]
-    # El registro con -Force sobreescribe sin dejar un hueco.
-    assert re.search(r"Register-ScheduledTask[^\n]*-Force", script) or "-Force " in script
-    # Y si falla: mensaje claro, restauración y código distinto de 0.
-    assert "catch {" in script
-    assert "Restore-PanelTask $previousXml" in script
-    assert re.search(r"no se pudo registrar la tarea[\s\S]{0,1200}?exit 1", script), "no sale con error"
-
-
-def test_service_account_offers_the_password_logon_prompted_never_as_a_plain_parameter():
-    """Alternativa documentada al S4U: contraseña pedida con Read-Host -AsSecureString."""
-    script = _text(SERVICE_PS1)
-
-    assert "[switch]$Password" in script
-    assert "[string]$Password" not in script, "la contraseña no se acepta en claro por parámetro"
-    assert "Read-Host -AsSecureString" in script
-    assert "-LogonType S4U" in script
-    assert "-User $Account -Password $secure" in script
+    assert 0 < len(description) <= 48, f"{description!r} tiene {len(description)} caracteres"
 
 
 def test_service_account_grants_read_on_panel_toml_of_a_non_inheriting_install():

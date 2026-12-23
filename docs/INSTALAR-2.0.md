@@ -250,6 +250,8 @@ powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 `
 ```
 
 El script:
+- antes de copiar nada cierra la carpeta (solo la abren los administradores y SYSTEM), y se para si no puede o si
+  dentro hay algo de otra cuenta o un enlace;
 - copia el exe a `C:\SGPanel-Agent-<ServerId>\` (aparte del panel local, que no se toca, y de
   cualquier otro agente de la máquina);
 - lee el RCon de la config de BattlEye del servidor;
@@ -270,7 +272,8 @@ otra carpeta:
 powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 -ServerId "nexo-1"
 ```
 
-Cambia el exe y arranca la misma tarea con la misma cuenta. El token no cambia, y **`panel.toml` se queda como está**, con
+Cambia el exe y arranca la misma tarea con la misma cuenta. No cambia permisos: si la carpeta está abierta, avisa y da
+las órdenes para cerrarla. El token no cambia, y **`panel.toml` se queda como está**, con
 una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la versión nueva, dice por qué y se para antes de tocar nada.
 
 Al actualizar manda `panel.toml`: si pasas otros valores, el script avisa de que no los usa. Para cambiar algo, edita el
@@ -404,7 +407,23 @@ El token no se pega en ningún `panel.toml`.
 
 #### Carpeta del agente
 
-Usa una carpeta **aparte** del panel local, por ejemplo `C:\SGPanel-Agent\`, con su propio `data\`:
+Usa una carpeta **aparte** del panel local, por ejemplo `C:\SGPanel-Agent\`, con su propio `data\`. Créala y ciérrala
+**antes** de poner nada dentro: Windows deja a cualquier usuario cambiar lo que cuelga de `C:\`, y lo de esta carpeta lo
+ejecuta SYSTEM. Con estas órdenes solo entran los administradores y SYSTEM, así que lo que sigue también se hace en una
+PowerShell de administrador:
+
+```powershell
+New-Item -ItemType Directory C:\SGPanel-Agent | Out-Null
+icacls "C:\SGPanel-Agent" /inheritance:d
+icacls "C:\SGPanel-Agent" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+Get-ChildItem C:\SGPanel-Agent -Force    # no tiene que salir nada
+New-Item -ItemType Directory C:\SGPanel-Agent\data | Out-Null
+```
+
+Si la primera dice que la carpeta ya existe y no es la de tu agente, no la aproveches: quien la creó podría seguir
+cambiando lo que haya dentro. Cámbiale el nombre y empieza otra vez, igual que si `Get-ChildItem` enseña algo.
+
+Todo lo que se ponga dentro lo hereda, también `agent.token` y `panel.toml`:
 
 ```
 C:\SGPanel-Agent\
@@ -414,16 +433,16 @@ C:\SGPanel-Agent\
   data\
 ```
 
-Deja `agent.token` legible solo por la cuenta que ejecuta el agente:
+**Si el agente ya estaba montado a mano**, actualízalo con `install-agent.ps1` (§2.1): pone un exe nuevo, avisa si la
+carpeta o algo de dentro es de otra cuenta y da las órdenes para cerrarla. Con la tarea de esta guía, que corre como
+SYSTEM, suelen ser estas. No hace falta parar el agente:
 
 ```powershell
-icacls C:\SGPanel-Agent\agent.token /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:R"
-icacls C:\SGPanel-Agent\agent.token /remove:g "*S-1-5-32-545" "*S-1-5-11"
-icacls C:\SGPanel-Agent\agent.token
+takeown /F "C:\SGPanel-Agent" /A
+icacls "C:\SGPanel-Agent" /reset
+icacls "C:\SGPanel-Agent" /inheritance:d
+icacls "C:\SGPanel-Agent" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
 ```
-
-La última línea enseña quién puede leerlo: solo SYSTEM y Administradores. La segunda hace falta en Windows Server 2025,
-donde la primera no quita el acceso que tenía el grupo Usuarios por la carpeta.
 
 > **Alternativa al fichero:** la variable de entorno `SGPANEL_AGENT_TOKEN`, que tiene preferencia sobre el
 > fichero.

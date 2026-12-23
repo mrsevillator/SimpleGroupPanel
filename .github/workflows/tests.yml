@@ -9,10 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  # La batería, repartida entre las máquinas que haya en `parte`: entera tardaba media hora en una sola.
   pytest:
+    name: pytest (${{ matrix.parte }} de ${{ strategy.job-total }})
     # Windows: el panel y los instaladores son de Windows y varios tests usan PowerShell.
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,9 +30,34 @@ jobs:
         run: python -m pip install -e ".[test]"
       - name: Tests
         run: python -m pytest -q -o addopts="" -p no:cacheprovider -rs
+        env:
+          SGPANEL_TEST_PART: ${{ matrix.parte }}/${{ strategy.job-total }}
+          SGPANEL_TEST_LIST: bateria-${{ matrix.parte }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bateria-${{ matrix.parte }}
+          path: bateria-${{ matrix.parte }}.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Sintaxis del front
+        if: matrix.parte == 1
         shell: bash
         run: for f in sgpanel/static/*.js; do node --check "$f"; done
+
+  # Que no falte ni se repita ninguna: cada parte coge las suyas de la lista entera, y la lista tiene que ser la misma en todas.
+  reparto:
+    name: la batería entera
+    needs: pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bateria-*
+          merge-multiple: true
+      - run: |
+          wc -l bateria-*.txt
+          for f in bateria-*.txt; do cmp bateria-1.txt "$f"; done
 
   # La interfaz en un navegador de verdad (tests/navegador). Va aparte de pytest, a la vez, y acaba mucho antes.
   navegador:
@@ -100,6 +131,7 @@ jobs:
         shell: python
         env:
           SGPANEL_TEST_EXE: build/work/stage/SGPanel-Server/sgpanel-server.exe
+          SGPANEL_TEST_PART: ${{ matrix.parte }}/${{ strategy.job-total }}
         run: |
           import os, sys, tempfile
           from filecmp import cmp
@@ -112,12 +144,6 @@ jobs:
 
           class Part:
               skipped = 0
-
-              def pytest_collection_modifyitems(self, config, items):
-                  # Por nombre: si la lista saliera en otro orden en cada máquina, unas pruebas se repetirían y otras faltarían.
-                  mine = sorted(items, key=lambda item: item.nodeid)[${{ strategy.job-index }}::${{ strategy.job-total }}]
-                  config.hook.pytest_deselected(items=[item for item in items if item not in mine])
-                  items[:] = [item for item in items if item in mine]
 
               def pytest_runtest_logreport(self, report):
                   self.skipped += report.skipped

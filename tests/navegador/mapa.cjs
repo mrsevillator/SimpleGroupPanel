@@ -221,9 +221,11 @@ bench("MAPA", async ({ open, part }) => {
     const box = await p.page.locator("#map-stage").boundingBox();
     const mid = await center(p, "#map-stage");
     await p.drag(plus(mid, 0, 60), plus(mid, 28, 77));
-    // Chromium pierde un toque que llega a menos de 80 ms de levantar el dedo; una persona tarda más.
+    // Chromium pierde un toque que llega a menos de 80 ms de levantar el dedo; una persona tarda más. En un equipo cargado a veces no
+    // bastan estos 200 ms, así que el toque se repite hasta que el mapa se acerca.
     await p.page.waitForTimeout(200);
-    await p.page.locator("#zoom-in").tap();
+    const before = await zoom(p), nearer = async () => await zoom(p) > before;
+    check(await p.until(async () => { await p.page.locator("#zoom-in").tap(); return p.until(nearer, 1000); }), "«Acercar» no responde tras arrastrar");
     await frame(p);
     const pin = await center(p, ".pin-dot");
     const label = await p.page.locator(".pin-label").boundingBox();

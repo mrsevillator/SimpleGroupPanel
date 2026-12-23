@@ -36,6 +36,9 @@ T0 = 1_800_000_000.0
 ROWS = 300_000
 #: Igual que en `test_chatty_perf`: por encima de 2 s una lectura está bloqueada.
 READ_LIMIT_S = 2.0
+#: Eventos de la foto larga, la última: guardarla lleva de 5 a 11 s en el CI. Así, una
+#: lectura que la espere pasa del límite; con solo fotos de décimas, no se vería.
+LONG_PHOTO = 300_000
 
 
 class _TimedConnection(sqlite3.Connection):
@@ -209,18 +212,21 @@ def test_lectura_de_auditoria_durante_su_purga(tmp_path: Path, timed_connect, ca
 def test_lectura_de_eventos_durante_fotos_con_muchos_eventos(tmp_path: Path, timed_connect, capsys):
     store, _cfg = _store(tmp_path)
     _fill_server_events(store.db_path, 50_000, received_at=T0)
+    took: list[float] = []
 
     def write() -> None:
-        for batch in range(20):
+        for batch, size in enumerate([5_000] * 20 + [LONG_PHOTO]):
             items = [
                 {
                     "cursor": f"b{batch}-{index}",
-                    "t": T0 + batch,
+                    # Cada uno a su hora: a la misma, se comparan todos con todos y tarda minutos.
+                    "t": T0 + batch + index * 1e-4,
                     "category": "kill",
                     "text": "evento de una foto " * 4,
                 }
-                for index in range(5_000)
+                for index in range(size)
             ]
+            start = time.perf_counter()
             store.apply_snapshot(
                 {
                     "server_id": "nexo-1",
@@ -231,11 +237,17 @@ def test_lectura_de_eventos_durante_fotos_con_muchos_eventos(tmp_path: Path, tim
                     "events": {"items": items, "cursor": f"b{batch}"},
                 }
             )
+            took.append(time.perf_counter() - start)
 
     before = len(timed_connect)
     latencies, elapsed = _race(lambda: store.events("nexo-1", limit=50), write)
-    message = _report("fotos con 20 x 5000 eventos", latencies, timed_connect, elapsed)
+    label = f"fotos con 20 x 5000 eventos y una de {LONG_PHOTO} ({took[-1] * 1000:.0f} ms)"
+    message = _report(label, latencies, timed_connect, elapsed)
     with capsys.disabled():
         print(message)
+    assert took[-1] > READ_LIMIT_S, (
+        f"la foto larga tardó {took[-1] * 1000:.0f} ms: por debajo de {READ_LIMIT_S * 1000:.0f} ms "
+        "esta prueba no ve un bloqueo; sube LONG_PHOTO"
+    )
     assert max(latencies) < READ_LIMIT_S, message
-    _assert_no_real_closes(timed_connect[before:], "fotos con 20 x 5000 eventos")
+    _assert_no_real_closes(timed_connect[before:], label)

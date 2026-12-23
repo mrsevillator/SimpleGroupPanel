@@ -83,8 +83,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          # La versión con la que se empaqueta lo que se publica.
-          python-version: "3.14"
+          # La versión con la que se empaqueta lo que se publica: build.ps1 no construye con otra.
+          python-version-file: build/.python-version
       - name: Empaquetar
         shell: powershell
         run: ./build/build.ps1

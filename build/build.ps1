@@ -4,12 +4,19 @@
   cliente portable, ambos sin Python en la máquina destino.
 
 .DESCRIPTION
-  Crea build\.venv-build (si no existe), instala PyInstaller y el paquete, y
+  Crea build\.venv-build desde cero, instala PyInstaller y el paquete, y
   deja dist\SGPanel-Server-<ver>.zip y dist\SGPanel-Client-<ver>.zip.
   Funciona con Windows PowerShell 5.1. No instala nada a nivel global.
+
+  El CI empaqueta con este mismo script, y lo que se publica tiene que llevar lo mismo que
+  prueba él: el Python de build\.python-version y ningún otro, y las librerías de hoy, no las
+  de la construcción anterior.
+
+.PARAMETER BasePython
+  El python.exe de esa versión, si el del PATH es otro.
 #>
 [CmdletBinding()]
-param()
+param([string]$BasePython = "python")
 
 $ErrorActionPreference = "Stop"
 
@@ -31,12 +38,17 @@ function Step([string]$msg) { Write-Host ""; Write-Host "==> $msg" -ForegroundCo
 function Fail([string]$msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Step "Preparando el venv de build"
-if (-not (Test-Path $Python)) {
-    $base = Join-Path $Root ".venv\Scripts\python.exe"
-    if (-not (Test-Path $base)) { $base = "python" }
-    & $base -m venv $Venv
-    if ($LASTEXITCODE -ne 0) { Fail "no se pudo crear $Venv" }
+$wanted = (Get-Content -Raw -LiteralPath (Join-Path $BuildDir ".python-version")).Trim()
+$found = try { & $BasePython -c "import platform; print(platform.python_version())" } catch { }
+if ($found -ne $wanted) {
+    $what = if ($found) { "es la $found" } else { "no arranca" }
+    Fail ("hace falta Python $wanted y '$BasePython' $what. Descomprime en una carpeta " +
+        "https://www.python.org/ftp/python/$wanted/python-$wanted-amd64.zip y repite con " +
+        "-BasePython <esa carpeta>\python.exe")
 }
+if (Test-Path $Venv) { Remove-Item -Recurse -Force $Venv }
+& $BasePython -m venv $Venv
+if ($LASTEXITCODE -ne 0) { Fail "no se pudo crear $Venv" }
 
 Step "Instalando PyInstaller y el paquete"
 & $Python -m pip install --disable-pip-version-check --quiet --upgrade pip

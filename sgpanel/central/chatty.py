@@ -436,8 +436,7 @@ class ChattyStore:
         with self._idle_lock:
             raw = self._idle.pop() if self._idle else None
         if raw is None:
-            raw = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
-            raw.row_factory = sqlite3.Row
+            raw = audit._open_raw(self.db_path)  # noqa: SLF001
         return _PooledConnection(raw, self)  # type: ignore[return-value]
 
     def _release(self, raw: sqlite3.Connection) -> None:

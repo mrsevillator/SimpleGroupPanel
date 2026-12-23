@@ -259,9 +259,14 @@ def _open_raw(db_path: str | Path) -> sqlite3.Connection:
 
     `check_same_thread=False`: el panel llama desde `asyncio.to_thread` y la
     misma conexión se presta a hilos distintos (una vez por vez).
+
+    `temp_store=MEMORY`: lo que pasa de 2 MB se ordena en memoria y no en un
+    fichero temporal, que hace esperar a la lectura cuando el disco está ocupado
+    (más de 1 s en el CI). Le pasaba a la lista de eventos desde unas 85 000 filas.
     """
     conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 
 

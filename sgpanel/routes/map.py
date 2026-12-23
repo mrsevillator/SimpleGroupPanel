@@ -43,7 +43,7 @@ async def api_map(request: Request, principal: Principal = Depends(require_perm(
 
 
 @router.get("/api/map/image")
-async def api_map_image(request: Request, principal: Principal = Depends(require_perm("map.view"))):
+def api_map_image(request: Request, principal: Principal = Depends(require_perm("map.view"))):
     cfg = get_config(request)
     target = mapdata.image_target(cfg)
     if target is None:

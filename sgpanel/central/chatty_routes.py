@@ -33,6 +33,7 @@ from .. import audit
 from ..config import STEAM64_RE
 from ..deps import Principal, form_or_json, get_config, now, require_csrf, require_perm
 from ..routes.orders import actor_text
+from ..turns import ActionRoute, in_turn, run_in_turn
 from .chatty import (
     KINDS,
     MATCH_KINDS,
@@ -44,7 +45,7 @@ from .chatty import (
 )
 from .chatty_twitch import TwitchError
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 VIEW_PERM = "chatty.view"
 MANAGE_PERM = "chatty.manage"
@@ -151,7 +152,7 @@ async def api_chatty_add_channel(
     if not _enabled(request):
         return _disabled()
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     raw_login = body.get("login")
     login = str(raw_login).strip().lower() if isinstance(raw_login, str) else ""
     if not LOGIN_RE.fullmatch(login):
@@ -167,9 +168,6 @@ async def api_chatty_add_channel(
         existing = store.channel_by_login(login, platform=platform)
         if existing is not None and existing["enabled"]:
             return _error(f"ya se sigue el canal {login}", 409)
-    limit = int(_service(request).config.max_channels)
-    if store.count_enabled() >= limit:
-        return _error(f"límite de {limit} canales")
 
     account_id = body.get("account_id")
     role = ""
@@ -215,37 +213,43 @@ async def api_chatty_add_channel(
             now=now(request),
         )
 
-    try:
-        if account_id is None:
-            channel = create()
-        else:
-            # La comprobación de moderador esperó a Twitch: la cuenta puede
-            # haberse borrado mientras tanto. Bajo el mismo lock que usa
-            # `delete_account` se vuelve a leer y, si ya no está, no se asocia
-            # una cuenta fantasma al canal (REVIEW-R2, sonda a).
-            accounts = _accounts(request)
-            with accounts._lock_for(account_id):
-                if accounts.account_row(account_id) is None:
-                    return _error(
-                        "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
-                    )
+    def save() -> JSONResponse:
+        limit = int(_service(request).config.max_channels)
+        if store.count_enabled() >= limit:
+            return _error(f"límite de {limit} canales")
+        try:
+            if account_id is None:
                 channel = create()
-    except ChattyError as exc:
-        return _error(exc.detail, exc.status_code)
-    _service(request).refresh()
-    audit.log_v3(
-        get_config(request).db_path,
-        "chatty_channel_add",
-        steam64=principal.steam64,
-        session_id=principal.session_id,
-        ip=principal.ip,
-        actor=actor_text(principal),
-        target=f"chatty:{login}",
-        result="ok",
-        detail=f"channel={login}",
-        at=now(request),
-    )
-    return JSONResponse({"channel": _channel_json(request, channel)}, status_code=201)
+            else:
+                # La comprobación de moderador esperó a Twitch: la cuenta puede
+                # haberse borrado mientras tanto. Bajo el mismo lock que usa
+                # `delete_account` se vuelve a leer y, si ya no está, no se asocia
+                # una cuenta fantasma al canal (REVIEW-R2, sonda a).
+                accounts = _accounts(request)
+                with accounts._lock_for(account_id):
+                    if accounts.account_row(account_id) is None:
+                        return _error(
+                            "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
+                        )
+                    channel = create()
+        except ChattyError as exc:
+            return _error(exc.detail, exc.status_code)
+        _service(request).refresh()
+        audit.log_v3(
+            get_config(request).db_path,
+            "chatty_channel_add",
+            steam64=principal.steam64,
+            session_id=principal.session_id,
+            ip=principal.ip,
+            actor=actor_text(principal),
+            target=f"chatty:{login}",
+            result="ok",
+            detail=f"channel={login}",
+            at=now(request),
+        )
+        return JSONResponse({"channel": _channel_json(request, channel)}, status_code=201)
+
+    return await run_in_turn(save)
 
 
 @router.patch("/api/chatty/channels/{channel_id}")
@@ -262,7 +266,7 @@ async def api_chatty_patch_channel(
     channel = store.channel(channel_id)
     if channel is None or not channel["enabled"]:
         return _error("canal desconocido", 404)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     role = ""
     broadcaster_id = ""
     account_id: int | None = None
@@ -313,38 +317,41 @@ async def api_chatty_patch_channel(
     def apply() -> dict[str, Any] | None:
         return store.update_channel(channel_id, now=now(request), **changes)
 
-    if has_account and account_id is not None:
-        # Mismo motivo que en el alta: entre el `channel_role` y la escritura la
-        # cuenta puede haberse borrado (REVIEW-R2, sonda a).
-        accounts = _accounts(request)
-        with accounts._lock_for(int(account_id)):
-            if accounts.account_row(int(account_id)) is None:
-                return _error(
-                    "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
-                )
+    def save() -> JSONResponse:
+        if has_account and account_id is not None:
+            # Mismo motivo que en el alta: entre el `channel_role` y la escritura la
+            # cuenta puede haberse borrado (REVIEW-R2, sonda a).
+            accounts = _accounts(request)
+            with accounts._lock_for(int(account_id)):
+                if accounts.account_row(int(account_id)) is None:
+                    return _error(
+                        "la cuenta de Twitch se ha borrado mientras se comprobaba", 409
+                    )
+                updated = apply()
+        else:
             updated = apply()
-    else:
-        updated = apply()
-    if updated is None:
-        return _error("canal desconocido", 404)
-    _service(request).refresh()
-    audit.log_v3(
-        get_config(request).db_path,
-        "chatty_channel_update",
-        steam64=principal.steam64,
-        session_id=principal.session_id,
-        ip=principal.ip,
-        actor=actor_text(principal),
-        target=f"chatty:{updated['login']}",
-        result="ok",
-        detail=f"channel={updated['login']} account={account_id}",
-        at=now(request),
-    )
-    return JSONResponse({"channel": _channel_json(request, updated)})
+        if updated is None:
+            return _error("canal desconocido", 404)
+        _service(request).refresh()
+        audit.log_v3(
+            get_config(request).db_path,
+            "chatty_channel_update",
+            steam64=principal.steam64,
+            session_id=principal.session_id,
+            ip=principal.ip,
+            actor=actor_text(principal),
+            target=f"chatty:{updated['login']}",
+            result="ok",
+            detail=f"channel={updated['login']} account={account_id}",
+            at=now(request),
+        )
+        return JSONResponse({"channel": _channel_json(request, updated)})
+
+    return await run_in_turn(save)
 
 
 @router.delete("/api/chatty/channels/{channel_id}")
-async def api_chatty_remove_channel(
+def api_chatty_remove_channel(
     channel_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MANAGE_PERM)),
@@ -594,7 +601,8 @@ def _download_name(channel_login: str, filters: dict[str, Any], extension: str) 
 
 
 @router.get("/api/chatty/download")
-async def api_chatty_download(
+@in_turn  # queda en la auditoría
+def api_chatty_download(
     request: Request,
     channel: list[str] | None = Query(None),
     kinds: str | None = Query(None),
@@ -851,7 +859,8 @@ async def api_chatty_device(
     except TwitchError as exc:
         status = 503 if exc.status == 503 else (429 if exc.status == 429 else 502)
         return _error("no se pudo iniciar el flujo de Twitch", status)
-    audit.log_v3(
+    await run_in_turn(
+        audit.log_v3,
         get_config(request).db_path,
         "chatty_account_device",
         steam64=principal.steam64,
@@ -914,31 +923,35 @@ async def api_chatty_delete_account(
     )
     service = _service(request)
     moment = now(request)
-    for channel_id in channels:
-        service.store.add_events(
-            [
-                {
-                    "channel_id": int(channel_id),
-                    "at": moment,
-                    "kind": "capture_degraded",
-                    "extra": {"reason": "account_removed"},
-                    "source": "system",
-                    "dedup": f"sys:account_removed:{account_id}:{int(moment)}",
-                }
-            ],
-            now=moment,
+
+    def note() -> None:
+        for channel_id in channels:
+            service.store.add_events(
+                [
+                    {
+                        "channel_id": int(channel_id),
+                        "at": moment,
+                        "kind": "capture_degraded",
+                        "extra": {"reason": "account_removed"},
+                        "source": "system",
+                        "dedup": f"sys:account_removed:{account_id}:{int(moment)}",
+                    }
+                ],
+                now=moment,
+            )
+        service.refresh()
+        audit.log_v3(
+            get_config(request).db_path,
+            "chatty_account_remove",
+            steam64=principal.steam64,
+            session_id=principal.session_id,
+            ip=principal.ip,
+            actor=actor_text(principal),
+            target=f"chatty:account:{row['login']}",
+            result="ok",
+            detail=f"account={row['login']}",
+            at=moment,
         )
-    service.refresh()
-    audit.log_v3(
-        get_config(request).db_path,
-        "chatty_account_remove",
-        steam64=principal.steam64,
-        session_id=principal.session_id,
-        ip=principal.ip,
-        actor=actor_text(principal),
-        target=f"chatty:account:{row['login']}",
-        result="ok",
-        detail=f"account={row['login']}",
-        at=moment,
-    )
+
+    await run_in_turn(note)
     return JSONResponse({"ok": True})

@@ -49,6 +49,7 @@ from fastapi.responses import JSONResponse
 from .. import audit, names, perms, sessions, users
 from ..deps import (
     Principal,
+    auth_mode,
     current_principal,
     form_or_json,
     get_config,
@@ -56,9 +57,10 @@ from ..deps import (
     require_csrf,
     require_session,
 )
+from ..turns import ActionRoute
 from .access import alt_taken_detail, in_tx_self, require_steam_mode
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 #: Columnas de `user_sessions` que no salen por la API (hash del token de cookie).
 HIDDEN_SESSION_COLUMNS = frozenset({"token_hash"})
@@ -173,6 +175,8 @@ async def api_my_sessions(
     limit: int = Query(50, ge=1),
     before: float | None = None,
 ):
+    if auth_mode(request) != "steam":
+        return JSONResponse({"sessions": []})  # sin Steam no hay tabla de sesiones, y mirarla la crearía
     db_path = get_config(request).db_path
     rows = sessions.history(db_path, principal.steam64, limit, before)
     return JSONResponse({"sessions": public_sessions(rows)})
@@ -209,12 +213,12 @@ async def api_my_alts(request: Request, principal: Principal = Depends(current_p
 
 
 @router.post("/api/me/alts")
-async def api_add_my_alt(request: Request, principal: Principal = Depends(current_principal)):
+def api_add_my_alt(request: Request, principal: Principal = Depends(current_principal)):
     """Declara `{"steam64"}` como cuenta alternativa de la propia cuenta (§1 y §2)."""
     require_steam_mode(request)
     require_csrf(request)
     own = _own_steam64(principal)
-    alt = _alt_from_body(await form_or_json(request))
+    alt = _alt_from_body(form_or_json(request))
     db_path = get_config(request).db_path
     users.init(db_path)
     try:
@@ -237,7 +241,7 @@ async def api_add_my_alt(request: Request, principal: Principal = Depends(curren
 
 
 @router.delete("/api/me/alts/{alt}")
-async def api_remove_my_alt(
+def api_remove_my_alt(
     alt: str, request: Request, principal: Principal = Depends(current_principal)
 ):
     """Da de baja una alternativa propia. 404 si no estaba declarada por esta cuenta."""

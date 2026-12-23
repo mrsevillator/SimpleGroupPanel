@@ -18,9 +18,10 @@ from ..deps import (
     require_perm,
 )
 from ..sources import groups as groups_source
+from ..turns import ActionRoute
 from .orders import actor_text
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 
 @router.get("/api/bans")
@@ -35,14 +36,14 @@ async def api_bans(request: Request, principal: Principal = Depends(require_perm
 
 
 @router.post("/api/players/{steam64}/ban")
-async def api_ban(
+def api_ban(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("players.ban")),
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     gstate = groups_source.read_server_groups(cfg)
     try:
         result = actions.ban_player(
@@ -54,7 +55,7 @@ async def api_ban(
 
 
 @router.post("/api/bans/guid/{guid}/remove")
-async def api_unban(
+def api_unban(
     guid: str,
     request: Request,
     principal: Principal = Depends(require_perm("players.ban")),

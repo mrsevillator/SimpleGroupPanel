@@ -27,9 +27,10 @@ from ..deps import (
     require_perm,
 )
 from ..routes.orders import actor_text
+from ..turns import ActionRoute
 from .chat import CHANNELS, DEFAULT_CHANNEL, MAX_LIMIT, MAX_TEXT_CHARS, mention_ids
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 CHAT_PERM = "chat.use"
 
@@ -115,14 +116,14 @@ async def api_chat_messages(
 
 
 @router.post("/api/chat/messages")
-async def api_chat_send(
+def api_chat_send(
     request: Request,
     principal: Principal = Depends(require_perm(CHAT_PERM)),
 ) -> JSONResponse:
     """Publica un mensaje (1–2000 caracteres tras quitar espacios; 20/minuto)."""
     require_csrf(request)
     central = _central(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     canal = _valid_channel(body.get("channel"))
     raw = body.get("text")
     text = raw.strip() if isinstance(raw, str) else ""
@@ -180,13 +181,13 @@ async def api_chat_unread(
 
 
 @router.post("/api/chat/read")
-async def api_chat_read(
+def api_chat_read(
     request: Request,
     principal: Principal = Depends(require_perm(CHAT_PERM)),
 ) -> JSONResponse:
     """Marca hasta `last_id` en el canal (por defecto `admins`); solo avanza."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     canal = _valid_channel(body.get("channel"))
     value = _chat_id(body.get("last_id"), "last_id")
     central = _central(request)

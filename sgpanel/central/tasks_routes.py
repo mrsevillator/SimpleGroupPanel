@@ -38,6 +38,7 @@ from ..deps import (
     require_perm,
 )
 from ..routes.orders import actor_text
+from ..turns import ActionRoute
 from .chat import mention_ids
 from .routes import _server_or_404
 from .tasks import (
@@ -56,7 +57,7 @@ from .tasks import (
     validate_title,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 VIEW_PERM = "tasks.view"
 EDIT_PERM = "tasks.edit"
@@ -296,7 +297,7 @@ async def api_task_detail(
 
 
 @router.post(TASKS_BASE)
-async def api_task_create(
+def api_task_create(
     server_id: str,
     request: Request,
     principal: Principal = Depends(require_perm(EDIT_PERM)),
@@ -304,7 +305,7 @@ async def api_task_create(
     """Crea la tarea y, si hay imágenes, su primer comentario."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     _, directory, assignables = _people(request)
     try:
         title = validate_title(body.get("title"))
@@ -352,7 +353,7 @@ async def api_task_create(
 
 
 @router.post(TASKS_BASE + "/{task_id}")
-async def api_task_update(
+def api_task_update(
     server_id: str,
     task_id: int,
     request: Request,
@@ -361,7 +362,7 @@ async def api_task_update(
     """Edita la tarea y añade las imágenes nuevas como comentario del editor."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     existing = store.get_task(
@@ -435,7 +436,7 @@ async def api_task_update(
 
 
 @router.post(TASKS_BASE + "/{task_id}/assign")
-async def api_task_assign(
+def api_task_assign(
     server_id: str,
     task_id: int,
     request: Request,
@@ -444,7 +445,7 @@ async def api_task_assign(
     """Asigna o desasigna la tarea (`assignee`: Steam64 o `null`)."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     existing = store.get_task(
@@ -496,7 +497,7 @@ async def api_task_assign(
 
 
 @router.post(TASKS_BASE + "/{task_id}/move")
-async def api_task_move(
+def api_task_move(
     server_id: str,
     task_id: int,
     request: Request,
@@ -505,7 +506,7 @@ async def api_task_move(
     """Mueve la tarea a una columna (antes de `before_id` o al final)."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     store = _store(request)
     _, directory, assignables = _people(request)
     if (
@@ -568,7 +569,7 @@ async def api_task_move(
 
 
 @router.post(TASKS_BASE + "/{task_id}/delete")
-async def api_task_delete(
+def api_task_delete(
     server_id: str,
     task_id: int,
     request: Request,
@@ -597,7 +598,7 @@ async def api_task_delete(
 
 
 @router.post(TASKS_BASE + "/{task_id}/comments")
-async def api_task_comment_create(
+def api_task_comment_create(
     server_id: str,
     task_id: int,
     request: Request,
@@ -606,7 +607,7 @@ async def api_task_comment_create(
     """Añade un comentario con texto, adjuntos o los dos."""
     require_csrf(request)
     board = _board_or_404(request, server_id)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     store = _store(request)
     if store.get_task(board, task_id, _viewer(principal)) is None:
         raise HTTPException(404, "tarea no encontrada")
@@ -646,7 +647,7 @@ async def api_task_comment_create(
 
 
 @router.post(TASKS_BASE + "/{task_id}/comments/{comment_id}/delete")
-async def api_task_comment_delete(
+def api_task_comment_delete(
     server_id: str,
     task_id: int,
     comment_id: int,
@@ -677,7 +678,7 @@ async def api_task_comment_delete(
 
 
 @router.post(TASKS_BASE + "/{task_id}/mentions/read")
-async def api_task_mentions_read(
+def api_task_mentions_read(
     server_id: str,
     task_id: int,
     request: Request,
@@ -689,7 +690,7 @@ async def api_task_mentions_read(
     store = _store(request)
     if store.get_task(board, task_id) is None:
         raise HTTPException(404, "tarea no encontrada")
-    body = await form_or_json(request)
+    body = form_or_json(request)
     limit = body.get("up_to_comment_id", MAX_RECORD_ID)
     if type(limit) is not int or not 0 <= limit <= MAX_RECORD_ID:
         raise HTTPException(422, "up_to_comment_id inválido")

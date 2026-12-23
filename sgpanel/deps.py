@@ -347,8 +347,8 @@ POLICY_DEPENDENCIES: frozenset[str] = frozenset(
 # -- helpers de petición/respuesta ---------------------------------------
 
 
-async def form_or_json(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+def form_or_json(request: Request) -> dict[str, Any]:
+    raw = request.state.body  # lo ha leído `NetGate`: aquí no se espera a nadie
     if not raw:
         return {}
     content_type = request.headers.get("content-type", "")

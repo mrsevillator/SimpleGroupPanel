@@ -30,9 +30,10 @@ from ..deps import (
     require_owner,
     require_perm,
 )
+from ..turns import ActionRoute
 from .me import public_sessions
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 STEAM_ONLY = "solo en modo steam"
 
@@ -96,7 +97,7 @@ async def api_sessions(
 
 
 @router.post("/api/sessions/{session_id}/close")
-async def api_close_session(
+def api_close_session(
     session_id: str,
     request: Request,
     principal: Principal = Depends(require_owner),

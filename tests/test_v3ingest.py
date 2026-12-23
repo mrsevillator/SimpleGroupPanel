@@ -74,7 +74,7 @@ def test_ingest_cycle_persists_only_the_new_batch(tmp_path: Path):
         [_connected(), nonzero, _disconnected()],
         T,
     )
-    tailer = adm.AdmTailer(profile, "*.ADM", None)
+    tailer = adm.AdmTailer(profile, "*.ADM")
     cfg = _cfg(profile)
     now = T + 60
 
@@ -113,7 +113,7 @@ def test_ingest_cycle_stores_the_adm_hour_in_the_configured_zone(tmp_path: Path)
     # Tokio (UTC+9) para que el resultado no coincida con el huso de la máquina.
     cfg.dayz.adm_timezone = "Asia/Tokyo"
     _write_adm(profile / "server.ADM", HEADER, [_connected()], T)
-    tailer = adm.AdmTailer(profile, "*.ADM", None, zone=adm.zone_from_spec("Asia/Tokyo"))
+    tailer = adm.AdmTailer(profile, "*.ADM", zone=adm.zone_from_spec("Asia/Tokyo"))
 
     result = v3ingest.ingest_cycle(cfg, db, tailer, T + 120)
     assert result["status"] == "ok" and result["inserted"] == 1
@@ -129,7 +129,7 @@ def test_new_adm_file_starts_a_new_generation(tmp_path: Path):
     db = tmp_path / "panel.db"
     cfg = _cfg(profile)
     _write_adm(profile / "dayz_1.ADM", HEADER, [_connected()], T)
-    tailer = adm.AdmTailer(profile, "*.ADM", None)
+    tailer = adm.AdmTailer(profile, "*.ADM")
 
     first = v3ingest.ingest_cycle(cfg, db, tailer, T + 60)
     assert first["status"] == "ok" and first["inserted"] == 1
@@ -161,7 +161,7 @@ def test_missing_source_is_not_a_disconnect(tmp_path: Path):
     cfg = _cfg(profile)
     path = profile / "server.ADM"
     _write_adm(path, HEADER, [_connected()], T)
-    tailer = adm.AdmTailer(profile, "*.ADM", None)
+    tailer = adm.AdmTailer(profile, "*.ADM")
 
     first = v3ingest.ingest_cycle(cfg, db, tailer, T + 60)
     assert first["status"] == "ok" and first["inserted"] == 1
@@ -183,7 +183,7 @@ def test_quiet_adm_is_reported_stale_but_keeps_events(tmp_path: Path):
     db = tmp_path / "panel.db"
     cfg = _cfg(profile)
     _write_adm(profile / "server.ADM", HEADER, [_connected()], T)
-    tailer = adm.AdmTailer(profile, "*.ADM", None)
+    tailer = adm.AdmTailer(profile, "*.ADM")
 
     # El evento `connected` de las 18:05 es la marca más reciente de la fuente.
     event_at = T + 300

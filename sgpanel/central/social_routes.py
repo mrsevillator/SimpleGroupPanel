@@ -33,6 +33,7 @@ from ..deps import (
     require_perm,
 )
 from ..routes.orders import actor_text
+from ..turns import ActionRoute, in_turn
 from .social import (
     MAX_ALERTS_READ_IDS,
     MAX_RECORD_ID,
@@ -50,7 +51,7 @@ from .social import (
     validate_comment_body,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 MODERATE_PERM = "social.moderate"
 OFFICIAL_PERM = "social.official"
@@ -353,7 +354,8 @@ def _profile_payload(
 
 
 @router.get("/api/social/feed")
-async def api_social_feed(
+@in_turn  # apunta los fijados que ya ha enseñado
+def api_social_feed(
     request: Request,
     tab: str = Query("following"),
     cursor: str | None = Query(None),
@@ -378,7 +380,8 @@ async def api_social_feed(
 
 
 @router.get("/api/social/me")
-async def api_social_me(
+@in_turn  # crea el perfil si falta
+def api_social_me(
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
@@ -498,14 +501,14 @@ async def api_social_reports(
 
 
 @router.patch("/api/social/me")
-async def api_social_me_update(
+def api_social_me_update(
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Edita handle, nombre visible, bio y foto propia (`avatar` o `avatar_clear`)."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     account, _, acting_official = _actor_view(principal, acting_as)
     admins = _admin_accounts(request)
@@ -568,14 +571,14 @@ async def api_social_me_update(
 
 
 @router.post("/api/social/posts")
-async def api_social_post_create(
+def api_social_post_create(
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Publica un post de texto con hasta 6 fotos y cita opcional (`quote_of`)."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     account, viewer, acting_official = _actor_view(principal, acting_as)
     _require_participant(
@@ -634,7 +637,7 @@ async def api_social_post_create(
 
 
 @router.patch("/api/social/posts/{post_id}")
-async def api_social_post_update(
+def api_social_post_update(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -642,7 +645,7 @@ async def api_social_post_update(
 ) -> JSONResponse:
     """Edita solo el texto de un post propio."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     store = _store(request)
     account, viewer, acting_official = _actor_view(principal, acting_as)
@@ -677,7 +680,7 @@ async def api_social_post_update(
 
 
 @router.delete("/api/social/posts/{post_id}")
-async def api_social_post_delete(
+def api_social_post_delete(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -715,7 +718,7 @@ async def api_social_post_delete(
 
 
 @router.post("/api/social/posts/{post_id}/like")
-async def api_social_like(
+def api_social_like(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -762,7 +765,7 @@ async def api_social_like(
 
 
 @router.delete("/api/social/posts/{post_id}/like")
-async def api_social_unlike(
+def api_social_unlike(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -798,7 +801,7 @@ async def api_social_unlike(
 
 
 @router.post("/api/social/follow/{handle}")
-async def api_social_follow(
+def api_social_follow(
     handle: str,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -841,7 +844,7 @@ async def api_social_follow(
 
 
 @router.delete("/api/social/follow/{handle}")
-async def api_social_unfollow(
+def api_social_unfollow(
     handle: str,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -871,7 +874,7 @@ async def api_social_unfollow(
 
 
 @router.post("/api/social/reports")
-async def api_social_report(
+def api_social_report(
     request: Request,
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
@@ -880,7 +883,7 @@ async def api_social_report(
     Las denuncias ignoran `as`: siempre las hace la cuenta real.
     """
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     _require_participant(request, principal, moment, "denunciar")
     post_id = body.get("post_id")
@@ -961,14 +964,14 @@ async def api_social_report(
 
 
 @router.post("/api/social/reports/{report_id}/resolve")
-async def api_social_report_resolve(
+def api_social_report_resolve(
     report_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
 ) -> JSONResponse:
     """Resuelve una denuncia abierta con su texto de resolución."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     store = _store(request)
     admins = _admin_accounts(request)
@@ -996,7 +999,7 @@ async def api_social_report_resolve(
 
 
 @router.post("/api/social/posts/{post_id}/hide")
-async def api_social_post_hide(
+def api_social_post_hide(
     post_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
@@ -1026,7 +1029,7 @@ async def api_social_post_hide(
 
 
 @router.post("/api/social/posts/{post_id}/unhide")
-async def api_social_post_unhide(
+def api_social_post_unhide(
     post_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
@@ -1056,14 +1059,14 @@ async def api_social_post_unhide(
 
 
 @router.post("/api/social/mute/{handle}")
-async def api_social_mute(
+def api_social_mute(
     handle: str,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
 ) -> JSONResponse:
     """Silencia una cuenta durante `hours` (`social.moderate`)."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     store = _store(request)
     target = store.get_profile_by_handle(handle)
@@ -1102,7 +1105,7 @@ async def api_social_mute(
 
 
 @router.delete("/api/social/mute/{handle}")
-async def api_social_unmute(
+def api_social_unmute(
     handle: str,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
@@ -1164,7 +1167,7 @@ async def api_social_comments_list(
 
 
 @router.post("/api/social/posts/{post_id}/comments")
-async def api_social_comment_create(
+def api_social_comment_create(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -1172,7 +1175,7 @@ async def api_social_comment_create(
 ) -> JSONResponse:
     """Comenta un post visible (puerta de participación y 60/hora)."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     account, viewer, acting_official = _actor_view(principal, acting_as)
     _require_participant(
@@ -1223,7 +1226,7 @@ async def api_social_comment_create(
 
 
 @router.delete("/api/social/comments/{comment_id}")
-async def api_social_comment_delete(
+def api_social_comment_delete(
     comment_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -1276,7 +1279,7 @@ async def api_social_comment_delete(
 
 
 @router.post("/api/social/comments/{comment_id}/hide")
-async def api_social_comment_hide(
+def api_social_comment_hide(
     comment_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
@@ -1312,7 +1315,7 @@ async def api_social_comment_hide(
 
 
 @router.post("/api/social/comments/{comment_id}/unhide")
-async def api_social_comment_unhide(
+def api_social_comment_unhide(
     comment_id: int,
     request: Request,
     principal: Principal = Depends(require_perm(MODERATE_PERM)),
@@ -1351,7 +1354,7 @@ async def api_social_comment_unhide(
 
 
 @router.post("/api/social/posts/{post_id}/repost")
-async def api_social_repost(
+def api_social_repost(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -1397,7 +1400,7 @@ async def api_social_repost(
 
 
 @router.delete("/api/social/posts/{post_id}/repost")
-async def api_social_unrepost(
+def api_social_unrepost(
     post_id: int,
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
@@ -1494,14 +1497,14 @@ async def api_social_alerts_count(
 
 
 @router.post("/api/social/alerts/read")
-async def api_social_alerts_read(
+def api_social_alerts_read(
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
 ) -> JSONResponse:
     """Marca avisos propios como leídos (`{ids}` o `{all: true}`)."""
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     moment = now(request)
     _, viewer, acting_official = _actor_view(principal, acting_as)
     all_value = body.get("all")
@@ -1579,7 +1582,7 @@ async def api_social_handles(
 
 
 @router.post("/api/social/mention-profiles")
-async def api_social_mention_profile(
+def api_social_mention_profile(
     request: Request,
     acting_as: str | None = Query(None, alias="as"),
     principal: Principal = Depends(current_principal),
@@ -1599,7 +1602,7 @@ async def api_social_mention_profile(
         "mencionar",
         acting_as_official=acting_official,
     )
-    body = await form_or_json(request)
+    body = form_or_json(request)
     steam64 = body.get("steam64")
     if not isinstance(steam64, str) or STEAM64_RE.fullmatch(steam64) is None:
         raise HTTPException(400, "steam64 inválido")

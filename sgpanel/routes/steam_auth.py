@@ -38,6 +38,7 @@ from .. import audit, emergency, names, netguard, sessions, steam_openid, users
 from ..auth import new_csrf_token
 from ..deps import CSRF_COOKIE, SESSION_COOKIE, auth_mode, get_config
 from ..steam_openid import OpenIdError
+from ..turns import in_turn, run_in_turn
 
 router = APIRouter()
 
@@ -238,7 +239,7 @@ async def _verify_limited(
     if not captured:  # verify_return solo vuelve tras llamar a `consume_nonce`
         raise OpenIdError("replay")
     op_endpoint, nonce = captured[0]
-    if not consume_nonce(op_endpoint, nonce):
+    if not await run_in_turn(consume_nonce, op_endpoint, nonce):
         raise OpenIdError("replay")
     return steam64
 
@@ -430,27 +431,34 @@ async def steam_begin(request: Request) -> Response:
 async def steam_return(request: Request) -> Response:
     """Pasos 0-9 de §3.2 y apertura de sesión. Cualquier fallo: 403 sin sesión."""
     _require_steam(request)
-    cfg = get_config(request)
-    db = cfg.db_path
-    # `users` la crea este carril al vuelo: hoy nadie más la inicializa en
-    # `app.py` (el integrador la llamará al arrancar; `init` es idempotente).
-    users.init(db)
     now = _now(request)
     try:
         # Paso 0: la query va como lista de pares; un parámetro repetido es fallo.
         params = steam_openid.parse_query(list(request.query_params.multi_items()))
         # Hallazgo 1 (P0): la E/S con Steam sale del bucle, con cupo global y plazo.
-        steam64 = await _verify_limited(request, params, db, now)
+        steam64 = await _verify_limited(request, params, get_config(request).db_path, now)
     except OpenIdError as exc:
-        if exc.reason == "busy":
-            # Cupo lleno: 503 inmediato y auditado, sin tocar Steam. Se conserva el
-            # `state` (no se borra la cookie): no se llamó a Steam, así que sigue
-            # sirviendo para reintentar sin repetir el login entero.
-            _log_failure(request, "busy", result="denied")
-            return _busy_response()
-        _log_failure(request, exc.reason)
-        return _drop_state_cookie(_error_response(exc.reason))
+        return await run_in_turn(_login_failed, request, exc.reason)
+    return await run_in_turn(_login_verified, request, steam64, now)
 
+
+def _login_failed(request: Request, reason: str) -> Response:
+    """Lo apunta en la auditoría y da la página que toca."""
+    if reason == "busy":
+        # Cupo lleno: 503 inmediato y auditado, sin tocar Steam. Se conserva el
+        # `state` (no se borra la cookie): no se llamó a Steam, así que sigue
+        # sirviendo para reintentar sin repetir el login entero.
+        _log_failure(request, "busy", result="denied")
+        return _busy_response()
+    _log_failure(request, reason)
+    return _drop_state_cookie(_error_response(reason))
+
+
+def _login_verified(request: Request, steam64: str, now: float) -> Response:
+    """Steam ya ha dicho quién es: abre su sesión, salvo que la cuenta esté deshabilitada."""
+    cfg = get_config(request)
+    db = cfg.db_path
+    users.init(db)
     user = users.get(db, steam64)
     if user is not None and user["disabled"]:
         # §3.4: una cuenta deshabilitada no abre sesión.
@@ -488,7 +496,8 @@ async def steam_return(request: Request) -> Response:
 
 
 @router.get("/auth/emergency")
-async def emergency_login(request: Request) -> Response:
+@in_turn  # gasta el enlace y abre la sesión
+def emergency_login(request: Request) -> Response:
     """§12: consumo atómico del enlace de un solo uso y sesión de dueño."""
     cfg = get_config(request)
     if not cfg.auth.emergency_link:

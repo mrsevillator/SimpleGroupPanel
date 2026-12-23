@@ -27,9 +27,10 @@ from ..card import scrub_positions
 from ..config import Config
 from ..deps import Principal, form_or_json, get_config, order_error, require_csrf, require_perm
 from ..sources import adminqueue
+from ..turns import ActionRoute, run_in_turn
 from .orders import actor_text
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 #: Campos de una respuesta de edición que no son la foto. `applied` y
 #: `has_photo` viajan también sin foto: la interfaz necesita saber que la
@@ -180,17 +181,17 @@ async def api_inventory_snapshot(
 ):
     cfg = get_config(request)
     require_csrf(request)
-    await form_or_json(request)
+    form_or_json(request)
     steam = _inventory_steam(steam64)
     if steam is None:
         return order_error("Steam64 inválido", 400)
     who = actor_text(principal)
     try:
-        order_id, _channel = inventory.start_snapshot(cfg, steam, who)
+        order_id, _channel = await run_in_turn(inventory.start_snapshot, cfg, steam, who)
     except inventory.InventoryError as exc:
         return order_error(exc.detail, exc.status_code)
     row, doc = await inventory.await_result(cfg, order_id)
-    status_code, body = inventory.complete(cfg, order_id, row, doc)
+    status_code, body = await run_in_turn(inventory.complete, cfg, order_id, row, doc)
     if not body.get("ok"):
         body.setdefault("error", body.get("detail") or "sin resultado del mod")
         return JSONResponse(body, status_code=status_code)
@@ -207,7 +208,7 @@ async def api_inventory_remove(
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     steam = _inventory_steam(steam64)
     if steam is None:
         return order_error("Steam64 inválido", 400)
@@ -228,7 +229,8 @@ async def api_inventory_remove(
             args["net"] = net
         else:
             args["path"] = path
-        order_id, _channel = inventory.start_edit(
+        order_id, _channel = await run_in_turn(
+            inventory.start_edit,
             cfg,
             steam,
             who,
@@ -241,7 +243,8 @@ async def api_inventory_remove(
     except inventory.InventoryError as exc:
         return order_error(exc.detail, exc.status_code)
     row, doc = await inventory.await_result(cfg, order_id)
-    return _edit_response(cfg, inventory.complete_edit(cfg, order_id, row, doc), principal, steam)
+    result = await run_in_turn(inventory.complete_edit, cfg, order_id, row, doc)
+    return _edit_response(cfg, result, principal, steam)
 
 
 @router.post("/api/players/{steam64}/inventory/add")
@@ -252,7 +255,7 @@ async def api_inventory_add(
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     steam = _inventory_steam(steam64)
     if steam is None:
         return order_error("Steam64 inválido", 400)
@@ -281,7 +284,8 @@ async def api_inventory_add(
             "parent_path": parent_path,
             "quantity": quantity,
         }
-        order_id, _channel = inventory.start_edit(
+        order_id, _channel = await run_in_turn(
+            inventory.start_edit,
             cfg,
             steam,
             who,
@@ -294,11 +298,12 @@ async def api_inventory_add(
     except inventory.InventoryError as exc:
         return order_error(exc.detail, exc.status_code)
     row, doc = await inventory.await_result(cfg, order_id)
-    return _edit_response(cfg, inventory.complete_edit(cfg, order_id, row, doc), principal, steam)
+    result = await run_in_turn(inventory.complete_edit, cfg, order_id, row, doc)
+    return _edit_response(cfg, result, principal, steam)
 
 
 @router.post("/api/players/{steam64}/inventory/pending/{order_id}/cancel")
-async def api_inventory_cancel(
+def api_inventory_cancel(
     steam64: str,
     order_id: str,
     request: Request,
@@ -306,7 +311,7 @@ async def api_inventory_cancel(
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     steam = _inventory_steam(steam64)
     if steam is None:
         return order_error("Steam64 inválido", 400)

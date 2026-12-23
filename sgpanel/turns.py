@@ -1,0 +1,49 @@
+"""Lo que escribe a petición de alguien: en un hilo aparte y de uno en uno.
+
+Un handler `async def` corre en el bucle de eventos. Si escribe en la base y el disco se para, el
+panel entero deja de contestar. Aquí espera solo quien ha pedido algo que escribe.
+
+Hay un hilo y no varios para que las acciones sigan pasando de una en una, como cuando corrían en
+el bucle: entre lo que una comprueba y lo que escribe no se cuela otra (dos clics seguidos no son
+dos órdenes).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import inspect
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
+
+from fastapi.routing import APIRoute
+
+T = TypeVar("T")
+
+_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgpanel-acciones")
+
+
+async def run_in_turn(func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Corre `func` cuando le toque, sin parar el bucle. Para un handler que además espera a alguien."""
+    call = functools.partial(func, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(_THREAD, call)
+
+
+def in_turn(handler: Callable[..., T]) -> Callable[..., Awaitable[T]]:
+    """Decora un GET que escribe. Las demás rutas pasan por aquí solas (`ActionRoute`)."""
+
+    @functools.wraps(handler)
+    async def wrapper(*args: Any, **kwargs: Any) -> T:
+        return await run_in_turn(handler, *args, **kwargs)
+
+    return wrapper
+
+
+class ActionRoute(APIRoute):
+    """Ruta que no es GET: con `def`, su handler corre por turnos; con `async def`, en el bucle, y no debe escribir."""
+
+    def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
+        if set(kwargs.get("methods") or ()) - {"GET", "HEAD"} and not inspect.iscoroutinefunction(endpoint):
+            endpoint = in_turn(endpoint)
+        super().__init__(path, endpoint, **kwargs)

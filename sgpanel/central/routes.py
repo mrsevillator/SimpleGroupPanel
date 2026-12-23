@@ -46,6 +46,7 @@ from ..routes.orders import actor_text
 from ..routes.state import me_payload, strip_positions
 from ..sources import mapdata
 from ..sources.serverlog import CATEGORIES
+from ..turns import ActionRoute, run_in_turn
 from .api_agent import _bearer, token_digest
 from .cftools import BAN_ID_RE, CFTOOLS_ID_RE, BanList, CftoolsError, profile_url
 from .commands import (
@@ -69,7 +70,7 @@ from .notes import (
     validate_twitch,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 logger = logging.getLogger(__name__)
 
@@ -743,7 +744,7 @@ async def api_server_inventory_snapshot(
     server = _server_or_404(request, server_id)
     _inventory_access(principal, steam64)
     require_csrf(request)
-    await form_or_json(request)
+    form_or_json(request)
     central = _central(request)
 
     allowed, wait = central.inventory.claim(server.id, steam64)
@@ -774,7 +775,8 @@ async def api_server_inventory_snapshot(
             # El mod recibió la orden y la respondió con un error (`not_online`,
             # `not_alive`, `bad_data`…): el turno queda gastado y la petición
             # deja constancia en auditoría.
-            _refresh_audit(
+            await run_in_turn(
+                _refresh_audit,
                 request,
                 principal,
                 server.id,
@@ -787,7 +789,7 @@ async def api_server_inventory_snapshot(
                 502, f"el agente no pudo pedir la foto: {detail or 'sin detalle'}"
             )
     # Solo se audita la petición que llegó a encolarse como refresco.
-    _refresh_audit(request, principal, server.id, steam64, command.id)
+    await run_in_turn(_refresh_audit, request, principal, server.id, steam64, command.id)
     return JSONResponse({"order_id": command.id}, status_code=202)
 
 
@@ -918,7 +920,8 @@ async def api_cftools_ban_remove(
     try:
         await _in_thread(client.remove_ban, client.config.banlist_id, ban_id)
     except CftoolsError as exc:
-        _cftools_audit(
+        await run_in_turn(
+            _cftools_audit,
             request,
             principal,
             "cftools_ban_remove",
@@ -928,7 +931,8 @@ async def api_cftools_ban_remove(
             detail=exc.detail,
         )
         raise _cftools_http(exc) from None
-    _cftools_audit(
+    await run_in_turn(
+        _cftools_audit,
         request,
         principal,
         "cftools_ban_remove",
@@ -1200,7 +1204,7 @@ async def api_server_player_identity(
 
 
 @router.put("/api/players/{steam64}/notes")
-async def api_player_notes_put(
+def api_player_notes_put(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("players.notes")),
@@ -1217,7 +1221,7 @@ async def api_player_notes_put(
         raise forbidden("players.view")
     if not STEAM64_RE.fullmatch(steam64):
         raise HTTPException(422, "Steam64 inválido")
-    body = await form_or_json(request)
+    body = form_or_json(request)
     changes: dict[str, str] = {}
     try:
         if "notes" in body:
@@ -1728,7 +1732,8 @@ async def _list_add(
             getattr(client, LIST_KINDS[kind]["add"]), api_id, cftools_id, expires_at, comment
         )
     except CftoolsError as exc:
-        _cftools_audit(
+        await run_in_turn(
+            _cftools_audit,
             request,
             principal,
             action,
@@ -1738,7 +1743,8 @@ async def _list_add(
             detail=exc.detail,
         )
         raise _cftools_http(exc) from None
-    _cftools_audit(
+    await run_in_turn(
+        _cftools_audit,
         request, principal, action, server_id=server.id, target=steam64, detail=f"via=cftools"
     )
     return Response(status_code=204)
@@ -1768,7 +1774,8 @@ async def _list_remove(
             getattr(client, LIST_KINDS[kind]["remove"]), api_id, cftools_id
         )
     except CftoolsError as exc:
-        _cftools_audit(
+        await run_in_turn(
+            _cftools_audit,
             request,
             principal,
             action,
@@ -1778,7 +1785,8 @@ async def _list_remove(
             detail=exc.detail,
         )
         raise _cftools_http(exc) from None
-    _cftools_audit(
+    await run_in_turn(
+        _cftools_audit,
         request, principal, action, server_id=server.id, target=steam64, detail="via=cftools"
     )
     return Response(status_code=204)
@@ -1847,7 +1855,7 @@ async def api_server_whitelist_add(
     principal: Principal = Depends(require_perm("whitelist.manage")),
 ) -> Response:
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     return await _list_add(request, principal, server_id, "whitelist", body)
 
 
@@ -1879,7 +1887,7 @@ async def api_server_priority_add(
     principal: Principal = Depends(require_perm("priority.manage")),
 ) -> Response:
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     return await _list_add(request, principal, server_id, "priority", body)
 
 
@@ -2016,7 +2024,7 @@ async def api_server_map(
 
 
 @router.get("/api/servers/{server_id}/map/image")
-async def api_server_map_image(
+def api_server_map_image(
     server_id: str,
     request: Request,
     principal: Principal = Depends(require_perm("map.view")),
@@ -2204,7 +2212,7 @@ async def api_server_incidents(
 
 
 @router.post("/api/incidents/{incident_id}/seen")
-async def api_incident_seen(
+def api_incident_seen(
     incident_id: int,
     request: Request,
     principal: Principal = Depends(require_perm("incidents.manage")),
@@ -2224,7 +2232,7 @@ async def api_incident_seen(
 
 
 @router.post("/api/incidents/{incident_id}/close")
-async def api_incident_close(
+def api_incident_close(
     incident_id: int,
     request: Request,
     principal: Principal = Depends(require_perm("incidents.manage")),
@@ -2232,7 +2240,7 @@ async def api_incident_close(
     """Cierra a mano una incidencia del central (`{"note": "..."}`)."""
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     from .. import incidents as incidents_mod  # import perezoso: módulo del motor
 
     try:
@@ -2306,7 +2314,8 @@ async def _run_command(
     except InvalidCommand as exc:
         raise HTTPException(400, str(exc)) from None
     if kind in ("kick", "ban", "unban"):
-        _audit_order(
+        await run_in_turn(
+            _audit_order,
             request, principal, server_id, kind, command.args, command.id, extra=audit_extra
         )
 
@@ -2375,7 +2384,7 @@ async def api_server_kick(
 ) -> JSONResponse:
     _server_or_404(request, server_id)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     reason = body.get("reason")
     return await _run_command(
         request,
@@ -2412,7 +2421,7 @@ async def _ban_via_cftools(
         if exc.status_code != 404:
             if exc.retryable:
                 return None, exc.detail
-            _ban_failed_audit(request, principal, server, steam64, exc)
+            await run_in_turn(_ban_failed_audit, request, principal, server, steam64, exc)
             raise _cftools_http(exc) from None
         try:
             # Sin caché: un 404 de hace una hora no deja el ban solo en local.
@@ -2420,7 +2429,7 @@ async def _ban_via_cftools(
         except CftoolsError as again:
             if again.status_code == 404 or again.retryable:
                 return None, again.detail
-            _ban_failed_audit(request, principal, server, steam64, again)
+            await run_in_turn(_ban_failed_audit, request, principal, server, steam64, again)
             raise _cftools_http(again) from None
     try:
         await _in_thread(
@@ -2430,9 +2439,10 @@ async def _ban_via_cftools(
         if exc.retryable:
             return None, exc.detail
         # Auditoría del rechazo: `_list_add` y `_list_remove` ya la dejan (P2).
-        _ban_failed_audit(request, principal, server, steam64, exc)
+        await run_in_turn(_ban_failed_audit, request, principal, server, steam64, exc)
         raise _cftools_http(exc) from None
-    _cftools_audit(
+    await run_in_turn(
+        _cftools_audit,
         request, principal, "ban", server_id=server.id, target=steam64, detail="via=cftools"
     )
     return JSONResponse({"ok": True, "via": "cftools"}), ""
@@ -2477,7 +2487,7 @@ async def api_server_ban(
     """
     server = _server_or_404(request, server_id)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     reason = "" if body.get("reason") is None else str(body.get("reason"))
     minutes = _ban_minutes(body.get("minutes"))
     args = {"steam64": steam64, "minutes": minutes, "reason": reason}
@@ -2604,7 +2614,7 @@ async def _read_icon_body(request: Request) -> bytes:
 
 
 @router.get("/api/icons")
-async def api_icons(
+def api_icons(
     request: Request, principal: Principal = Depends(current_principal)
 ) -> JSONResponse:
     """Clases de objeto con icono disponible (sesión requerida)."""
@@ -2612,7 +2622,7 @@ async def api_icons(
 
 
 @router.get("/api/icons/{classname}.png")
-async def api_icon_png(
+def api_icon_png(
     classname: str,
     request: Request,
     principal: Principal = Depends(current_principal),
@@ -2642,7 +2652,7 @@ async def api_icon_put(classname: str, request: Request) -> JSONResponse:
     data = await _read_icon_body(request)
     store = _central(request).icons
     try:
-        store.put(classname, data)
+        await run_in_turn(store.put, classname, data)
     except IconTooLarge:
         raise HTTPException(413, "icono demasiado grande") from None
     except (IconInvalid, ValueError):
@@ -2651,7 +2661,7 @@ async def api_icon_put(classname: str, request: Request) -> JSONResponse:
 
 
 @router.delete("/api/icons/{classname}")
-async def api_icon_delete(classname: str, request: Request) -> Response:
+def api_icon_delete(classname: str, request: Request) -> Response:
     """Borra el icono de una clase. Solo Bearer; 204 o 404."""
     _require_icon_upload(request)
     try:

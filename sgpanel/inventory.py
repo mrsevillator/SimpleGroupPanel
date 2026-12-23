@@ -26,6 +26,7 @@ from typing import Any
 from . import audit, background, inventory_db, orders
 from .config import Config
 from .sources import adminqueue
+from .turns import run_in_turn
 
 SNAPSHOT_ACTION = adminqueue.SNAPSHOT_ACTION
 REMOVE_ACTION = adminqueue.REMOVE_ACTION
@@ -570,7 +571,7 @@ async def await_result(
     while True:
         doc = adminqueue.read_result(profile, order_id, base=base) if profile else None
         captured: dict[str, Any] = {}
-        row = orders.resolve_order(cfg, order_id, capture=captured)
+        row = await run_in_turn(orders.resolve_order, cfg, order_id, capture=captured)
         if doc is None:
             # El mod pudo escribir el outbox entre las dos lecturas y
             # resolve_order ya lo consumió: usar el que leyó él.

@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 from .. import audit, card, identity
 from ..config import STEAM64_RE
 from ..deps import Principal, current_principal, get_config, get_panel
+from ..turns import in_turn
 
 router = APIRouter()
 
@@ -108,7 +109,8 @@ async def api_me_card(request: Request, principal: Principal = Depends(current_p
 
 
 @router.get("/api/players/{steam64}/card")
-async def api_player_card(
+@in_turn  # queda en la auditoría
+def api_player_card(
     steam64: str, request: Request, principal: Principal = Depends(current_principal)
 ):
     if not STEAM64_RE.fullmatch(steam64):

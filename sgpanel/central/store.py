@@ -410,15 +410,15 @@ class Store:
 
         Cada foto nueva sustituye a la anterior entera, así que quien la esté leyendo
         no ve cambios a medias. Quien necesite modificarla, que pida `latest`.
+
+        Sin el lock a propósito: lo tiene quien guarda la foto hasta que el disco contesta,
+        y esto se lee en el bucle de eventos.
         """
-        with self._lock:
-            return self._snapshots.get(server_id)
+        return self._snapshots.get(server_id)
 
     def latest(self, server_id: str) -> dict[str, Any] | None:
         """Última foto del servidor (copia), o None si no hay ninguna."""
-        with self._lock:
-            item = self._snapshots.get(server_id)
-            return copy.deepcopy(item) if item is not None else None
+        return copy.deepcopy(self.photo(server_id))
 
     def snapshots(self) -> list[dict[str, Any]]:
         """Fotos de todos los servidores configurados, en el orden de `[[servers]]`."""

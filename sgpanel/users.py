@@ -221,6 +221,10 @@ ON CONFLICT(steam64) DO UPDATE SET
 """
 
 
+#: Bases (clave de ``audit``) con las tablas ya creadas en este proceso.
+_INITIALIZED: set[str] = set()
+
+
 def _begin(conn: sqlite3.Connection) -> None:
     conn.execute("BEGIN IMMEDIATE")
 
@@ -242,8 +246,11 @@ def init(db: Path) -> None:
     """Crea ``users``, ``grants``, ``grant_vetoes`` y ``steam_name_attempts`` si faltan.
 
     Idempotente sobre BD nueva, de V2, de V3 sin vetos y de V3 sin la foto ni el
-    resultado del intento (``_migrate``).
+    resultado del intento (``_migrate``). Una sola vez por proceso, como ``sessions.init``.
     """
+    key = audit._db_key(db)
+    if key in _INITIALIZED:
+        return
     Path(db).parent.mkdir(parents=True, exist_ok=True)
     conn = audit.connect(db)
     try:
@@ -252,6 +259,7 @@ def init(db: Path) -> None:
         conn.commit()
     finally:
         conn.close()
+    _INITIALIZED.add(key)
 
 
 def record_login(db: Path, steam64: str, name: str, now: float) -> None:

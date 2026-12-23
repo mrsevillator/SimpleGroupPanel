@@ -5309,6 +5309,10 @@ function clearHistoryWindow() {
   $("#history-active").hidden = true;
   $("#history-active").width = 0;
   $("#history-ticks").width = 0;
+  clearHistoryNear(h);
+  $("#history-distance").hidden = true;
+  $("#history-distance").removeAttribute("data-near");
+  $("#history-distance").textContent = "";
   $("#history-position").textContent = $("#history-count").textContent = "";
   const range = $("#history-time");
   range.removeAttribute("aria-valuetext");
@@ -5352,6 +5356,7 @@ function enterHistory(steam, name, opener, second) {
   if (state.tab !== "map") switchTab("map");
   const players = [{ steam, name: name || steam, cursor: $("#history-cursor") }];
   if (second) {
+    $("#history-near").open = !mobileScreen.matches;
     players[0].letter = "A";
     players.push({ steam: second.steam, name: second.name || second.steam, cursor: $("#history-cursor-b"), letter: "B" });
     for (const p of players) {
@@ -5380,6 +5385,50 @@ function enterHistory(steam, name, opener, second) {
   loadHistory();
 }
 const historyMinute = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" });
+const historyNearRadius = 100;
+function closeEncounters(a, b, radius) {
+  const encounters = [];
+  let seconds = 0, last = null, i = 1, j = 1;
+  while (i < a.track.length && j < b.track.length) {
+    const p = a.track[i - 1], q = a.track[i], r = b.track[j - 1], s = b.track[j];
+    const from = Math.max(p[0], r[0]), to = Math.min(q[0], s[0]);
+    if (a.breaks[i] || b.breaks[j]) last = null;
+    else if (from < to) {
+      const span = to - from;
+      seconds += span;
+      // En el tramo común basta seguir el movimiento de A respecto a B.
+      const ax = (q[1] - p[1]) / (q[0] - p[0]), az = (q[2] - p[2]) / (q[0] - p[0]);
+      const bx = (s[1] - r[1]) / (s[0] - r[0]), bz = (s[2] - r[2]) / (s[0] - r[0]);
+      const x = p[1] - r[1] + ax * (from - p[0]) - bx * (from - r[0]);
+      const z = p[2] - r[2] + az * (from - p[0]) - bz * (from - r[0]);
+      const vx = ax - bx, vz = az - bz, speed2 = vx * vx + vz * vz;
+      const center = speed2 ? -(x * vx + z * vz) / speed2 : 0;
+      const offset = clamp(center, 0, span);
+      const line2 = speed2 ? (x * vz - z * vx) ** 2 / speed2 : x * x + z * z;
+      const d2 = offset === center ? line2 : (x + vx * offset) ** 2 + (z + vz * offset) ** 2;
+      if (d2 <= radius * radius) {
+        // Las dos intersecciones con el círculo son simétricas respecto al mínimo sin recortar.
+        const half = speed2 ? Math.sqrt(Math.max(0, radius * radius - line2) / speed2) : span;
+        const start = from + Math.max(0, center - half), end = from + Math.min(span, center + half);
+        const at = from + offset, distance = Math.sqrt(d2);
+        if (last && start - last.end <= 60) {
+          last.end = end;
+          // El redondeo de dos pasos a la misma distancia no debe desplazar el primero.
+          if (last.distance - distance > 1e-9) {
+            last.at = at;
+            last.distance = distance;
+          }
+        } else {
+          last = { start, end, at, distance };
+          encounters.push(last);
+        }
+      }
+    }
+    if (q[0] <= s[0]) i++;
+    if (s[0] <= q[0]) j++;
+  }
+  return { seconds, encounters };
+}
 function comparisonSession(a, b) {
   return a.find(s => b.some(other => Math.max(s.start, other.start) < Math.min(s.end ?? Infinity, other.end ?? Infinity)))
     ?? a[0] ?? b[0] ?? null;
@@ -5575,6 +5624,10 @@ async function loadHistory(key, keep = false) {
     if (keep) clearHistoryWindow();
     historySessions(h);
     historyNotes(h, results, keep);
+    if (comparing && results.every(r => r.data)) {
+      h.near = { seconds: 0, encounters: [] };
+      renderHistoryNear(h);
+    }
     return;
   }
   if (session && !all) {
@@ -5597,29 +5650,46 @@ async function loadHistory(key, keep = false) {
   if (large) await new Promise(resolve => setTimeout(resolve, 0));
   if (!current()) return;
   if (keep && results.every(({ data }, i) => !data || JSON.stringify(data) === JSON.stringify(h.players[i].data))) return;
+  const { since, until } = results.find(result => result.data).data;
+  const players = h.players.map((p, i) => ({
+    ...p, data: results[i].data || (keep && p.data) || { sessions: [], events: [], track: [] },
+  }));
+  const sources = players.map(p => ({ steam: p.steam, events: p.data.events }));
+  const events = comparing ? mergeHistoryEvents(...sources) : sources[0].events;
+  // Preparar los cortes aparte: si otro refresco interrumpe este, seguirá viendo los recorridos y ratos anteriores.
+  const next = { players, data: { since, until, events } };
+  prepareHistoryRoute(next);
+  if (large && comparing) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!current()) return;
+  }
   const range = $("#history-time"), at = keep ? range.valueAsNumber : null;
   const chosen = h.data?.events[h.selected];
-  const { since, until } = results.find(result => result.data).data;
-  const sources = h.players.map((player, i) => {
-    player.data = results[i].data || (keep && player.data) || { sessions: [], events: [], track: [] };
-    return { steam: player.steam, events: player.data.events };
-  });
-  const events = comparing ? mergeHistoryEvents(...sources) : sources[0].events;
   const match = chosen ? events.findIndex(e => e.t === chosen.t && e.kind === chosen.kind && e.text === chosen.text &&
     e.who?.[0] === chosen.who?.[0]) : -1;
   h.selected = match < 0 ? null : match;
-  h.data = { since, until, events };
+  Object.assign(h, next);
   range.min = since;
   range.max = until;
   range.value = at ?? since;
   $("#history-clock").hidden = $("#history-filters").hidden = false;
-  prepareHistoryRoute(h, keep);
+  $("#history-distance").hidden = !comparing;
+  h.fit = !keep;
+  h.route = h.buttons = null;
+  $("#history-active").hidden = true;
+  $("#history-route").hidden = $("#history-key").hidden = !h.pointCount;
+  $("#history-marks").hidden = false;
   filterHistoryEvents(h, keep);
   showHistorySelection(h);
   setHistoryTime(range.valueAsNumber, events[h.selected]?.pos, false);
+  if (comparing && players.every(p => p.data.steam64)) {
+    const routes = players.map(p => ({ track: p.data.track, breaks: p.breaks }));
+    h.near = closeEncounters(routes[0], routes[1], historyNearRadius);
+    renderHistoryNear(h, keep ? h.nearPage : 0);
+  }
   // Dejar que el navegador coloque la lista antes de medir y pintar los lienzos grandes.
   if (h.pointCount > 500) requestAnimationFrame(() => {
-    if (current()) scheduleMap();
+    if (playerHistory === h && h.data) scheduleMap();
   });
   else scheduleMap();
 }
@@ -5690,8 +5760,76 @@ function renderHistoryEvents(page = 0, keep = false) {
   if (!keep && list.firstChild) list.scrollTop = 0;
   put(list, rows.join("") || '<li class="card-note">No hay eventos con este filtro en este intervalo.</li>');
 }
+function clearHistoryNear(h) {
+  h.near = null;
+  h.nearPage = h.tickWidth = 0;
+  $("#history-near").hidden = true;
+  put($("#history-near-list"), "");
+}
+function renderHistoryNear(h, page = 0) {
+  const { encounters, seconds } = h.near, total = encounters.length;
+  const list = $("#history-near-list"), summary = $("#history-near summary");
+  $("#history-near").hidden = false;
+  const count = seconds ? `${total} ${total === 1 ? "rato" : "ratos"}` : "Sin datos";
+  put(summary, `Cerca · ${historyNearRadius} m o menos <span class="count">${count}</span>`);
+  h.nearPage = Math.min(page, Math.max(0, Math.ceil(total / historyPageSize) - 1));
+  const first = h.nearPage * historyPageSize, limit = Math.min(first + historyPageSize, total);
+  const note = $("#history-near-note");
+  if (!seconds) note.textContent = "No hay posiciones de los dos a la vez.";
+  else {
+    const result = total ? "" : `No estuvieron a ${historyNearRadius} m o menos en el tiempo con datos. `;
+    const pages = total > historyPageSize ? ` Ratos ${first + 1} a ${limit} de ${total}.` : "";
+    note.textContent = result + "Distancia estimada entre posiciones guardadas. Pueden faltar los segundos previos a una muerte." + pages;
+  }
+  const dates = total && eventDay.format(h.data.since * 1000) !== eventDay.format(h.data.until * 1000);
+  const rows = encounters.slice(first, limit).map(({ start, end, distance }, i) => {
+    const begin = Math.round(start), finish = Math.round(end);
+    const sameDay = !dates || eventDay.format(begin * 1000) === eventDay.format(finish * 1000);
+    const from = localTime(begin, dates ? undefined : eventClock.format), to = localTime(finish, sameDay ? eventClock.format : undefined);
+    const duration = finish - begin, hours = Math.floor(duration / 3600), minutes = Math.floor(duration % 3600 / 60);
+    const length = [hours && hours + " h", minutes && minutes + " min", duration % 60 && duration % 60 + " s"].filter(Boolean).join(" ") || "0 s";
+    return `<button type="button" data-near="${first + i}" data-focus="history-near:${start}">
+      <span>${from} – ${to}</span> <span class="meta">${length}</span> <strong>Mín. ${Math.round(distance)} m</strong></button>`;
+  });
+  const pager = (n, text) => `<button type="button" class="button" data-page="${n}" data-focus="history-near-page:${n}">${text}</button>`;
+  if (first) rows.unshift(pager(h.nearPage - 1, "Ratos anteriores"));
+  if (limit < total) rows.push(pager(h.nearPage + 1, "Ratos siguientes"));
+  const focused = list.contains(document.activeElement);
+  put(list, rows.join(""));
+  if (focused && !list.contains(document.activeElement)) summary.focus({ preventScroll: true });
+  selectHistoryNear(h, h.time);
+}
+function selectHistoryNear(h, t) {
+  if (!h.near) return;
+  const rows = h.near.encounters, first = h.nearPage * historyPageSize;
+  let lo = first, hi = Math.min(first + historyPageSize, rows.length);
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].start <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  const index = lo > first && t <= rows[lo - 1].end ? lo - 1 : -1;
+  const current = $("#history-near-list [aria-current]");
+  if (current && Number(current.dataset.near) === index) return;
+  current?.removeAttribute("aria-current");
+  if (index >= 0) $(`#history-near-list [data-near="${index}"]`).setAttribute("aria-current", "true");
+}
 function historyCoords(pos) {
   return `X ${Math.round(pos[0])} · Z ${Math.round(pos[1])}`;
+}
+function historyDistance([a, b]) {
+  const node = $("#history-distance");
+  const distance = a.hasPosition && b.hasPosition
+    ? Math.hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]) : null;
+  const near = distance != null && distance <= historyNearRadius;
+  const meters = near ? Math.round(distance) : Math.max(historyNearRadius + 1, Math.round(distance));
+  const label = distance == null ? "Distancia desconocida" : (near ? "Cerca · " : "Distancia · ") +
+    (meters < 1000 ? meters + " m" : (distance / 1000).toFixed(1).replace(".", ",") + " km");
+  node.toggleAttribute("data-near", near);
+  // Reemplazar el nodo en cada paso obliga a recalcular estilos del panel entero.
+  if (!node.firstChild) node.append(document.createTextNode(label));
+  else if (node.firstChild.data !== label) node.firstChild.data = label;
+  return label;
 }
 function showHistorySelection(h) {
   const selection = $("#history-selection"), event = h.data.events[h.selected];
@@ -5723,15 +5861,8 @@ function chooseHistoryEvent(i, fromMap) {
   $("#history-time").value = event.t;
   setHistoryTime(event.t, event.pos, !event.pos);
   showHistorySelection(h);
-  const [a, b] = h.players;
-  if (a.position && b?.position) {
-    h.fit = false;
-    const [x, z] = event.pos ?? a.position;
-    frameHistory({
-      minX: Math.min(x, a.position[0], b.position[0]), maxX: Math.max(x, a.position[0], b.position[0]),
-      minZ: Math.min(z, a.position[1], b.position[1]), maxZ: Math.max(z, a.position[1], b.position[1]),
-    }, 4);
-    scheduleMap();
+  if (h.players[0].position && h.players[1]?.position) {
+    frameHistoryPair(h, event.pos);
   } else if (event.pos) {
     h.fit = false;
     [camera.x, camera.z] = event.pos;
@@ -5739,6 +5870,25 @@ function chooseHistoryEvent(i, fromMap) {
     scheduleMap();
   }
   if (mobileScreen.matches && !fromMap) $("#history-clock").scrollIntoView({ block: "end" });
+}
+function frameHistoryPair(h, position) {
+  const [a, b] = h.players, [x, z] = position ?? a.position;
+  h.fit = false;
+  frameHistory({
+    minX: Math.min(x, a.position[0], b.position[0]), maxX: Math.max(x, a.position[0], b.position[0]),
+    minZ: Math.min(z, a.position[1], b.position[1]), maxZ: Math.max(z, a.position[1], b.position[1]),
+  }, 4);
+  scheduleMap();
+}
+function seekHistory(t, follow = true) {
+  const h = playerHistory;
+  h.exploring = true;
+  if (h.selected != null) {
+    h.selected = null;
+    $("#history-selection").hidden = true;
+    for (const id of ["marks", "events"]) $("#history-" + id + ' [aria-current="true"]')?.removeAttribute("aria-current");
+  }
+  setHistoryTime(t, null, follow);
 }
 function setHistoryTime(t, position, follow = true) {
   const h = playerHistory;
@@ -5753,6 +5903,7 @@ function setHistoryTime(t, position, follow = true) {
   }
   historySteps(h, t);
   h.time = t;
+  selectHistoryNear(h, t);
   const coords = $("#history-position");
   const event = h.data.events[h.selected];
   const owner = event?.who?.[0] ?? h.players[0].steam;
@@ -5762,7 +5913,8 @@ function setHistoryTime(t, position, follow = true) {
   }).join("\n");
   if (!coords.firstChild) coords.append(document.createTextNode(""));
   coords.firstChild.data = text;
-  $("#history-time").setAttribute("aria-valuetext", label + " · " + text);
+  const distance = h.players.length === 2 ? " · " + historyDistance(h.players) : "";
+  $("#history-time").setAttribute("aria-valuetext", label + " · " + text + distance);
   h.route?.highlight();
   if (h.view) moveHistoryCursor(h.view, follow);
 }
@@ -5781,6 +5933,7 @@ function historyPosition(player, t, position) {
   if (started && b && b[0] - t <= 30 && (!a || a[0] < session?.start)) a = b;
   player.trackIndex = lo - 1;
   const gap = !position && a && t > a[0] && (!b || player.breaks[lo]);
+  player.hasPosition = !!position || (!!a && a[0] <= t && !gap);
   if (!position && a) {
     const to = gap || !b ? a : b, f = to === a ? 0 : (t - a[0]) / (b[0] - a[0]);
     position = [a[1] + f * (to[1] - a[1]), a[2] + f * (to[2] - a[2])];
@@ -5816,7 +5969,7 @@ function moveHistoryCursor(view, follow = false) {
     scheduleMap();
   }
 }
-function prepareHistoryRoute(h, keep) {
+function prepareHistoryRoute(h) {
   let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
   function include(x, z) {
     minX = Math.min(minX, x);
@@ -5851,11 +6004,6 @@ function prepareHistoryRoute(h, keep) {
   }
   for (const e of h.data.events) if (e.important && e.pos) include(...e.pos);
   h.bounds = minX === Infinity ? null : { minX, minZ, maxX, maxZ };
-  h.fit = !keep;
-  h.route = h.buttons = null;
-  $("#history-active").hidden = true;
-  $("#history-route").hidden = $("#history-key").hidden = !h.pointCount;
-  $("#history-marks").hidden = false;
 }
 function fitHistory() {
   const h = playerHistory;
@@ -6149,24 +6297,30 @@ function drawHistory(view, dpi) {
   ticks.height = 10 * dpi;
   const ctx = ticks.getContext("2d");
   const { events, since, until } = h.data;
+  if (h.near) {
+    const scale = width / (until - since || 1);
+    ctx.fillStyle = "#86f5b2";
+    for (const { start, end } of h.near.encounters) {
+      ctx.fillRect((start - since) * scale, 0, Math.max(dpi, (end - start) * scale), ticks.height);
+    }
+  }
+  const half = Math.floor(ticks.height / 2);
+  function tick(x, y, height, color) {
+    if (h.near) {
+      ctx.fillStyle = "#071421";
+      ctx.fillRect(x - dpi, y, 4 * dpi, height);
+    }
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, 2 * dpi, height);
+  }
   for (const i of h.visible) {
     const e = events[i];
     if (!e.important) continue;
-    const x = (width - 2 * dpi) * (e.t - since) / (until - since || 1);
+    const x = Math.round((width - 2 * dpi) * (e.t - since) / (until - since || 1));
     if (e.who) {
-      const half = Math.floor(ticks.height / 2);
-      if (e.who.includes(h.players[0].steam)) {
-        ctx.fillStyle = "#6ae7ff";
-        ctx.fillRect(x, 0, 2 * dpi, half);
-      }
-      if (e.who.includes(h.players[1].steam)) {
-        ctx.fillStyle = "#ffcb6b";
-        ctx.fillRect(x, half, 2 * dpi, ticks.height - half);
-      }
-    } else {
-      ctx.fillStyle = e.category === "death" ? "#ec6476" : "#329cc7";
-      ctx.fillRect(x, 0, 2 * dpi, ticks.height);
-    }
+      if (e.who.includes(h.players[0].steam)) tick(x, 0, half, "#6ae7ff");
+      if (e.who.includes(h.players[1].steam)) tick(x, half, ticks.height - half, "#ffcb6b");
+    } else tick(x, 0, ticks.height, e.category === "death" ? "#ec6476" : "#329cc7");
   }
 }
 function setupPlayerHistory() {
@@ -6255,6 +6409,21 @@ function setupPlayerHistory() {
     if (event.pos) parts.push(historyCoords(event.pos));
     copyText(parts.join(" · ").replace(/[\r\n]+/g, " "));
   };
+  $("#history-near-list").onclick = ({ target }) => {
+    const button = target.closest("button"), h = playerHistory;
+    if (!button || !h?.near) return;
+    if (button.hasAttribute("data-page")) {
+      renderHistoryNear(h, Number(button.dataset.page));
+      $("#history-near-list").scrollTop = 0;
+      $("#history-near-list [data-near]").focus({ preventScroll: true });
+      return;
+    }
+    const { at } = h.near.encounters[button.dataset.near];
+    $("#history-time").value = at;
+    seekHistory(at, false);
+    frameHistoryPair(h);
+    if (mobileScreen.matches) $("#history-clock").scrollIntoView({ block: "end" });
+  };
   $("#history-events").onclick = ({ target }) => {
     const button = target.closest("button");
     if (button?.hasAttribute("data-event")) chooseHistoryEvent(Number(button.dataset.event), false);
@@ -6288,14 +6457,7 @@ function setupPlayerHistory() {
     event.target.dispatchEvent(new Event("input", { bubbles: true }));
   };
   $("#history-time").oninput = ({ target }) => {
-    if (!playerHistory?.data) return;
-    playerHistory.exploring = true;
-    if (playerHistory.selected != null) {
-      playerHistory.selected = null;
-      $("#history-selection").hidden = true;
-      for (const id of ["marks", "events"]) $("#history-" + id + ' [aria-current="true"]')?.removeAttribute("aria-current");
-    }
-    setHistoryTime(target.valueAsNumber);
+    if (playerHistory?.data) seekHistory(target.valueAsNumber);
   };
 }
 

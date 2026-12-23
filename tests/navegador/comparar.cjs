@@ -1,4 +1,4 @@
-// Comparar dos jugadores en el mapa: C1 a C25 de CONTRATOS.md. El servidor falso recorta la historia por la ventana pedida, como el de verdad.
+// Comparar dos jugadores en el mapa: C1 a C37 de CONTRATOS.md. El servidor falso recorta la historia por la ventana pedida, como el de verdad.
 "use strict";
 const { bench, deferred, copy, HANG, ANA, BERTO, CARLA } = require("./banco.cjs");
 const base = "GET /api/servers/nexo-1/", N = 1797930000, NOW = N + 3480;
@@ -684,6 +684,270 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     check(await one.page.locator("#history-retry").evaluate((n) => { const r = n.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), "«Reintentar» queda fuera de la pantalla");
     await one.shot("comparar-falla-uno-" + width);
     await one.close();
+  });
+
+  // De N - 16100 a N - 16020 Ana y Berto están a 100 m o menos; lo más cerca, 33 m, justo al final. Después no se sabe dónde está Berto.
+  const NEAR = [N - 16100, N - 16020];
+  const distance = (page) => text(page, "#history-distance"), near = (page) => page.locator("#history-near button[data-near]");
+  const unfold = (page) => page.locator("#history-near").evaluate((n) => { n.open = true; });
+  const plain = (s) => s.replace(/\s+/g, " ");
+
+  await part("C26", async (check) => {
+    const p = await compare(open), { page } = p, slider = page.locator("#history-time"), isNear = () => page.locator("#history-distance").evaluate((n) => n.hasAttribute("data-near"));
+    for (const [t, want, close] of [[N - 17000, /(^|\D)1,0 km/, false], [N - 16500, /(^|\D)517 m/, false], [N - 16030, /(^|\D)38 m/, true]]) {
+      await seek(page, t);
+      check(want.test(await distance(page)) && await isNear() === close, `a las ${t - N} la distancia sale mal: ${await distance(page)}, cerca: ${await isNear()}`);
+      check(want.test(await slider.getAttribute("aria-valuetext")), "el lector no oye la distancia: " + await slider.getAttribute("aria-valuetext"));
+    }
+    for (const t of [N - 19000, N - 15850]) {
+      await seek(page, t);
+      check((await distance(page)).includes("Distancia desconocida") && !/\d/.test(await distance(page)) && !await isNear(), "sin saber dónde está Berto da una distancia: " + await distance(page));
+    }
+    // Al morir Berto: (6300, 5020) y (6330, 5000), las del evento.
+    await page.locator(shared).click(); await tick(page);
+    check(/(^|\D)36 m/.test(await distance(page)) && await isNear(), "en la muerte no usa las posiciones del evento: " + await distance(page));
+    await p.close();
+  });
+
+  for (const width of [1440, 390]) await part("C27 y C28 · " + width, async (check) => {
+    const p = await compare(open, width === 390 ? PHONE : {}), { page } = p, head = plain(await text(page, "#history-near summary"));
+    check(/(^|\D)1(\D|$)/.test(head) && head.includes("100 m"), "el resumen no dice cuántos ratos ni a qué distancia: " + head);
+    await unfold(page);
+    check(await near(page).count() === 1, "ratos: " + await near(page).count());
+    const said = plain(await near(page).first().innerText());
+    const hours = await page.evaluate((list) => list.map((t) => new Date(t * 1000).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })), NEAR);
+    check(hours.every((h) => said.includes(h)) && /1 min/.test(said) && /(^|\D)33 m/.test(said), `el rato no dice ${hours}, 1 min y 33 m: ${said}`);
+    check(/estimad|aproximad/i.test(await text(page, "#history-near")), "no dice que la distancia es estimada");
+    await page.locator(shared).click(); await tick(page);
+    await p.press("#history-near button[data-near]"); await tick(page); await tick(page);
+    check(Math.abs(await page.locator("#history-time").evaluate((n) => n.valueAsNumber) - NEAR[1]) <= 1 && /(^|\D)3[34] m/.test(await distance(page)), "no va al momento más cercano: " + await distance(page));
+    check(!await page.locator(current).count() && await page.locator("#history-selection").isHidden(), "sigue elegido el evento de antes");
+    check(await inside(page, "#history-cursor") && await inside(page, "#history-cursor-b") && await zoom(page) <= 400, "no caben los dos o se acerca de más: " + await zoom(page));
+    check(await near(page).first().getAttribute("aria-current") === "true", "el rato pulsado no queda marcado");
+    if (width === 390) check(await page.locator("#history-distance").evaluate((n) => { const r = n.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), "tras pulsar, la distancia queda fuera de la pantalla");
+    await p.shot("comparar-cerca-" + width);
+    await seek(page, N - 17000);
+    check(await near(page).first().getAttribute("aria-current") !== "true", "sigue marcado con el tiempo en otra parte");
+    await seek(page, N - 16050);
+    check(await near(page).first().getAttribute("aria-current") === "true", "al mover el tiempo a mano no se marca el rato");
+    await p.close();
+  });
+
+  // Uno quieto y el otro que se va y vuelve cada 10 minutos: 150 ratos.
+  await part("C27 · muchos ratos", async (check) => {
+    const from = N - 100000, times = Array.from({ length: 3000 }, (_, i) => from + i * 30), whole = [span(from, from + 90000)];
+    const p = await compare(open, { since: from, answers: {
+      [route(ANA)]: answer(ANA, (d) => { d.sessions = whole; d.events = []; d.track = times.map((t) => [t, 5000, 5000]); }),
+      [route(BERTO)]: answer(BERTO, (d) => { d.sessions = whole; d.events = []; d.track = times.map((t, i) => [t, i % 20 < 10 ? 5050 : 5900, 5000]); }),
+    } }), { page } = p;
+    check(plain(await text(page, "#history-near summary")).includes("150"), "el resumen no cuenta los 150: " + await text(page, "#history-near summary"));
+    await unfold(page);
+    check(await near(page).count() === 100, "la primera página no trae 100: " + await near(page).count());
+    await page.locator("#history-near button:not([data-near])").last().click(); await tick(page);
+    check(await near(page).count() === 50 && await near(page).last().getAttribute("data-near") === "149", "la segunda página no trae los 50 que faltan");
+    await near(page).last().click(); await tick(page);
+    check(await near(page).last().getAttribute("aria-current") === "true" && /(^|\D)50 m/.test(await distance(page)), "no se puede ir al último");
+    // Con el tiempo en un rato de la primera página, el que se marca no puede ser uno de la segunda.
+    await seek(page, from + 60);
+    check(!await page.locator('#history-near [aria-current="true"]').evaluateAll((all) => all.some((n) => Number(n.dataset.near) > 0)), "marca un rato que no es");
+    await p.close();
+  });
+
+  await part("C29", async (check) => {
+    const p = await compare(open), found = await p.page.evaluate(([from, to]) => {
+      const c = document.querySelector("#history-ticks"), r = document.querySelector("#history-time"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data, cols = [];
+      for (let x = 0; x < c.width; x++) for (let y = 0; y < c.height; y++) { const i = (y * c.width + x) * 4; if (d[i + 3] > 60 && Math.abs(d[i] - 0x86) < 14 && Math.abs(d[i + 1] - 0xf5) < 14 && Math.abs(d[i + 2] - 0xb2) < 14) { cols.push(x); break; } }
+      const at = (t) => (t - r.min) / (r.max - r.min) * c.width;
+      return { first: cols[0], last: cols.at(-1), from: at(from), to: at(to), width: c.width };
+    }, NEAR);
+    check(found.first >= found.from - 3 && found.last <= found.to + 3 && found.last - found.first >= found.to - found.from - 4, "la franja no va de principio a fin del rato: " + JSON.stringify(found));
+    await p.close();
+  });
+
+  await part("C30", async (check) => {
+    const far = (d) => { d.track = d.track.map(([t, x, z]) => [t, x, z + 9000]); };
+    const apart = await compare(open, { answers: { [route(BERTO)]: answer(BERTO, far) } });
+    await unfold(apart.page);
+    const never = plain(await text(apart.page, "#history-near"));
+    check(!await near(apart.page).count() && never.includes("100 m") && !never.includes("No hay posiciones"), "sin acercarse no lo dice bien: " + never);
+    await session(apart.page, 3).click();
+    await settled(apart, N - 60000);
+    await unfold(apart.page);
+    check((await text(apart.page, "#history-near")).includes("No hay posiciones de los dos a la vez."), "Berto no jugó en ese tramo y no lo dice: " + await text(apart.page, "#history-near"));
+    await apart.close();
+    const one = await compare(open, { since: N, answers: { [route(BERTO)]: DOWNED } });
+    await one.page.waitForSelector("#history-retry");
+    check(await one.page.locator("#history-near").isHidden(), "con la historia de Berto caída habla de si estuvieron cerca");
+    await one.close();
+  });
+
+  await part("C31", async (check) => {
+    let more = false;
+    const p = await compare(open, { answers: { [route(BERTO)]: answer(BERTO, (d) => { if (more) d.events.push(ev(N - 15000, "emote", "gesto nuevo", null)); }) } }), { page } = p;
+    await unfold(page);
+    await near(page).first().focus();
+    more = true;
+    await page.evaluate(() => document.querySelector("#refresh").click());
+    await page.locator("#history-filter").selectOption("all");
+    check(await p.until(async () => (await rows(page)).some((r) => r.text.includes("gesto nuevo"))), "el refresco no llega");
+    check(await page.locator("#history-near").evaluate((n) => n.open) && await near(page).count() === 1, "el refresco cierra o vacía los ratos");
+    await near(page).first().focus();
+    more = false;
+    const asked = queries(p, BERTO).length;
+    await page.evaluate(() => document.querySelector("#refresh").click());
+    check(await p.until(async () => queries(p, BERTO).length > asked && !(await rows(page)).some((r) => r.text.includes("gesto nuevo"))), "el segundo refresco no llega");
+    check(await focused(page, "#history-near button[data-near]"), "el refresco quita el foco del rato");
+    await page.locator("#history-near").evaluate((n) => { n.open = false; });
+    more = true;
+    await page.evaluate(() => document.querySelector("#refresh").click());
+    check(await p.until(async () => (await rows(page)).some((r) => r.text.includes("gesto nuevo"))) && !await page.locator("#history-near").evaluate((n) => n.open), "el refresco abre los ratos que estaban cerrados");
+    await page.locator(`[data-compare-remove="${BERTO}"]`).click();
+    await p.until(() => page.locator("#map-history[data-comparing]").count().then((n) => !n));
+    await page.waitForFunction(() => !document.querySelector("#history-clock").hidden); await tick(page);
+    check(await page.locator("#history-near").isHidden() && await page.locator("#history-distance").isHidden(), "con uno solo siguen la distancia o los ratos");
+    check(!/desconocida|\d m( |$)/.test(await page.locator("#history-time").getAttribute("aria-valuetext")), "con uno solo el lector oye una distancia");
+    await p.close();
+  });
+
+  for (const width of [360, 390]) await part("C31 · " + width, async (check) => {
+    const p = await compare(open, { ...PHONE, width }), { page } = p;
+    await unfold(page); await tick(page);
+    const bad = await page.$$eval("#history-near summary, #history-near button", (all) => all.filter((n) => { const r = n.getBoundingClientRect(); return r.width < 39.5 || r.height < 39.5 || r.right > document.documentElement.clientWidth + 1; }).map((n) => n.textContent.trim().slice(0, 40)));
+    check(!bad.length, "no llega a 40 × 40 o se sale: " + bad);
+    const small = await page.$$eval("#history-near, #history-near *, #history-distance, #history-distance *", (all) => all.filter((n) => parseFloat(getComputedStyle(n).fontSize) < 12).length);
+    check(!small, "textos por debajo de 12 px: " + small);
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), "la página se sale a lo ancho");
+    await p.close();
+  });
+
+  const refresh = (page) => page.evaluate(() => document.querySelector("#refresh").click());
+  // Primera y última columna de la franja, en segundos del recorrido.
+  const band = (page) => page.evaluate(() => {
+    const c = document.querySelector("#history-ticks"), r = document.querySelector("#history-time"), d = c.width ? c.getContext("2d").getImageData(0, 0, c.width, c.height).data : [], cols = [];
+    for (let x = 0; x < c.width; x++) for (let y = 0; y < c.height; y++) { const i = (y * c.width + x) * 4; if (d[i + 3] > 60 && Math.abs(d[i] - 0x86) < 14 && Math.abs(d[i + 1] - 0xf5) < 14 && Math.abs(d[i + 2] - 0xb2) < 14) { cols.push(x); break; } }
+    const at = (x) => Number(r.min) + x / c.width * (r.max - r.min);
+    return cols.length ? [at(cols[0]), at(cols.at(-1))] : null;
+  });
+
+  for (const who of ["los dos", "uno"]) await part("C32 · " + who, async (check) => {
+    let down = false;
+    const falls = (steam) => { const good = answer(steam); return (r) => down ? DOWNED : good(r); };
+    const p = await compare(open, { answers: { [route(BERTO)]: falls(BERTO), ...(who === "los dos" && { [route(ANA)]: falls(ANA) }) } }), { page } = p;
+    await unfold(page);
+    await near(page).first().focus();
+    down = true;
+    await refresh(page);
+    await page.waitForSelector("#history-retry"); await tick(page); await tick(page);
+    check((await text(page, "#history-status")).includes("Se mantienen los datos anteriores"), "no dice que mantiene los datos");
+    check(await page.locator("#history-near").isVisible() && await near(page).count() === 1 && Boolean(await band(page)), "al fallar el refresco se pierden los ratos o la franja");
+    check(await focused(page, "#history-near button[data-near]"), "al fallar el refresco se pierde el foco");
+    down = false;
+    await page.locator("#history-retry").click();
+    check(await p.until(async () => await page.locator("#history-status").isHidden()) && await near(page).count() === 1, "al reintentar no queda como estaba");
+    await p.close();
+  });
+
+  await part("C33", async (check) => {
+    // Recorridos largos, que el panel trata por partes. Al llegar los datos nuevos, y antes de seguir, entra otro refresco.
+    let extra = 0;
+    const from = N - 100000, long = (x) => (d) => { d.sessions = [span(from, from + 90000)]; d.events = []; d.track = Array.from({ length: 2000 }, (_, i) => [from + i * 30, x(i), 5000]); };
+    const p = await compare(open, { since: from, init: () => {
+      const later = window.setTimeout;
+      window.setTimeout = (run, ms, ...rest) => {
+        if (window.cutAt && !ms && playerHistory?.players[1]?.data?.track?.at(-1)?.[1] === window.cutAt) { window.cutAt = 0; window.cuts = (window.cuts || 0) + 1; document.querySelector("#refresh").click(); }
+        return later(run, ms, ...rest);
+      };
+    }, answers: { [route(ANA)]: answer(ANA, long(() => 5000)), [route(BERTO)]: answer(BERTO, (d) => long((i) => i < 100 || (extra && i > 1900) ? 5050 : 7000)(d)) } }), { page } = p;
+    await unfold(page);
+    check(await near(page).count() === 1, "de partida hay un rato y salen " + await near(page).count());
+    extra = 1;
+    await page.evaluate(() => { window.cutAt = 5050; });
+    const asked = queries(p, BERTO).length;
+    await refresh(page);
+    check(await p.until(async () => queries(p, BERTO).length > asked && await page.evaluate(() => playerHistory.players[1].data.track.at(-1)[1] === 5050)), "no llegan los datos nuevos");
+    check(await p.until(async () => await near(page).count() === 2, 4000), "los ratos se quedan viejos: " + await near(page).count() + ", cortes: " + await page.evaluate(() => window.cuts || 0));
+    await tick(page);
+    check((await band(page))?.[1] > from + 1900 * 30, "la franja se queda vieja");
+    await p.close();
+  });
+
+  await part("C34", async (check) => {
+    const p = await compare(open, { answers: { [route(ANA)]: answer(ANA, (d) => { d.track = d.track.map(([t, x, z]) => [t, x + (t < N - 13000 && t > N - 30000 ? 300 : 0), z + (t < N - 13000 && t > N - 30000 ? 2000 : 0)]); }),
+      [route(BERTO)]: answer(BERTO, (d) => { d.track = d.track.filter(([t]) => t < N - 18000 || t > N - 18000); }) } }), { page } = p;
+    await seek(page, N - 17985);
+    check(await page.locator("#history-cursor-b").isVisible(), "ya no se adelanta el cursor");
+    check((await distance(page)).includes("Distancia desconocida"), "da una distancia con una posición de después: " + await distance(page));
+    await seek(page, N - 17960);
+    check(/\d m/.test(await distance(page)), "con la primera posición ya guardada no la da: " + await distance(page));
+    await p.close();
+  });
+
+  await part("C35", async (check) => {
+    const rect = (page, s) => page.locator(s).evaluate((n) => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: r.height }; });
+    const low = await compare(open, { width: 640, height: 360, touch: true }), stage = await rect(low.page, "#map-stage"), clock = await rect(low.page, "#history-clock"), nav = await rect(low.page, "#mobile-nav"), far = await rect(low.page, "#history-distance");
+    check(stage.top >= 0 && stage.h >= 110 && stage.bottom <= clock.top + 1 && clock.bottom <= nav.top + .5 && far.h > 0 && far.bottom <= clock.bottom, "a 640 × 360 no se ven a la vez: " + JSON.stringify({ stage, clock, nav, far }));
+    await low.shot("comparar-apaisado");
+    await low.close();
+    const slim = await compare(open, { width: 851, height: 900 });
+    await seek(slim.page, N - 15850);
+    const tools = await rect(slim.page, ".map-toolbar"), foot = await rect(slim.page, ".statusline");
+    check(tools.bottom <= foot.top + .5, "a 851 × 900 la barra del mapa queda tapada: " + JSON.stringify({ tools, foot }));
+    await slim.shot("comparar-851");
+    await slim.close();
+  });
+
+  await part("C36", async (check) => {
+    const p = await compare(open), { page } = p;
+    await unfold(page);
+    const note = plain(await text(page, "#history-near"));
+    check(note.includes("posiciones guardadas") && /muerte/i.test(note) && !note.includes("30 s"), "la nota promete de más: " + note);
+    const name = plain(await near(page).first().evaluate((n) => n.getAttribute("aria-label") || n.textContent)), hour = /(\d\d):(\d\d):(\d\d)/g;
+    check(/\d\d:\d\d:\d\d \D*\d+ min/.test(name) && !/\ds?M[ií]n/.test(name), "lo que oye el lector va pegado: " + name);
+    const [from, to] = [...name.matchAll(hour)].map(([, h, m, s]) => h * 3600 + m * 60 + Number(s)), took = name.match(/(\d+) min(?: (\d+) s)?/);
+    check(to - from === took[1] * 60 + Number(took[2] || 0), "la duración no cuadra con las horas: " + name);
+    await session(page, 3).click();
+    await settled(p, N - 60000);
+    await unfold(page);
+    const none = plain(await text(page, "#history-near summary"));
+    check(none.includes("Sin datos") && !/\bratos?\b/.test(none), "sin posiciones a la vez cuenta ratos: " + none);
+    check(await page.locator("#history-near > :not(summary)").evaluateAll((all) => all.some((n) => n.checkVisibility() && n.textContent.includes("No hay posiciones de los dos a la vez."))), "al abrirlo no se lee por qué");
+    await p.close();
+    for (const [away, want, close] of [[999.6, /1,0 km/, false], [100.3, /101 m/, false], [99.7, /100 m/, true]]) {
+      const still = (x) => (d) => { d.track = [[N - 20000, x, 5000], [N - 14000, x, 5000]].flatMap(([t, a, z], i, all) => i ? [[t, a, z]] : Array.from({ length: 200 }, (_, k) => [t + k * 30, a, z])); d.events = []; d.sessions = [span(N - 20000, N - 14000)]; };
+      const q = await compare(open, { answers: { [route(ANA)]: answer(ANA, still(5000)), [route(BERTO)]: answer(BERTO, still(5000 + away)) } });
+      await seek(q.page, N - 17000);
+      check(want.test(await distance(q.page)) && await q.page.locator("#history-distance").evaluate((n) => n.hasAttribute("data-near")) === close, `${away} m se lee «${await distance(q.page)}»`);
+      await q.close();
+    }
+  });
+
+  await part("C36 · páginas", async (check) => {
+    const from = N - 100000, times = Array.from({ length: 3000 }, (_, i) => from + i * 30), still = (x) => (d) => { d.sessions = [span(from, from + 90000)]; d.events = []; d.track = times.map((t, i) => [t, x(i), 5000]); };
+    const p = await compare(open, { since: from, answers: { [route(ANA)]: answer(ANA, still(() => 5000)), [route(BERTO)]: answer(BERTO, still((i) => i % 20 < 10 ? 5050 : 5900)) } }), { page } = p;
+    await unfold(page);
+    check(plain(await text(page, "#history-near")).includes("1 a 100 de 150"), "no dice qué ratos se ven");
+    await page.locator("#history-near button:not([data-near])").last().click(); await tick(page);
+    check(plain(await text(page, "#history-near")).includes("101 a 150 de 150"), "en la segunda página tampoco");
+    await p.close();
+  });
+
+  for (const theme of ["light", "dark"]) await part("C37 · " + theme, async (check) => {
+    const p = await compare(open, { answers: { [route(ANA)]: answer(ANA, (d) => { d.events.push(ev(N - 16060, "unconscious", "quedó inconsciente", [6313, 5000], { category: "interaction" })); d.events.sort((a, b) => a.t - b.t); }) } }), { page } = p;
+    await page.evaluate((t) => document.querySelector(`.theme-switch [value="${t}"]`).click(), theme);
+    // El tramo se acerca para que la franja tenga sitio a los lados de la marca.
+    await tick(page); await tick(page);
+    const seen = await page.evaluate(([t, inks]) => {
+      const c = document.querySelector("#history-ticks"), r = document.querySelector("#history-time"), lum = (v) => { const [a, b, d] = v.map((x) => (x /= 255) <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * a + .7152 * b + .0722 * d; };
+      const back = getComputedStyle(c).backgroundColor.match(/[\d.]+/g).map(Number), ratio = (hex) => { const x = lum([1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16))), y = lum(back.slice(0, 3)); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+      const row = c.getContext("2d").getImageData(0, 1, c.width, 1).data, at = Math.round((t - r.min) / (r.max - r.min) * c.width), k = devicePixelRatio, px = (x) => [...row.slice(x * 4, x * 4 + 3)];
+      const close = (v, w) => v.every((n, i) => Math.abs(n - w[i]) < 16), found = [];
+      for (let x = Math.max(0, at - 5 * k); x <= at + 5 * k; x++) found.push(close(px(x), [0x6a, 0xe7, 0xff]) ? "A" : close(px(x), [7, 20, 33]) ? "o" : close(px(x), [0x86, 0xf5, 0xb2]) ? "f" : ".");
+      return { opaque: back[3] === undefined || back[3] === 1, ratios: inks.map(ratio), marks: found.join("") };
+    }, [N - 16060, ["#86f5b2", "#6ae7ff", "#ffcb6b"]]);
+    check(seen.opaque && seen.ratios.every((n) => n >= 3), "no contrasta con el fondo: " + JSON.stringify(seen.ratios));
+    check(/oA+o/.test(seen.marks), "la marca sobre la franja no lleva borde: " + seen.marks);
+    await p.shot("comparar-franja-" + theme);
+    await p.close();
   });
 
   await part("Panel local", async (check) => {

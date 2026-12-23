@@ -1033,10 +1033,27 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 #map-history[data-comparing] .history-links .row-link { min-height: 40px; min-width: 40px; }
 #history-status { padding: 12px 14px; background: var(--inset); color: var(--muted); }
 #history-status .button { margin: 4px; }
-#history-sessions, #history-events {
+#history-sessions, #history-events, #history-near-list {
   overflow-y: auto; scrollbar-color: var(--edge) var(--inset); scrollbar-width: thin; font-size: 12px;
 }
 #history-sessions { max-height: clamp(150px, 28vh, 360px); }
+#history-near { flex: none; border-top: 1px solid var(--line); }
+#history-near summary { min-height: 42px; padding: 10px 14px; font-weight: 600; line-height: 22px; }
+#history-near summary:focus-visible { outline-offset: -3px; }
+#history-near summary .count { float: right; font-size: 12px; }
+#history-near:has([data-near]) .count { background: var(--green-bg); color: var(--green); }
+#history-near-note { margin: 0; padding-block: 4px; background: var(--inset); }
+#history-near-list { max-height: clamp(64px, 13vh, 180px); }
+#history-near-list button { min-height: 40px; }
+#history-near-list .button { margin: 5px 12px; }
+#history-near-list [data-near] {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 1px 8px; width: 100%;
+  padding: 7px 14px; border-bottom: 1px solid var(--soft-line); text-align: left;
+}
+#history-near-list [data-near] > span:first-child { font: 600 12px/1.5 var(--mono); }
+#history-near-list strong { grid-area: 1 / 2 / 3; color: var(--green); white-space: nowrap; font-size: 13px; }
+#history-near summary:hover, #history-near-list [data-near]:hover { background: var(--raised); }
+#history-near-list [aria-current] { background: var(--green-bg); box-shadow: inset 3px 0 var(--green); }
 #history-sessions button, .history-event {
   display: block; width: 100%; text-align: left; padding: 9px 14px; border-radius: 0; border-bottom: 1px solid var(--soft-line);
 }
@@ -1062,9 +1079,27 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 #history-prev .icon { transform: rotate(180deg); }
 .history-readout .icon-button:disabled { opacity: .45; }
 #history-position { color: var(--muted); text-align: right; }
+#history-distance {
+  justify-self: center; padding: 2px 8px; border-radius: var(--small-radius);
+  font: 600 13px/18px var(--sans); font-variant-numeric: tabular-nums; text-align: center;
+}
+#history-distance[data-near] { color: var(--green); background: var(--green-bg); }
+@media (min-width: 1151px) {
+  .history-readout:has(#history-distance:not([hidden])) { grid-template-columns: auto auto minmax(150px, 1fr) minmax(0, 2.4fr) auto; }
+}
+@media (min-width: 851px) and (max-width: 1150px) {
+  .in-history .map-layout:has(#map-history[data-comparing]) #map-stage { height: clamp(340px, 100dvh - 440px, 900px); }
+  .history-readout:has(#history-distance:not([hidden])) { grid-template-columns: auto minmax(0, 1fr) auto; text-align: center; }
+  #history-distance { grid-area: 3 / 2; }
+  #history-distance:not([hidden]) + #history-position { grid-area: 2 / 2; text-align: center; }
+}
+@media (min-width: 851px) and (max-width: 1000px) {
+  /* La barra del mapa y las coordenadas de la última posición pueden ocupar otra línea. */
+  .in-history .map-layout:has(#map-history[data-comparing]) #map-stage { height: clamp(340px, 100dvh - 500px, 900px); }
+}
 .history-slider { position: relative; }
 #history-time { display: block; width: 100%; height: 44px; margin: 0; padding: 0; accent-color: var(--blue); cursor: ew-resize; }
-#history-ticks { position: absolute; left: 8px; top: 5px; width: calc(100% - 16px); height: 10px; pointer-events: none; }
+#history-ticks { position: absolute; left: 8px; top: 5px; width: calc(100% - 16px); height: 10px; background-color: #071421; pointer-events: none; }
 #history-selection { padding: 0 0 10px; color: var(--blue); overflow-wrap: anywhere; }
 #history-selection span { max-height: 4.35em; overflow-y: auto; }
 #history-copy { margin-left: auto; flex: none; }
@@ -1091,6 +1126,7 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
   #history-sessions [data-session=all] { flex-direction: column; justify-content: center; min-width: 66px; gap: 2px; }
   #history-sessions [data-session=all] .icon { display: none; }
   #history-events { flex: none; max-height: 60dvh; }
+  #history-near-list { max-height: 35dvh; }
   #history-filters { padding-block: 3px; }
   #history-filter { min-height: 40px; }
   #history-key { padding-block: 6px; }
@@ -1098,6 +1134,7 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
   .history-readout { grid-template-columns: 40px 1fr 40px; gap: 0 4px; text-align: center; }
   #history-prev { grid-area: 1 / 1 / 3; }
   #history-next { grid-area: 1 / 3 / 3; }
+  #history-distance { grid-area: 3 / 2; }
   #history-position { text-align: center; white-space: pre-line; }
 }
 @media (max-width: 850px) and (min-height: 501px) {
@@ -1109,7 +1146,7 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
   #history-status:has(#history-retry) div { max-height: 100%; overflow-y: auto; }
   #history-status #history-retry { flex: none; min-height: 40px; margin: 0; }
   .in-history .map-layout:has(#map-history[data-comparing]) #map-stage {
-    height: min(60dvh, max(110px, 100dvh - var(--bar) - var(--foot) - 244px - var(--failure-height, 0px)));
+    height: min(60dvh, max(110px, 100dvh - var(--bar) - var(--foot) - 280px - var(--failure-height, 0px)));
   }
 }
 @media (max-width: 850px) and (max-height: 720px) {
@@ -1117,7 +1154,11 @@ body:has(#detail.compact-player[open]) { overflow: auto; }
 }
 @media (min-width: 560px) and (max-width: 850px) and (max-height: 500px) {
   .in-history #map-stage { height: max(110px, 100dvh - var(--bar) - var(--foot) - 120px); }
+  .in-history .map-layout:has(#map-history[data-comparing]) #map-stage { height: max(110px, 100dvh - var(--bar) - var(--foot) - 154px); }
   #history-clock { display: grid; grid-template-columns: 300px 1fr; gap: 0 12px; align-items: center; padding-block: 3px; }
+  #history-clock:has(#history-distance:not([hidden])) { grid-template-columns: 40px 1.3fr 40px 1fr; column-gap: 4px; }
+  .history-readout:has(#history-distance:not([hidden])) { display: contents; }
+  #history-distance { grid-area: 1 / 4; }
   #history-selection { grid-column: 1 / -1; }
 }
 

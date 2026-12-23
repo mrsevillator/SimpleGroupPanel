@@ -340,6 +340,7 @@
             <div class="history-readout">
               <button type="button" class="icon-button" id="history-prev" aria-label="Evento anterior" title="Evento anterior" disabled><span data-icon="arrow"></span></button>
               <output id="history-moment" for="history-time"></output>
+              <span id="history-distance" hidden></span>
               <span id="history-position"></span>
               <button type="button" class="icon-button" id="history-next" aria-label="Evento siguiente" title="Evento siguiente" disabled><span data-icon="arrow"></span></button>
             </div>
@@ -385,6 +386,11 @@
           </div>
           <div id="history-status" role="status" hidden></div>
           <div id="history-sessions" role="group" aria-label="Sesiones"></div>
+          <details id="history-near" hidden>
+            <summary></summary>
+            <p class="card-note" id="history-near-note"></p>
+            <div id="history-near-list"></div>
+          </details>
           <div id="history-filters" hidden>
             <h3>Eventos <span id="history-count" class="count"></span></h3>
             <select id="history-filter" aria-label="Filtrar eventos">

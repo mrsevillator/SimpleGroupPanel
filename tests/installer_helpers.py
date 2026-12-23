@@ -103,15 +103,9 @@ def powershell(command: str, **env: str) -> str:
 
 
 def shared_functions(script: str) -> str:
-    """Las funciones para actualizar, que los dos instaladores llevan iguales: para probarlas sueltas."""
+    """Las funciones comunes, que los dos instaladores llevan iguales: para probarlas sueltas."""
     text = (DEPLOY / script).read_text(encoding="utf-8-sig")
     return text.split("# --- Actualizar sin reescribir panel.toml")[1].split("# --- Fin de las funciones comunes ---")[0]
-
-
-def program_functions() -> str:
-    """Las que miran y cierran la carpeta del programa: solo las lleva el instalador del panel."""
-    text = (DEPLOY / "install-windows.ps1").read_text(encoding="utf-8-sig")
-    return text.split("# --- Que solo los administradores puedan cambiar el programa ---")[1].split("# --- Fin de los permisos del programa ---")[0]
 
 
 def permissions(path: Path) -> str:
@@ -139,7 +133,10 @@ def set_access(access: dict[Path, str]) -> None:
 
 
 def accounts(path: Path) -> set[str]:
-    """Quién tiene algún permiso: `SY` es SYSTEM; `BA`, Administradores; `BU`, Usuarios."""
+    """Quién tiene algún permiso: `SY` es SYSTEM; `BA`, Administradores; `BU`, Usuarios.
+
+    `LA` es el Administrador de la máquina, que en el CI es quien pasa las pruebas: ahí no sale su SID.
+    """
     return set(re.findall(r"\(A;[^)]*;;;([^)]+)\)", permissions(path)))
 
 

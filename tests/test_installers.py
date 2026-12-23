@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from .installer_helpers import accounts, permissions, powershell, run_installer, shared_functions, unzipped_release
+from .installer_helpers import accounts, permissions, powershell, run_installer, set_access, shared_functions, unzipped_release
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -119,17 +119,19 @@ def test_private_means_only_system_and_administrators(tmp_path: Path, shell: str
 
 @needs_windows
 def test_the_guide_leaves_the_token_of_a_manual_agent_private(tmp_path: Path):
-    """Los comandos de la guía, tal cual, en una carpeta en la que puede leer el grupo Usuarios."""
-    commands = re.findall(r"^icacls C:\\SGPanel-Agent\\agent\.token .*$", _text(INSTALAR_MD), re.MULTILINE)
-    powershell("icacls $env:TARGET /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null", TARGET=str(tmp_path))
-    token = tmp_path / "agent.token"
+    """Los comandos de la guía, tal cual: con la carpeta cerrada antes, un token creado después nace privado."""
+    blocks = re.findall("```powershell\n(.*?)```", _text(INSTALAR_MD), re.DOTALL)
+    (commands,) = [block for block in blocks if block.startswith(r"New-Item -ItemType Directory C:\SGPanel-Agent |")]
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    set_access({tmp_path: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;{me})"})
+    folder = tmp_path / "SGPanel-Agent"
+
+    powershell(commands.replace(r"C:\SGPanel-Agent", str(folder)))
+
+    token = folder / "agent.token"
     token.write_text("un-token", encoding="ascii")
-    assert commands and "BU" in accounts(token)
-
-    for command in commands:
-        powershell(command.replace("C:\\SGPanel-Agent\\agent.token", f"'{token}'"))
-
-    assert {"SY", "BA"} <= accounts(token) and "BU" not in accounts(token)
+    assert (folder / "data").is_dir()
+    assert accounts(token) - {me, "LA"} == {"SY", "BA"}
 
 
 # -- Comprobación final sin curl.exe ----------------------------------------
@@ -202,10 +204,14 @@ def test_install_agent_writes_world_size_from_the_known_maps_table():
 def test_install_agent_stops_the_process_by_exact_executable_path():
     """El prefijo de ruta mataba también C:\\SGPanel-Agent2 desde C:\\SGPanel-Agent."""
     script = _text(INSTALL_AGENT)
-
-    assert "StartsWith" not in script
-    assert "GetFullPath" in script
-    assert "[string]::Equals" in script
+    # Solo las que buscan y paran procesos: `Test-SharedFolder` usa el prefijo para otra cosa.
+    functions = "\n".join(
+        re.findall(r"function (?:Get-ProgramProcess|Stop-Program)\b.*?^\}", script, re.MULTILINE | re.DOTALL)
+    )
+    assert functions, "no están las funciones de procesos"
+    assert "StartsWith" not in functions
+    assert "GetFullPath" in functions
+    assert "[string]::Equals" in functions
 
 
 # -- New-PanelServiceAccount.ps1 --------------------------------------------

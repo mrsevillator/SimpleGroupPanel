@@ -51,17 +51,37 @@ falta para entrar (sigue sirviendo para generar la imagen del mapa).
    (el nombre completo será `panel.example.duckdns.org`). Anota el **token**.
 2. La IP pública del servidor debe ser alcanzable. Si el operador te cambia la IP,
    el actualizador la vuelve a publicar; eso no arregla los puertos, solo el DNS.
-3. Programa el actualizador cada 5 minutos (sin IP fija en la URL: DuckDNS toma la
-   IP de origen). En PowerShell de administrador:
+3. Crea `C:\Caddy` y ciérrala **antes** de poner nada dentro. Windows deja a cualquier
+   usuario cambiar lo que cuelga de `C:\`, y lo de esta carpeta lo ejecuta SYSTEM. Con
+   estas órdenes solo entran los administradores y SYSTEM, que es quien arranca Caddy y
+   escribe en `logs`. Desde aquí, todo lo de esta carpeta se hace en una PowerShell de
+   administrador:
 
 ```powershell
-New-Item -ItemType Directory -Force C:\Caddy | Out-Null
+New-Item -ItemType Directory C:\Caddy | Out-Null
+icacls "C:\Caddy" /inheritance:d
+icacls "C:\Caddy" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+Get-ChildItem C:\Caddy -Force    # no tiene que salir nada
+New-Item -ItemType Directory C:\Caddy\logs | Out-Null
+```
+
+Si la primera dice que la carpeta ya existe, no la aproveches: quien la creó podría
+seguir cambiando lo que haya dentro. Si es la de un Caddy que ya funciona, haz lo que
+dice «Si ya tenías Caddy instalado», al final del apartado 3. Si no, cámbiale el nombre
+con `Rename-Item C:\Caddy Caddy-antes` y empieza otra vez, igual que si `Get-ChildItem`
+enseña algo. Las dos `icacls` van por separado: juntas, `icacls` dice que ha ido bien y
+no quita nada.
+
+4. Programa el actualizador cada 5 minutos (sin IP fija en la URL: DuckDNS toma la
+   IP de origen):
+
+```powershell
 schtasks.exe /Create /F /TN DuckDNS /SC MINUTE /MO 5 /RU SYSTEM /TR 'curl.exe -fsS "https://www.duckdns.org/update?domains=panel.example&token=TU_TOKEN&ip=" -o C:\Caddy\duckdns-last.txt'
 Start-ScheduledTask -TaskName DuckDNS
 Get-Content C:\Caddy\duckdns-last.txt    # debe decir OK
 ```
 
-4. Comprueba desde fuera que el nombre resuelve a la IP del servidor:
+5. Comprueba desde fuera que el nombre resuelve a la IP del servidor:
 
 ```powershell
 Resolve-DnsName panel.example.duckdns.org
@@ -98,8 +118,10 @@ Windows la descarga es un **`.exe` ya compilado**, no un zip: no hay que
 descomprimir nada (un `Expand-Archive` sobre el `.exe` falla con «no es un
 archivo comprimido»).
 
+La carpeta `C:\Caddy` es la del apartado 1, ya cerrada. Si te saltaste ese paso, créala y
+ciérrala antes de descargar nada.
+
 ```powershell
-New-Item -ItemType Directory -Force C:\Caddy, C:\Caddy\logs | Out-Null
 # Devuelve directamente el binario: -o C:\Caddy\caddy.exe
 curl.exe -L -o C:\Caddy\caddy.exe "https://caddyserver.com/api/download?os=windows&arch=amd64"
 C:\Caddy\caddy.exe version
@@ -160,9 +182,47 @@ C:\Caddy\caddy.exe reload --config C:\Caddy\Caddyfile --adapter caddyfile
 ```
 
 El log de acceso está en `C:\Caddy\logs\access.log` (lo crea Caddy; la carpeta
-tiene que existir, la crea el primer comando de este paso). Las peticiones a
+tiene que existir, la crea el apartado 1). Las peticiones a
 `/auth/steam/return` y `/auth/emergency` **no** aparecen: es intencionado (ver
 arriba).
+
+### Si ya tenías Caddy instalado
+
+Hasta ahora cualquier usuario del equipo podía cambiar lo que hay en `C:\Caddy`, y
+cerrarla no deshace lo que alguien haya hecho antes. Prepara otra carpeta al lado, sin
+parar el servicio:
+
+```powershell
+New-Item -ItemType Directory C:\Caddy-nueva | Out-Null
+icacls "C:\Caddy-nueva" /inheritance:d
+icacls "C:\Caddy-nueva" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+Get-ChildItem C:\Caddy-nueva -Force    # no tiene que salir nada
+New-Item -ItemType Directory C:\Caddy-nueva\logs | Out-Null
+curl.exe -fL -o C:\Caddy-nueva\caddy.exe "https://caddyserver.com/api/download?os=windows&arch=amd64"
+Copy-Item C:\Caddy\Caddyfile C:\Caddy-nueva\Caddyfile
+notepad C:\Caddy-nueva\Caddyfile       # comprueba que es el tuyo
+C:\Caddy-nueva\caddy.exe validate --config C:\Caddy-nueva\Caddyfile --adapter caddyfile
+```
+
+Si la primera dice que la carpeta ya existe, o la cuarta enseña algo, borra
+`C:\Caddy-nueva` y empieza otra vez. Si la última dice `Valid configuration`, cambia una
+por otra. Mientras tanto, el panel no se ve desde fuera:
+
+```powershell
+net stop caddy
+Rename-Item C:\Caddy Caddy-antes
+Rename-Item C:\Caddy-nueva Caddy
+```
+
+Si alguna da error, algo tiene abierta la carpeta: ciérralo y repítela. Arranca Caddy
+solo cuando las dos carpetas hayan cambiado de nombre:
+
+```powershell
+net start caddy
+```
+
+Si en la de antes tenías algo más tuyo, míralo y cópialo también. Cuando el panel se vea
+bien, borra `C:\Caddy-antes`.
 
 ### Plazos y peticiones simultáneas (revisión de Sol, hallazgos 14 y R2 P0/P2)
 
@@ -338,15 +398,19 @@ script, en una PowerShell de administrador y en este orden:
 
 ```powershell
 icacls "C:\SGPanel\data" /grant "svc-sgpanel:(OI)(CI)M"
+takeown /F "C:\SGPanel" /A
+icacls "C:\SGPanel" /reset
 icacls "C:\SGPanel" /inheritance:d
 icacls "C:\SGPanel" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 ```
 
 La primera hace falta si `data` se creó después de ejecutar el script: sin ella,
-el panel dejaría de poder escribir ahí. Si aún no existe, créala antes. La segunda
-deja de heredar los permisos de `C:\`. La tercera se los quita a los demás
-usuarios, que solo podrán leer. No hace falta parar el panel. No juntes las dos
-últimas en una: `icacls` diría que ha ido bien y no quitaría nada.
+el panel dejaría de poder escribir ahí. Si aún no existe, créala antes. Las dos
+siguientes le quitan el control a quien creó la carpeta, y la cuarta deja de heredar
+los permisos de `C:\`. La última se los quita a los demás usuarios, que solo podrán leer.
+No hace falta parar el panel. No juntes las dos últimas en una: `icacls` diría que ha
+ido bien y no quitaría nada. Cuando actualices, el instalador avisa si dentro queda algo
+de otra cuenta.
 
 ## 6. Arrancar el panel como servicio
 

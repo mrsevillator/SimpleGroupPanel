@@ -17,6 +17,9 @@
     reejecutar con el mismo -ServerId lo actualiza donde está, sin duplicarlo.
   - Si la carpeta de destino ya tiene un agente de OTRO servidor, el script se niega y
     dice qué parámetros cambiar (-InstallDir, -TaskName, -Port y -AgentId).
+  - Al instalar cierra la carpeta antes de copiar nada: solo Administradores y SYSTEM pueden abrirla, y se para si no
+    puede o si dentro hay algo de otra cuenta o un enlace. Al actualizar no cambia permisos: si está abierta, avisa y
+    da las órdenes.
   - El token se genera aquí y no se imprime nunca; al final se imprime el bloque
     [[servers]] + [[agents]] (con el sha256 del token) para pegar en el panel.toml del central.
   - Si el agente ya está instalado, lo ACTUALIZA: cambia el binario y deja panel.toml como
@@ -283,16 +286,176 @@ function Show-UnusedParameters($passed, [string[]]$names, [bool]$canRewrite) {
     }
 }
 
+# La cuenta que arranca el programa, si no es SYSTEM: puede estar usando los permisos que se quitan a los demás.
+function Get-TaskAccount($task) {
+    $account = $task.Principal.UserId
+    if (-not $account) { $account = "<la cuenta que lo arranca>" }
+    if ($account -ne "SYSTEM") { return $account }
+}
+
 # Avisa si los demás usuarios del equipo tienen permiso propio (no heredado) para abrir esto: así lo dejaban
 # los instaladores de antes en Windows Server 2025. Actualizar no cambia permisos: dice cómo quitarlo.
-function Show-OpenToUsers([string[]]$paths) {
+function Show-OpenToUsers([string[]]$paths, $task) {
+    $account = Get-TaskAccount $task
     foreach ($path in $paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
         try { $sddl = Get-ExactAcl $path } catch { continue }  # si no se dejan ni leer, no están abiertos a todos
         if ($sddl -notmatch '\(A;(OI|CI|NP|IO)*;[^;]*;;;(BU|AU)\)') { continue }
-        $target = if (Test-Path -LiteralPath $path -PathType Container) { $path } else { "$path*" }  # con sus copias
+        $target, $rights = if (Test-Path -LiteralPath $path -PathType Container) { $path, "(OI)(CI)M" } else { "$path*", "R" }  # con sus copias
+        $keep = if ($account) { " /grant `"${account}:$rights`"" }
         Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. Para quitárselo, en una consola de administrador:"
-        Write-Host "  icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`""
+        Write-Host "  icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`"$keep"
     }
+}
+
+# --- Que solo los administradores puedan cambiar el programa ---
+
+# Los dueños que valen: SYSTEM, los administradores y quien instala, que es uno de ellos.
+function Get-AdminSid { "S-1-5-18", "S-1-5-32-544", [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+
+function Test-ForeignOwner([string]$path) {
+    return (New-Object Security.AccessControl.FileSecurity $path, "Owner").GetOwner([Security.Principal.SecurityIdentifier]).Value -notin (Get-AdminSid)
+}
+
+# Lo que hay en la carpeta del programa y es de otra cuenta, que siempre podrá cambiarlo, o es un enlace, que lleva a algo
+# de fuera. No se miran los datos de un panel que ya estaba ($dataDir): ahí escribe la cuenta que lo arranca, y no hay nada
+# que ejecutar. Con $close, cada cosa se cierra antes de mirar lo que tiene dentro: después ya nadie puede añadir nada.
+function Get-ForeignItem([string]$dir, [string]$dataDir, [scriptblock]$close) {
+    $items = @(Get-Item -LiteralPath $dir -Force)
+    while ($items) {
+        $foreign = @($items | Where-Object {
+            ($_.LinkType -and $_.LinkType -ne "HardLink") -or (Test-ForeignOwner $_.FullName)
+        } | ForEach-Object { $_.FullName })
+        $foreign
+        if ($close) {
+            if ($foreign) { return }
+            $items | ForEach-Object $close
+        }
+        $items = @($items | Where-Object { $_.PSIsContainer -and -not $_.LinkType } | Get-ChildItem -Force |
+            Where-Object { $_.FullName -ne $dataDir -or $_.LinkType })
+    }
+}
+
+# Sin `takeown /R`: seguiría los enlaces y cambiaría el dueño de lo que hay al otro lado.
+function Format-ForeignItem([string[]]$paths, [string]$what) {
+    return "Esto es de otra cuenta, o es un enlace, y el $what podría acabar ejecutándolo: $($paths -join ', '). Borra los enlaces y lo que no conozcas. Lo que sea de otro administrador, ponlo a nombre de todos ellos, de uno en uno, con «takeown /F `"<ruta>`" /A»."
+}
+
+# Las cuentas a las que sus permisos dejan cambiar algo: escribir, crear o borrar, y cambiar permisos o dueño. Con -own
+# no cuentan los heredados; con -read cuentan también los que solo pueden leer.
+function Get-Writer([string]$path, [switch]$own, [switch]$read) {
+    $acl = (New-Object Security.AccessControl.RawSecurityDescriptor (Get-ExactAcl $path)).DiscretionaryAcl
+    if ($null -eq $acl) { return "S-1-1-0" }  # sin lista de permisos, todos pueden todo
+    $mask = if ($read) { 0xD00D0047 } else { 0x500D0046 }
+    $acl | Where-Object { $_.AceType -like "AccessAllowed*" -and ($_.AccessMask -band $mask) -and -not ($own -and $_.IsInherited) } |
+        ForEach-Object { $_.SecurityIdentifier.Value }
+}
+
+# Las cuentas sueltas que pueden cambiar una carpeta o, con -read, también las que solo la leen. No lo es lo que pone Windows
+# para el dueño (S-1-3-…), las aplicaciones de la Tienda (S-1-15-…) y TrustedInstaller. Ni una cuenta que ya no existe: nadie
+# puede entrar con ella, e icacls, si se le nombra una, no hace nada con las demás.
+function Get-NamedAccount([string]$path, [switch]$read) {
+    $known = @(Get-AdminSid) + "S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    Get-Writer $path -read:$read | Where-Object { $_ -notin $known -and $_ -notmatch '^S-1-(3|15)-' } | Select-Object -Unique | Where-Object {
+        try { (New-Object Security.Principal.SecurityIdentifier $_).Translate([Security.Principal.NTAccount]) } catch {}
+    }
+}
+
+# Al dueño Windows siempre le deja cambiar los permisos: que sean los administradores, y no quien lo creó.
+function Set-AdminOwner([string]$path) {
+    takeown.exe /F $path /A | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "takeown no ha podido con $path." }
+}
+
+# La carpeta se cierra con todo lo que tenga dentro. Un disco entero, no; ni donde esté el servidor DayZ ($dayz), que no
+# podría guardar la partida.
+function Test-SharedFolder([string]$dir, [string[]]$dayz) {
+    $inside = $dir.TrimEnd('\') + '\'
+    return -not (Split-Path -Parent $dir) -or [bool]($dayz | Where-Object { "$_\".StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+# Lo que cuelga de C:\ lo puede cambiar cualquier usuario, y la tarea arranca este programa como SYSTEM. La carpeta
+# del panel queda como «Archivos de programa»: escriben SYSTEM (SY) y Administradores (BA), y Usuarios (BU) solo lee.
+# La del agente es privada entera, porque dentro están su token y la clave de RCon. Lo de dentro lo hereda, menos
+# panel.toml y data del panel, que son privados.
+function Protect-ProgramFolder([string]$dir, [string]$dataDir, [string[]]$dayz, [switch]$agent) {
+    $what, $can = if ($agent) { "agente", "abrir" } else { "panel", "cambiar" }
+    if (Test-SharedFolder $dir $dayz) {
+        Stop-Install "En la carpeta del $what solo pueden escribir los administradores, y en $dir hay más cosas. Elige con -InstallDir una solo para el $what. No he tocado nada."
+    }
+    $dir = $dir.TrimEnd('\')  # con espacios y la barra al final, takeown no la entiende
+    $private = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    Write-Step "Solo los administradores podrán $can lo que hay en $dir"
+    try {
+        $foreign = @(Get-ForeignItem $dir $dataDir)
+        if (-not $foreign) {
+            Set-AdminOwner $dir
+            Set-ExactAcl $dir $(if ($agent) { $private } else { "$private(A;OICI;0x1200a9;;;BU)" })
+            # Otra vez, porque hasta aquí cualquiera podía añadir algo, y cerrando también lo de dentro.
+            $foreign = @(Get-ForeignItem $dir $dataDir {
+                Set-AdminOwner $_.FullName
+                if (Get-Writer $_.FullName -read:$agent | Where-Object { $_ -notin "S-1-5-18", "S-1-5-32-544" }) {
+                    # Quedan los de la carpeta. En la del panel, que se puede leer, lo que no podía leer cualquiera sigue
+                    # siendo privado: puede tener claves.
+                    $acl = Get-ExactAcl $_.FullName
+                    $public = $acl -match '^$|;(BU|AU|WD)\)' -and $acl -notmatch '\(X?D;'
+                    Set-ExactAcl $_.FullName $(if ($agent -or $public) { "D:" } else { $private })
+                }
+            })
+        }
+    } catch {
+        Stop-Install "No he podido cambiar los permisos de ${dir}: $($_.Exception.Message.Trim()) SYSTEM arrancaría un programa que puede cambiar cualquiera, así que no sigo. No he copiado ni parado nada."
+    }
+    if ($foreign) { Stop-Install "$(Format-ForeignItem $foreign $what) O elige otra carpeta con -InstallDir. No he copiado ni parado nada." }
+}
+
+# Avisa si alguien que no es administrador puede cambiar el programa (o, en el agente, leer lo que lleva claves): así
+# quedaba con los instaladores de antes. Actualizar no cambia permisos: dice cómo hacerlo.
+function Show-OpenFolder([string]$dir, [string]$exe, [string]$dataDir, $task, [string[]]$dayz, [switch]$agent) {
+    $users = "S-1-5-32-545", "S-1-5-11", "S-1-1-0"  # Usuarios, Usuarios autentificados y Todos
+    $what = if ($agent) { "agente" } else { "panel" }
+    $shared = Test-SharedFolder $dir $dayz
+    try {
+        $open = Get-Writer $dir -read:$agent | Where-Object { $_ -in $users }
+        $writes = Get-Writer $dir | Where-Object { $_ -in $users }
+        # El programa nuevo se queda con los permisos del de antes, y la carpeta puede haberla cerrado para sí quien la creó.
+        $openExe = if (Test-Path -LiteralPath $exe) { Get-Writer $exe -own | Where-Object { $_ -notin (Get-AdminSid) } }
+        $taken = (Test-ForeignOwner $dir) -or (Get-NamedAccount $dir)
+        # Las que pueden con la carpeta de encima: con /reset lo heredarían también en esta.
+        $above = Split-Path -Parent $dir
+        $named = @(if ($above) { Get-NamedAccount $above -read })
+        $foreign = if (-not $shared) { Get-ForeignItem $dir $dataDir }
+    } catch {
+        Write-Warn "No he podido comprobar quién puede cambiar el programa que hay en ${dir}: $($_.Exception.Message.Trim())"
+        return
+    }
+    $who = if ($open) { "Cualquier usuario" } else { "Otra cuenta" }
+    $can = if ($open -and -not $writes) { "leer lo que hay en $dir, que lleva claves" } else { "cambiar el programa que hay en $dir" }
+    $warning = "$who de este equipo puede $can."
+    if ($shared) {
+        if ($open -or $taken -or $openExe) { Write-Warn "$warning No cierres esa carpeta: ahí hay más cosas, como el servidor DayZ, que no podría guardar la partida. Pon el $what en una solo para él." }
+        return
+    }
+    $dir = $dir.TrimEnd('\')
+    $orders = @(
+        if ($open -or $taken) {
+            $account = Get-TaskAccount $task
+            if ($account) { "icacls `"$dataDir`" /grant `"${account}:(OI)(CI)M`"" }
+            # Si la carpeta la creó otra cuenta, tiene un permiso con su nombre: lo quita /reset, cuando ya no es la dueña.
+            "takeown /F `"$dir`" /A"
+            "icacls `"$dir`" /reset"
+            "icacls `"$dir`" /inheritance:d"
+            $reader = if ($agent) { $account } else { "*S-1-5-32-545" }
+            $read = if ($reader) { " `"${reader}:(OI)(CI)RX`"" }
+            $remove = @("S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-3-0") + $named | ForEach-Object { "`"*$_`"" }
+            "icacls `"$dir`" /remove:g $remove /grant `"*S-1-5-18:(OI)(CI)F`" `"*S-1-5-32-544:(OI)(CI)F`"$read"
+        }
+        if ($openExe) { "icacls `"$exe`" /reset" }
+    )
+    if ($orders) {
+        Write-Warn "$warning Para que solo puedan los administradores, en una consola de administrador y en este orden:"
+        $orders | ForEach-Object { Write-Host "  $_" }
+    }
+    if ($foreign) { Write-Warn (Format-ForeignItem $foreign $what) }
 }
 
 # --- Fin de las funciones comunes ---
@@ -462,16 +625,20 @@ if ($existing -and -not $NoTask) {
 }
 $NewTask = -not $NoTask -and -not ($Keep -and $Task)
 
+$DayZ = @($DayZDir, $ProfileDir) + $Config.dayz  # lo que dice panel.toml, si ya existe
+if ($NewTask) {
+    # Antes de copiar, para que lo nuevo nazca cerrado.
+    Protect-ProgramFolder $InstallDir $Config.data_dir $DayZ -agent
+}
 if ($existing) {
-    # Si la tarea se registra más abajo, la carpeta se hace privada antes de copiar nada.
-    if ($NewTask) { Set-PrivateAcl $InstallDir }
     $copy = Save-ConfigCopy $ConfigPath
     if ($Keep) { Show-UpdatePlan $InstallDir (-not $SameFolder) }
     Write-Host "  Copia de panel.toml: $copy"
 }
 if ($Keep) {
     Show-UnusedParameters $PSBoundParameters @("DayZDir", "ProfileDir", "CentralUrl", "AgentId", "Mission", "InstanceId", "Port", "WorldSize", "BattlEyeCfg") $true
-    Show-OpenToUsers @($InstallDir, $Config.token_file)
+    Show-OpenToUsers @($ConfigPath, $Config.token_file, $Config.data_dir) $Task
+    Show-OpenFolder $InstallDir $Exe $Config.data_dir $Task $DayZ -agent
 }
 
 # --- 2. Binario ---
@@ -573,7 +740,6 @@ token_file = "agent.token"
 publish_seconds = 5
 "@
     Write-Utf8NoBom $ConfigPath $toml
-    if (-not $NoTask) { Set-PrivateAcl $InstallDir }
 
     $Config = Read-PanelConfig $Exe $ConfigPath
     if (-not $Config) { Stop-Install "panel.toml no valida (ver mensaje arriba)." }
@@ -592,6 +758,7 @@ if ($Task -and -not $NewTask) {
 } elseif ($NewTask) {
     Write-Step "Registrando la tarea programada '$TaskName'"
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    Set-PrivateAcl $DataDir
     $cmdArgs = '/c ""' + $Exe + '" --config "' + $ConfigPath + '" >> "' + $logPath + '" 2>&1"'
     $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtStartup

@@ -118,20 +118,25 @@ def test_private_means_only_system_and_administrators(tmp_path: Path, shell: str
 
 
 @needs_windows
-def test_the_guide_leaves_the_token_of_a_manual_agent_private(tmp_path: Path):
-    """Los comandos de la guía, tal cual: con la carpeta cerrada antes, un token creado después nace privado."""
-    blocks = re.findall("```powershell\n(.*?)```", _text(INSTALAR_MD), re.DOTALL)
-    (commands,) = [block for block in blocks if block.startswith(r"New-Item -ItemType Directory C:\SGPanel-Agent |")]
+@pytest.mark.parametrize(
+    ("guide", "name", "secret"),
+    [(INSTALAR_MD, "SGPanel-Agent", "agent.token"), (DEPLOY_MD, "SGPanel", "panel.toml")],
+    ids=["agente", "panel"],
+)
+def test_the_guide_leaves_the_secrets_of_a_manual_folder_private(tmp_path: Path, guide: Path, name: str, secret: str):
+    """Los comandos de la guía, tal cual: con la carpeta cerrada antes, las claves que se creen después nacen privadas."""
+    blocks = re.findall("```powershell\n(.*?)```", _text(guide), re.DOTALL)
+    (commands,) = [block for block in blocks if block.startswith(rf"New-Item -ItemType Directory C:\{name} |")]
     me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
-    set_access({tmp_path: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;{me})"})
-    folder = tmp_path / "SGPanel-Agent"
+    disk = "(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"  # los permisos de C:
+    set_access({tmp_path: f"D:P{disk}(A;OICI;FA;;;{me})"})
+    folder = tmp_path / name
 
-    powershell(commands.replace(r"C:\SGPanel-Agent", str(folder)))
+    powershell(commands.replace(rf"C:\{name}", str(folder)))
 
-    token = folder / "agent.token"
-    token.write_text("un-token", encoding="ascii")
-    assert (folder / "data").is_dir()
-    assert accounts(token) - {me, "LA"} == {"SY", "BA"}
+    for path in (folder / secret, folder / "data" / "panel.db"):  # data la crea la guía
+        path.write_text("una-clave", encoding="ascii")
+        assert accounts(path) - {me, "LA"} == {"SY", "BA"}
 
 
 # -- Comprobación final sin curl.exe ----------------------------------------

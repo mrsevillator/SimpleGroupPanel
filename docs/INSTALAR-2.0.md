@@ -30,8 +30,9 @@ Detalle técnico del protocolo: [`AGENT-PROTOCOL.md`](AGENT-PROTOCOL.md).
 
 Necesitas una máquina siempre encendida con un dominio público (un VPS pequeño basta) y el mismo montaje que
 el panel 1.x en modo Steam: Caddy delante, el panel en loopback. Sigue
-[`deploy/DEPLOY.md`](../deploy/DEPLOY.md) §1–§3 (dominio, puertos 80/443 y Caddy) y §5–§6 (cuenta de servicio
-y arranque como servicio). Lo único distinto es el `panel.toml`:
+[`deploy/DEPLOY.md`](../deploy/DEPLOY.md) §1–§3 (dominio, puertos 80/443 y Caddy), crea `C:\SGPanel` y ciérrala
+**antes** de poner nada dentro, con las órdenes del principio de §4, y acaba con §5–§6 (cuenta de servicio y arranque
+como servicio). Lo único distinto es el `panel.toml`:
 
 ```toml
 [role]
@@ -90,9 +91,14 @@ está**, con una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la ve
 tocar nada. Si no puede cambiar el programa, vuelve a arrancar el de antes. Si al central no lo arranca una tarea
 programada, añade `-NoTask -NoFirewall` y arráncalo tú.
 
-**Si avisa de que cualquier usuario puede cambiar el programa**, ejecuta las órdenes que da, en ese orden y en una
-consola de administrador: desde entonces solo podrán los administradores. No hace falta parar el central. El instalador
-no lo hace solo porque la cuenta del central puede depender de esos permisos.
+**Si avisa de que cualquier usuario puede cambiar el programa o abrir `panel.toml` y `data`**, ejecuta las órdenes que
+da, en ese orden y en una consola de administrador: desde entonces solo podrán los administradores y, lo que necesita, la
+cuenta del central. No hace falta pararlo. Son las de `deploy/DEPLOY.md` §5. El instalador no lo hace solo porque la cuenta
+del central puede depender de esos permisos.
+
+**Si avisa de que otra cuenta puede apartar la carpeta del central**, es que está dentro de otra, como `C:\Datos`, a la que
+cualquiera puede cambiar el nombre. Ejecuta también las órdenes que da: no la cierran, solo impiden moverla. Lo explica
+`deploy/DEPLOY.md` §5.
 
 **Para volver a una versión anterior, cambia solo `sgpanel-server.exe`.** Los instaladores hasta la 2.0.0a22 escriben
 `panel.toml` desde cero y borrarían tus servidores y agentes.
@@ -276,6 +282,9 @@ Cambia el exe y arranca la misma tarea con la misma cuenta. No cambia permisos: 
 las órdenes para cerrarla. El token no cambia, y **`panel.toml` se queda como está**, con
 una copia al lado (`panel.toml.<fecha>.bak`). Si no vale para la versión nueva, dice por qué y se para antes de tocar nada.
 
+Si la carpeta del agente está dentro de otra que puede mover cualquiera, como `C:\Datos\SGPanel-Agent`, el script avisa al
+instalar y al actualizar, y da las órdenes para impedirlo. Son las de `deploy/DEPLOY.md` §5.
+
 Al actualizar manda `panel.toml`: si pasas otros valores, el script avisa de que no los usa. Para cambiar algo, edita el
 fichero y reinicia la tarea. Eso incluye la clave de RCon, que solo se lee de BattlEye en la instalación nueva. Con
 `-RewriteConfig` se escribe de nuevo con los parámetros que pases, y solo se conservan el puerto, el id y el token.
@@ -292,7 +301,7 @@ fichero y reinicia la tarea. Eso incluye la clave de RCon, que solo se lee de Ba
 | `-AgentId` | Id del agente (`[[agents]].id` del central) | `agent-<equipo>-<ServerId>` |
 | `-Port` | Puerto de `/healthz` en loopback | el primero libre desde `8444` |
 | `-TaskName` | Nombre de la tarea programada | `SimpleGroupPanel-Agent-<ServerId>` |
-| `-InstallDir` | Carpeta del agente | `C:\SGPanel-Agent-<ServerId>` |
+| `-InstallDir` | Carpeta del agente. Mejor si cuelga directamente del disco | `C:\SGPanel-Agent-<ServerId>` |
 | `-BattlEyeCfg` | Ruta del `BEServer_x64*.cfg` si no la encuentra | búsqueda automática |
 | `-RewriteConfig` | Escribir `panel.toml` de nuevo en un agente ya instalado | se deja como está |
 | `-RotateToken` | Cambiar el token de un agente ya instalado (§4) | se conserva |

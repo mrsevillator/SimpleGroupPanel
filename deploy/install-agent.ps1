@@ -293,17 +293,48 @@ function Get-TaskAccount($task) {
     if ($account -ne "SYSTEM") { return $account }
 }
 
-# Avisa si los demás usuarios del equipo tienen permiso propio (no heredado) para abrir esto: así lo dejaban
-# los instaladores de antes en Windows Server 2025. Actualizar no cambia permisos: dice cómo quitarlo.
-function Show-OpenToUsers([string[]]$paths, $task) {
+# Los usuarios del equipo a los que sus permisos dejan abrir algo de esto: Usuarios, Usuarios autentificados y Todos. Lo que no
+# se deja ni mirar no está abierto a todos.
+function Get-OpenUser([string[]]$paths, [switch]$own) {
+    foreach ($path in $paths) {
+        try { Get-Writer $path -own:$own -read | Where-Object { $_ -in "S-1-5-32-545", "S-1-5-11", "S-1-1-0" } } catch {}
+    }
+}
+
+# Avisa si los demás usuarios del equipo pueden abrir esto, que lleva claves: así lo dejaban los instaladores de antes en
+# Windows Server 2025, y así queda en un panel montado a mano, que lo hereda de su carpeta. Actualizar no cambia permisos:
+# dice cómo quitarlo. Va después de Show-OpenFolder, porque al dejar de heredar cada cosa se queda con los permisos que tenga
+# la carpeta en ese momento. La de un agente ($private) es privada: si está abierta, las órdenes de esa función cierran también
+# lo que hereda de ella.
+function Show-OpenToUsers([string[]]$paths, $task, [string[]]$dayz, [string]$private) {
     $account = Get-TaskAccount $task
+    $closes = $private -and -not (Test-SharedFolder $private $dayz)
+    $open, $orders = @(), @()
     foreach ($path in $paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
-        try { $sddl = Get-ExactAcl $path } catch { continue }  # si no se dejan ni leer, no están abiertos a todos
-        if ($sddl -notmatch '\(A;(OI|CI|NP|IO)*;[^;]*;;;(BU|AU)\)') { continue }
-        $target, $rights = if (Test-Path -LiteralPath $path -PathType Container) { $path, "(OI)(CI)M" } else { "$path*", "R" }  # con sus copias
-        $keep = if ($account) { " /grant `"${account}:$rights`"" }
-        Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. Para quitárselo, en una consola de administrador:"
-        Write-Host "  icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`"$keep"
+        $folder = Test-Path -LiteralPath $path -PathType Container
+        $files = @($path)
+        if (-not $folder) {  # con sus copias (panel.toml.<fecha>.bak): llevan lo mismo, y pueden tener otros permisos
+            $files += Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter "$(Split-Path -Leaf $path)*" -File -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.FullName }
+        }
+        $own, $all = @(Get-OpenUser $files -own), @(Get-OpenUser $files)
+        $inside = $closes -and $path.StartsWith($private.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+        if ($inside -and (Get-OpenUser $private)) { $all = $own }
+        if (-not $all) { continue }
+        if ($folder -and (Test-SharedFolder $path $dayz)) {
+            Write-Warn "Cualquier usuario de este equipo puede abrir $path, que lleva claves. No cierres esa carpeta: ahí hay más cosas. Pon data_dir en una solo para eso."
+            continue
+        }
+        $open += if (Get-OpenUser $path) { $path } else { "las copias de $path" }
+        $target, $full, $rights = if ($folder) { $path, "(OI)(CI)F", "(OI)(CI)M" } else { "$path*", "F", "R" }
+        $keep = if ($account) { " `"${account}:$rights`"" }
+        # En dos órdenes: juntas, icacls dice que ha ido bien y no quita nada.
+        if ($all.Count -gt $own.Count) { $orders += "icacls `"$target`" /inheritance:d" }
+        $orders += "icacls `"$target`" /remove:g `"*S-1-5-32-545`" `"*S-1-5-11`" `"*S-1-1-0`" /grant `"*S-1-5-18:$full`" `"*S-1-5-32-544:$full`"$keep"
+    }
+    if ($orders) {
+        Write-Warn "Cualquier usuario de este equipo puede abrir $($open -join ', '), y ahí hay claves. Para quitárselo, en una consola de administrador y en este orden:"
+        $orders | ForEach-Object { Write-Host "  $_" }
     }
 }
 
@@ -312,9 +343,11 @@ function Show-OpenToUsers([string[]]$paths, $task) {
 # Los dueños que valen: SYSTEM, los administradores y quien instala, que es uno de ellos.
 function Get-AdminSid { "S-1-5-18", "S-1-5-32-544", [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 
-function Test-ForeignOwner([string]$path) {
-    return (New-Object Security.AccessControl.FileSecurity $path, "Owner").GetOwner([Security.Principal.SecurityIdentifier]).Value -notin (Get-AdminSid)
+function Get-OwnerSid([string]$path) {
+    return (New-Object Security.AccessControl.FileSecurity $path, "Owner").GetOwner([Security.Principal.SecurityIdentifier]).Value
 }
+
+function Test-ForeignOwner([string]$path) { return (Get-OwnerSid $path) -notin (Get-AdminSid) }
 
 # Lo que hay en la carpeta del programa y es de otra cuenta, que siempre podrá cambiarlo, o es un enlace, que lleva a algo
 # de fuera. No se miran los datos de un panel que ya estaba ($dataDir): ahí escribe la cuenta que lo arranca, y no hay nada
@@ -350,14 +383,19 @@ function Get-Writer([string]$path, [switch]$own, [switch]$read) {
         ForEach-Object { $_.SecurityIdentifier.Value }
 }
 
-# Las cuentas sueltas que pueden cambiar una carpeta o, con -read, también las que solo la leen. No lo es lo que pone Windows
-# para el dueño (S-1-3-…), las aplicaciones de la Tienda (S-1-15-…) y TrustedInstaller. Ni una cuenta que ya no existe: nadie
-# puede entrar con ella, e icacls, si se le nombra una, no hace nada con las demás.
-function Get-NamedAccount([string]$path, [switch]$read) {
-    $known = @(Get-AdminSid) + "S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
-    Get-Writer $path -read:$read | Where-Object { $_ -notin $known -and $_ -notmatch '^S-1-(3|15)-' } | Select-Object -Unique | Where-Object {
+# De estas cuentas, las que no son de un administrador ni las pone Windows: para el dueño (S-1-3-…), las aplicaciones de la
+# Tienda (S-1-15-…) y TrustedInstaller. Tampoco una que ya no existe: nadie puede entrar con ella, e icacls, si se le nombra
+# una, no hace nada con las demás.
+function Select-OtherAccount([string[]]$sids) {
+    $known = @(Get-AdminSid) + "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    $sids | Where-Object { $_ -and $_ -notin $known -and $_ -notmatch '^S-1-(3|15)-' } | Select-Object -Unique | Where-Object {
         try { (New-Object Security.Principal.SecurityIdentifier $_).Translate([Security.Principal.NTAccount]) } catch {}
     }
+}
+
+# Las cuentas sueltas que pueden cambiar una carpeta o, con -read, también las que solo la leen.
+function Get-NamedAccount([string]$path, [switch]$read) {
+    Select-OtherAccount (Get-Writer $path -read:$read) | Where-Object { $_ -notin "S-1-5-32-545", "S-1-5-11", "S-1-1-0" }
 }
 
 # Al dueño Windows siempre le deja cambiar los permisos: que sean los administradores, y no quien lo creó.
@@ -456,6 +494,46 @@ function Show-OpenFolder([string]$dir, [string]$exe, [string]$dataDir, $task, [s
         $orders | ForEach-Object { Write-Host "  $_" }
     }
     if ($foreign) { Write-Warn (Format-ForeignItem $foreign $what) }
+}
+
+# Las carpetas de encima con las que otra cuenta puede apartar la del programa, aunque esta esté cerrada. Para mover una hay
+# que poder borrarla (0x10000), o borrar lo que tiene dentro la de más arriba (0x40). Y quien puede cambiar los permisos
+# (0x40000) o el dueño (0x80000), se da lo que le falte.
+function Get-MovableParent([string]$dir) {
+    for ($path = [IO.Path]::GetDirectoryName($dir.TrimEnd('\')); $path; $path = $above) {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "$path es un enlace." }
+        $above = [IO.Path]::GetDirectoryName($path)
+        $mask = if ($above) { 0xD0040 } else { 0xC0040 }  # la raíz de un disco no se puede mover
+        $owner = Get-OwnerSid $path
+        $acl = (New-Object Security.AccessControl.RawSecurityDescriptor (Get-ExactAcl $path)).DiscretionaryAcl
+        $who = @(
+            if ($above -or $owner -ne "S-1-5-20") { $owner }  # un disco recién formateado puede ser del servicio de red
+            if ($null -eq $acl) { "S-1-1-0" }  # sin lista de permisos, todos pueden todo
+            foreach ($ace in $acl) {
+                if ($ace.PropagationFlags -match "InheritOnly") { continue }  # es para lo de dentro
+                if ($ace.AceType -eq "AccessDenied" -and $ace.SecurityIdentifier.Value -eq "S-1-1-0") { $mask = $mask -band -bnot $ace.AccessMask }
+                elseif ($ace.AceType -like "AccessAllowed*" -and ($ace.AccessMask -band $mask)) { $ace.SecurityIdentifier.Value }
+            }
+        )
+        if (Select-OtherAccount $who) { $path }
+    }
+}
+
+# Cerrar la carpeta del programa no basta si otra cuenta puede mover la de encima: con el programa parado, la aparta y pone
+# otra, y la tarea arranca lo que haya en ella. No la cierra, porque puede tener más cosas: dice cómo impedir solo eso. La
+# orden no la hereda lo que tiene dentro, y Todos incluye a los administradores, que la pueden quitar.
+function Show-MovableParent([string]$dir, [switch]$agent) {
+    $what = if ($agent) { "agente" } else { "panel" }
+    $parents = @()
+    try { Get-MovableParent $dir | ForEach-Object { $parents += $_ } }
+    catch { Write-Warn "No he podido comprobar quién puede mover las carpetas que hay encima de ${dir}: $($_.Exception.Message.Trim())" }
+    if (-not $parents) { return }
+    Write-Warn "Otra cuenta de este equipo puede apartar la carpeta del $what y poner otra en su sitio, y arrancaría el programa que hubiera en ella. Se lo permiten los permisos de $($parents -join ', '). No los cambio, porque ahí puede haber más cosas. Para impedir solo eso, en una consola de administrador y en este orden:"
+    foreach ($path in $parents) {
+        $target = if ($path.EndsWith('\')) { $path } else { "`"$path`"" }  # con comillas, la barra final de D:\ se las comería
+        Write-Host "  takeown /F $target /A"
+        Write-Host "  icacls $target /deny `"*S-1-1-0:(DE,DC,WDAC,WO)`""
+    }
 }
 
 # --- Fin de las funciones comunes ---
@@ -637,9 +715,12 @@ if ($existing) {
 }
 if ($Keep) {
     Show-UnusedParameters $PSBoundParameters @("DayZDir", "ProfileDir", "CentralUrl", "AgentId", "Mission", "InstanceId", "Port", "WorldSize", "BattlEyeCfg") $true
-    Show-OpenToUsers @($ConfigPath, $Config.token_file, $Config.data_dir) $Task
     Show-OpenFolder $InstallDir $Exe $Config.data_dir $Task $DayZ -agent
+    # Con una tarea nueva, data la cierra el instalador más abajo, y a lo que quede fuera de su carpeta solo entra SYSTEM.
+    $data, $starts = if ($NewTask) { $null, @{ Principal = @{ UserId = "SYSTEM" } } } else { $Config.data_dir, $Task }
+    Show-OpenToUsers @($ConfigPath, $Config.token_file, $data) $starts $DayZ $InstallDir
 }
+if ($NewTask -or $Keep) { Show-MovableParent $InstallDir -agent }
 
 # --- 2. Binario ---
 if (-not $SameFolder) {

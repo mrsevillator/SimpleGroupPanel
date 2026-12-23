@@ -15,7 +15,8 @@ SimpleGroup Panel — servidor (Windows)
    Pásasela a los admins: el cliente la compara antes de enviar la contraseña.
 9. Actualizar = repetir install.cmd desde el zip nuevo. Cambia el programa y conserva
    panel.toml y data\. Deja una copia al lado: panel.toml.<fecha>.bak. Si avisa de que
-   cualquier usuario puede cambiar el programa, ejecuta las órdenes que da.
+   cualquier usuario puede cambiar el programa o abrir las claves, ejecuta las órdenes
+   que da.
 10. Desinstalar = uninstall.cmd; también conserva panel.toml y data\.
 11. El instalador añade la regla de firewall local; si hay router, abre allí TCP 8443.
 12. Con -NoTask -NoFirewall (PowerShell) se instala sin tocar tarea ni firewall. Con

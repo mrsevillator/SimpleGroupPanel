@@ -249,6 +249,24 @@ servicio arranca, los plazos están activos (no hay nada que comprobar a mano).
 
 ## 4. `panel.toml` en modo Steam
 
+**Si vas a crear `C:\SGPanel` a mano**, ciérrala **antes** de poner nada dentro. Windows
+deja a cualquier usuario del equipo abrir y cambiar lo que cuelga de `C:\`, y ahí van a
+estar `panel.toml`, que lleva la clave de RCon, y `data\panel.db`. Con estas órdenes solo
+entran los administradores y SYSTEM; la cuenta del panel entra con el script del
+apartado 5. En una PowerShell de administrador:
+
+```powershell
+New-Item -ItemType Directory C:\SGPanel | Out-Null
+icacls "C:\SGPanel" /inheritance:d
+icacls "C:\SGPanel" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+Get-ChildItem C:\SGPanel -Force    # no tiene que salir nada
+New-Item -ItemType Directory C:\SGPanel\data | Out-Null
+```
+
+Si la primera dice que la carpeta ya existe y es la de tu panel, ciérrala con las órdenes
+del final del apartado 5. Si no es la tuya, o si `Get-ChildItem` enseña algo, cámbiale el
+nombre y empieza otra vez: quien la creó podría seguir cambiando lo que haya dentro.
+
 Copia `panel.example.toml` a `C:\SGPanel\panel.toml` y deja así lo que manda V3
 (SPEC-V3 §2):
 
@@ -390,11 +408,12 @@ sigue en marcha. El script dice el motivo y sale con un código distinto de 0.
 Si el mod todavía no ha creado `SimpleGroup\admin`, el script avisa: repítelo
 cuando exista (o créala tú y vuelve a ejecutarlo).
 
-**Nadie más debe poder escribir en `C:\SGPanel`.** Windows deja a cualquier usuario
-cambiar lo que cuelga de `C:\`, y quien cambie `sgpanel-server.exe` actúa con la
-cuenta del panel. Una instalación nueva con `install.cmd` ya deja la carpeta
-cerrada. Si es de antes o la creaste a mano, ciérrala después de ejecutar el
-script, en una PowerShell de administrador y en este orden:
+**Nadie más debe poder escribir en `C:\SGPanel`, ni abrir `panel.toml` y `data`.**
+Windows deja a cualquier usuario cambiar lo que cuelga de `C:\`: quien cambie
+`sgpanel-server.exe` actúa con la cuenta del panel, y `panel.toml` lleva la clave de
+RCon. Una instalación nueva con `install.cmd`, o en una carpeta creada como dice el
+apartado 4, ya queda cerrada. Si es de antes o la creaste sin cerrarla, ciérrala
+después de ejecutar el script, en una PowerShell de administrador y en este orden:
 
 ```powershell
 icacls "C:\SGPanel\data" /grant "svc-sgpanel:(OI)(CI)M"
@@ -402,15 +421,40 @@ takeown /F "C:\SGPanel" /A
 icacls "C:\SGPanel" /reset
 icacls "C:\SGPanel" /inheritance:d
 icacls "C:\SGPanel" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" "*S-1-3-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+icacls "C:\SGPanel\panel.toml*" /inheritance:d
+icacls "C:\SGPanel\panel.toml*" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" /grant "*S-1-5-18:F" "*S-1-5-32-544:F" "svc-sgpanel:R"
+icacls "C:\SGPanel\data" /inheritance:d
+icacls "C:\SGPanel\data" /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "svc-sgpanel:(OI)(CI)M"
 ```
 
 La primera hace falta si `data` se creó después de ejecutar el script: sin ella,
 el panel dejaría de poder escribir ahí. Si aún no existe, créala antes. Las dos
 siguientes le quitan el control a quien creó la carpeta, y la cuarta deja de heredar
-los permisos de `C:\`. La última se los quita a los demás usuarios, que solo podrán leer.
-No hace falta parar el panel. No juntes las dos últimas en una: `icacls` diría que ha
-ido bien y no quitaría nada. Cuando actualices, el instalador avisa si dentro queda algo
-de otra cuenta.
+los permisos de `C:\`. La quinta se los quita a los demás usuarios, que solo podrán leer.
+Las cuatro últimas hacen que tampoco lean `panel.toml`, sus copias y `data`; la cuenta
+del panel sigue pudiendo. Si ya habías cerrado la carpeta con una guía anterior, bastan
+esas cuatro. Si la tarea usa otra cuenta, cambia `svc-sgpanel` por la suya.
+
+No hace falta parar el panel. No juntes en una las de `/inheritance:d` y `/remove:g`:
+`icacls` diría que ha ido bien y no quitaría nada. Cuando actualices, el instalador avisa
+si algo sigue abierto o si dentro queda algo de otra cuenta.
+
+**Si el panel está dentro de otra carpeta**, por ejemplo en `C:\Datos\SGPanel`, cerrar la
+suya no basta. Con el panel parado, cualquier usuario puede cambiarle el nombre a
+`C:\Datos` y poner otra en su sitio, y la tarea arrancaría el programa que hubiera en
+ella. Lo más sencillo es que la del panel cuelgue directamente del disco, como
+`C:\SGPanel` o `D:\SGPanel`. Si no puede ser, ejecuta esto en una PowerShell de
+administrador, con cada carpeta que tenga por encima:
+
+```powershell
+takeown /F "C:\Datos" /A
+icacls "C:\Datos" /deny "*S-1-1-0:(DE,DC,WDAC,WO)"
+```
+
+Eso no la cierra: solo impide moverla, borrarla y cambiar sus permisos. Lo que tiene
+dentro sigue como estaba. Se deshace con `icacls "C:\Datos" /remove:d "*S-1-1-0"`. El
+instalador avisa si hace falta, al instalar y al actualizar, y da las órdenes con tus
+rutas.
 
 ## 6. Arrancar el panel como servicio
 
@@ -538,9 +582,9 @@ volver a entrar por IP. La huella del certificado vuelve a estar en
 
 - 8443 deja de estar expuesto; el panel escucha en loopback y Caddy ocupa 80/443.
 - El proceso deja de ser SYSTEM: cuenta local con permisos mínimos (paso 5).
-- En `C:\SGPanel` solo escriben los administradores. Actualizar no cambia los
-  permisos: si la carpeta sigue abierta, el instalador avisa y da las órdenes
-  para cerrarla (paso 5).
+- En `C:\SGPanel` solo escriben los administradores, y `panel.toml` y `data` solo
+  los abren ellos y la cuenta del panel. Actualizar no cambia los permisos: si algo
+  sigue abierto, el instalador avisa y da las órdenes para cerrarlo (paso 5).
 - El login es con Steam; la contraseña queda solo para el rollback (§9a).
 - La tarea programada de la V2 se reemplaza por la que crea el script. Para
   actualizar, `install.cmd` la respeta: arranca la misma tarea con la misma cuenta

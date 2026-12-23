@@ -22,6 +22,7 @@ from typing import Callable
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from . import actions, audit, perms, sessions, users
 from .auditmodel import Actor
@@ -176,13 +177,63 @@ def auth_mode(request: Request) -> str:
     return getattr(auth, "mode", "password") or "password"
 
 
+def _read_principal(
+    cfg: Config, token: str | None, at: float, activity: bool, seen: set[str] | None
+) -> tuple[sessions.SessionInfo | None, dict | None, frozenset[str]]:
+    """Lo que `_steam_principal` pide a la base: sesión, ficha y permisos concedidos.
+
+    Va entera en un hilo: así ninguna espera a la base para el bucle de eventos. Sin sesión
+    válida, la sesión es `None`; sin ficha o con la cuenta deshabilitada, lo es la ficha.
+    """
+    auth = cfg.auth
+    session = sessions.validate(
+        cfg.db_path,
+        token,
+        at,
+        float(auth.idle_minutes) * 60.0,
+        float(auth.absolute_hours) * 3600.0,
+        activity,
+        audit.writer,
+        seen,
+    )
+    if session is None:
+        return None, None, frozenset()
+    if session.kind == "emergency":
+        # Revisión de Sol, hallazgo 11: el flag se comprobaba solo al canjear el enlace, así
+        # que apagarlo (`emergency_link = false` + reinicio) dejaba vivas las sesiones de
+        # dueño ya emitidas. Se comprueba al resolver y la sesión queda cerrada con su
+        # auditoría; `sessions.close` es idempotente, así que no se duplica el evento.
+        if getattr(auth, "emergency_link", False):
+            return session, None, frozenset()
+        sessions.close(
+            cfg.db_path,
+            session.session_id,
+            "revoked",
+            at,
+            Actor(
+                steam64=session.steam64,
+                session_id=session.session_id,
+                ip=session.ip,
+                label="system",
+            ),
+            audit.writer,
+        )
+        return None, None, frozenset()
+    user = users.get(cfg.db_path, session.steam64)
+    if user is None or user["disabled"]:
+        return session, None, frozenset()
+    return session, user, users.grants_of(cfg.db_path, session.steam64)
+
+
 async def _steam_principal(request: Request) -> Principal | None:
     """Modo steam: valida la cookie contra `user_sessions` (SPEC-V3 §1 del encargo, §5).
 
-    `sessions.validate` re-lee y escribe en una transacción `BEGIN IMMEDIATE`: la actividad
-    humana (`activity=True`) solo se marca en métodos que mutan **con el token CSRF de la
-    sesión** (revisión de Sol, hallazgo 10: un POST rechazado por CSRF no es actividad); los
-    GET de sondeo solo mueven `last_seen`. Una sesión vencida se cierra ahí mismo (evento
+    Lo que toca la base va en un hilo (`_read_principal`), y una petición que solo pregunta no
+    escribe: el disco no la hace esperar ni para a las demás. La actividad humana
+    (`activity=True`) solo se marca en métodos que mutan **con el token CSRF de la sesión**
+    (revisión de Sol, hallazgo 10: un POST rechazado por CSRF no es actividad). Los GET de
+    sondeo solo mueven `last_seen`: la sesión queda apuntada en `request.state.seen_sessions` y
+    `NetGate` guarda la hora después de contestar. Una sesión vencida se cierra ahí mismo (evento
     `session_end` con la hora del vencimiento) y devuelve `None`.
 
     `kind == "emergency"` (§12) es el dueño sin Steam64, y solo vale mientras
@@ -192,18 +243,18 @@ async def _steam_principal(request: Request) -> Principal | None:
     cada petición porque los permisos también se leen de la base en cada petición, §4).
     """
     cfg = get_config(request)
-    auth = cfg.auth
     # §5: actividad humana = los POST de acción y `POST /api/session/touch`; todos exigen
     # CSRF, así que la actividad se cuenta solo si el token de la petición es válido.
     activity = request.method.upper() != "GET" and csrf_ok(request)
-    session = sessions.validate(
-        cfg.db_path,
+    # `run_in_threadpool` y no `asyncio.to_thread`: esos hilos los ocupan los agentes que
+    # esperan órdenes y quien escribe en la base, y con el disco parado se acaban.
+    session, user, granted = await run_in_threadpool(
+        _read_principal,
+        cfg,
         request.cookies.get(SESSION_COOKIE),
         now(request),
-        float(auth.idle_minutes) * 60.0,
-        float(auth.absolute_hours) * 3600.0,
         activity,
-        audit.writer,
+        getattr(request.state, "seen_sessions", None),
     )
     if session is None:
         return None
@@ -214,25 +265,6 @@ async def _steam_principal(request: Request) -> Principal | None:
         raise HTTPException(429, "demasiadas peticiones")
 
     if session.kind == "emergency":
-        # Revisión de Sol, hallazgo 11: el flag se comprobaba solo al canjear el enlace, así
-        # que apagarlo (`emergency_link = false` + reinicio) dejaba vivas las sesiones de
-        # dueño ya emitidas. Se comprueba al resolver y la sesión queda cerrada con su
-        # auditoría; `sessions.close` es idempotente, así que no se duplica el evento.
-        if not getattr(auth, "emergency_link", False):
-            sessions.close(
-                cfg.db_path,
-                session.session_id,
-                "revoked",
-                now(request),
-                Actor(
-                    steam64=session.steam64,
-                    session_id=session.session_id,
-                    ip=session.ip,
-                    label="system",
-                ),
-                audit.writer,
-            )
-            return None
         return Principal(
             steam64="",
             session_id=session.session_id,
@@ -241,9 +273,7 @@ async def _steam_principal(request: Request) -> Principal | None:
             perms=frozenset(perms.PERMISSIONS),
             ip=client_ip(request),
         )
-
-    user = users.get(cfg.db_path, session.steam64)
-    if user is None or user["disabled"]:
+    if user is None:
         return None
     owner = session.steam64 in tuple(cfg.auth.owner_steam64)
     return Principal(
@@ -251,7 +281,7 @@ async def _steam_principal(request: Request) -> Principal | None:
         session_id=session.session_id,
         kind="steam",
         owner=owner,
-        perms=perms.effective(users.grants_of(cfg.db_path, session.steam64), owner),
+        perms=perms.effective(granted, owner),
         ip=client_ip(request),
         name=str(user["name"] or ""),
     )

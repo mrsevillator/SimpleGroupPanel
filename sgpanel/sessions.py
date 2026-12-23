@@ -6,6 +6,10 @@ WHERE ended_at IS NULL``) y cada cierre efectivo escribe su ``session_end`` con
 el escritor transaccional recibido (``sgpanel.auditmodel``), dentro de la misma
 transacción ``BEGIN IMMEDIATE`` que cambia la fila.
 
+Comprobar la sesión es leer (``validate``): va en cada petición y no pide el turno de
+escritura ni espera al disco. Solo se escribe si hay actividad humana o si la sesión
+ha vencido, y ``last_seen`` se guarda como mucho cada ``SEEN_EVERY_S``.
+
 Todas las funciones reciben ``now`` inyectado (segundos unix); no usan
 ``time.time()``. ``idle_s`` y ``absolute_s`` son segundos.
 
@@ -19,11 +23,15 @@ Reglas de vencimiento (§5):
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import audit
 from .auditmodel import Actor, AuditEntry, AuditWriter
 
 #: Tipos de sesión admitidos (columna ``kind``).
@@ -31,6 +39,17 @@ KINDS = ("steam", "emergency", "password")
 
 #: Motivos de cierre previstos (columna ``end_reason``).
 END_REASONS = ("logout", "idle_timeout", "absolute_timeout", "revoked", "disabled")
+
+#: Cada cuántos segundos se guarda ``last_seen`` de una sesión que solo pregunta.
+#: Quien lleva más de 90 s sin verse ya no está en el panel
+#: (``conflict.LIVE_SEEN_WITHIN_S``) y una pestaña en segundo plano pregunta cada 60:
+#: con 15, lo guardado va como mucho 75 por detrás, más lo que tarde en guardarse.
+SEEN_EVERY_S = 15.0
+
+_log = logging.getLogger("sgpanel.sessions")
+
+#: Bases (clave de ``audit``) con la tabla ya creada en este proceso.
+_INITIALIZED: set[str] = set()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -83,7 +102,13 @@ def _hash_token(token: str) -> str:
 
 
 def init(db: str | Path) -> None:
-    """Crea la tabla ``user_sessions`` y sus índices (idempotente)."""
+    """Crea la tabla ``user_sessions`` y sus índices. Idempotente y una sola vez por proceso.
+
+    Como ``audit.init_db``: repetirlo en cada petición abría la base y esperaba al disco.
+    """
+    key = audit._db_key(db)
+    if key in _INITIALIZED:
+        return
     Path(db).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db), timeout=5.0)
     try:
@@ -91,6 +116,7 @@ def init(db: str | Path) -> None:
         conn.commit()
     finally:
         conn.close()
+    _INITIALIZED.add(key)
 
 
 def _info(row: sqlite3.Row) -> SessionInfo:
@@ -173,6 +199,14 @@ def _finish_row(
         ),
     )
     return True
+
+
+def _row_by_token(conn: sqlite3.Connection, token_hash: str) -> sqlite3.Row | None:
+    """La sesión abierta de esa cookie; ``None`` si no existe o ya está cerrada."""
+    row = conn.execute(
+        f"SELECT {_COLUMNS} FROM user_sessions WHERE token_hash = ?", (token_hash,)
+    ).fetchone()
+    return None if row is None or row["ended_at"] is not None else row
 
 
 def _users_table(conn: sqlite3.Connection) -> bool:
@@ -263,57 +297,88 @@ def validate(
     absolute_s: float,
     activity: bool,
     write: AuditWriter,
+    seen: set[str] | None = None,
 ) -> SessionInfo | None:
-    """Valida el token de la cookie.
+    """Valida el token de la cookie. Desconocido, sesión cerrada o vencida: ``None``.
 
-    ``activity=True`` renueva ``last_activity`` (interacción humana);
-    ``activity=False`` (sondeo) solo actualiza ``last_seen``. Una sesión vencida
-    se cierra aquí mismo (evento ``session_end`` con la hora del vencimiento) y
-    se devuelve ``None``. Token desconocido o sesión ya cerrada: ``None``.
+    Una sesión viva que solo pregunta (``activity=False``) se comprueba leyendo. Hace
+    falta escribir en dos casos, y entonces decide ``_validate_in_tx`` con la fila leída
+    otra vez dentro de la transacción: interacción humana (``activity=True`` renueva
+    ``last_activity``) y sesión vencida, que se cierra ahí mismo (evento ``session_end``
+    con la hora del vencimiento).
+
+    ``last_seen`` se guarda como mucho cada ``SEEN_EVERY_S``. Con ``seen``, la sesión queda
+    apuntada ahí y quien llama guarda su hora después (``store_seen``); sin él, se guarda ya.
     """
     if not token:
         return None
     stamp = float(now)
+    token_hash = _hash_token(token)
     init(db)
-    conn = _connect(db)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            f"SELECT {_COLUMNS} FROM user_sessions WHERE token_hash = ?",
-            (_hash_token(token),),
-        ).fetchone()
-        if row is None or row["ended_at"] is not None:
-            conn.execute("COMMIT")
+    with closing(audit.connect(db)) as conn:
+        row = _row_by_token(conn, token_hash)
+        if row is None:
+            return None
+        expired = _expiry(row["last_activity"], row["created_at"], stamp, idle_s, absolute_s)
+        if activity or expired is not None:
+            return _validate_in_tx(conn, token_hash, stamp, idle_s, absolute_s, activity, write)
+    # ``abs``: si el reloj vuelve atrás, lo guardado también.
+    if abs(stamp - float(row["last_seen"])) >= SEEN_EVERY_S:
+        if seen is None:
+            store_seen(db, {row["session_id"]: stamp})
+        else:
+            seen.add(row["session_id"])
+    return _info(row)
+
+
+def _validate_in_tx(
+    conn: sqlite3.Connection,
+    token_hash: str,
+    stamp: float,
+    idle_s: float,
+    absolute_s: float,
+    activity: bool,
+    write: AuditWriter,
+) -> SessionInfo | None:
+    """La parte de ``validate`` que escribe, con todo leído otra vez dentro de la transacción.
+
+    Desde la primera lectura puede haber entrado un cierre (la sesión ya no vale) o un
+    ``touch`` (ya no está vencida).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:  # confirma al salir; con una excepción, deshace
+        row = _row_by_token(conn, token_hash)
+        if row is None:
             return None
         expired = _expiry(row["last_activity"], row["created_at"], stamp, idle_s, absolute_s)
         if expired is not None:
-            reason, expiry = expired
-            _finish_row(conn, row["session_id"], reason, expiry, _system_actor(row), write)
-            conn.execute("COMMIT")
+            reason, at = expired
+            _finish_row(conn, row["session_id"], reason, at, _system_actor(row), write)
             return None
-        last_activity = max(float(row["last_activity"]), stamp) if activity else float(
-            row["last_activity"]
-        )
+        last_activity = float(row["last_activity"])
+        if activity:
+            last_activity = max(last_activity, stamp)
         conn.execute(
-            "UPDATE user_sessions SET last_seen = ?, last_activity = ? "
-            "WHERE session_id = ? AND ended_at IS NULL",
+            "UPDATE user_sessions SET last_seen = ?, last_activity = ? WHERE session_id = ?",
             (stamp, last_activity, row["session_id"]),
         )
-        conn.execute("COMMIT")
-        return SessionInfo(
-            session_id=row["session_id"],
-            steam64=row["steam64"],
-            kind=row["kind"],
-            ip=row["ip"],
-            created_at=float(row["created_at"]),
-            last_activity=last_activity,
-        )
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
+    return replace(_info(row), last_activity=last_activity)
+
+
+def store_seen(db: str | Path, seen: Mapping[str, float]) -> None:
+    """Guarda ``last_seen`` de las sesiones de ``seen`` (``session_id`` → hora unix).
+
+    No decide si alguien entra, así que un fallo se registra y no se lanza: lo guardado
+    sigue viejo y la siguiente petición de esa sesión lo intenta otra vez.
+    """
+    try:
+        with closing(audit.connect(db)) as conn, conn:
+            conn.executemany(
+                "UPDATE user_sessions SET last_seen = ? WHERE session_id = ? AND ended_at IS NULL",
+                [(float(stamp), session_id) for session_id, stamp in seen.items()],
+            )
+    except sqlite3.Error:
+        _log.warning("no se pudo guardar last_seen de %d sesiones", len(seen), exc_info=True)
 
 
 def close(

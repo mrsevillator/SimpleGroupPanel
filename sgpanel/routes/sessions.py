@@ -73,7 +73,7 @@ def require_steam_mode(request: Request) -> None:
 
 
 @router.get("/api/sessions")
-async def api_sessions(
+def api_sessions(
     request: Request,
     principal: Principal = Depends(require_perm("audit.view")),
     active: int = Query(0, ge=0, le=1),

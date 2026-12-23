@@ -6,6 +6,7 @@ el resultado; los tests arrancan el sondeo del mod falso en un hilo.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from sgpanel import audit, inventory
+from sgpanel import audit, inventory, orders
 from sgpanel.app import create_app
 from sgpanel.config import Config
 from sgpanel.sources import adminqueue
@@ -34,6 +35,21 @@ def _snapshot_url(steam64: str = STEAM64) -> str:
 
 def _inventory_ops(cfg: Config) -> list[dict]:
     return audit.recent_inventory_ops(cfg.db_path, 50)
+
+
+def test_vale_el_resultado_que_llega_mientras_la_orden_espera_su_turno(tmp_path: Path, monkeypatch):
+    """Primero se lee «en cola»; al llegarle el turno, el mod ya ha dejado el final, que además se consume ahí."""
+    queued, final = {"m_Result": "queued"}, {"m_Result": "ok"}
+
+    def resolve_order(_cfg, _order_id, capture):
+        capture["doc"] = final
+        return {"status": "ok"}
+
+    monkeypatch.setattr(adminqueue, "read_result", lambda *_args, **_kwargs: queued)
+    monkeypatch.setattr(orders, "resolve_order", resolve_order)
+    cfg = make_config(tmp_path, profile_dir=tmp_path)
+    audit.init_db(cfg.db_path)
+    assert asyncio.run(inventory.await_result(cfg, "orden")) == ({"status": "ok"}, final)
 
 
 # -- canal v2 ---------------------------------------------------------------

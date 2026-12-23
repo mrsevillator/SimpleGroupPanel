@@ -11,7 +11,12 @@ from __future__ import annotations
 import os
 import re
 import struct
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
+
+T = TypeVar("T")
 
 #: Tamaño máximo de un icono (1 MiB).
 MAX_ICON_BYTES = 1 << 20
@@ -63,6 +68,22 @@ def _check_png(data: bytes) -> tuple[int, int]:
     return width, height
 
 
+def _when_free(step: Callable[[], T], tries: int = 250) -> T:
+    """Repite `step` mientras otro tenga abierto el fichero, hasta medio segundo.
+
+    Windows no deja cambiar ni borrar un fichero que alguien está leyendo, ni abrirlo justo cuando
+    se cambia. Un cerrojo no serviría: con el disco parado, quien lee haría esperar a los demás.
+    """
+    while True:
+        try:
+            return step()
+        except PermissionError:
+            tries -= 1
+            if not tries:
+                raise
+            time.sleep(0.002)
+
+
 class IconStore:
     """Iconos PNG por clase guardados en un directorio."""
 
@@ -87,10 +108,13 @@ class IconStore:
             found.append(entry.stem)
         return sorted(set(found))
 
-    def path(self, name: str) -> Path | None:
-        """Ruta del icono si existe; `ValueError` si el nombre no es válido."""
+    def read(self, name: str) -> bytes | None:
+        """El PNG de esa clase, o `None` si no se puede leer; `ValueError` si el nombre no es válido."""
         target = self._path_for(name)
-        return target if target.is_file() else None
+        try:
+            return _when_free(target.read_bytes)
+        except OSError:
+            return None
 
     def put(self, name: str, data: bytes) -> None:
         """Guarda un PNG validado con escritura atómica.
@@ -109,7 +133,7 @@ class IconStore:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, target)
+            _when_free(lambda: os.replace(tmp, target))
         except OSError:
             try:
                 tmp.unlink()
@@ -121,7 +145,7 @@ class IconStore:
         """Borra el icono de esa clase; `True` si existía."""
         target = self._path_for(name)
         try:
-            target.unlink()
+            _when_free(target.unlink)
         except FileNotFoundError:
             return False
         return True

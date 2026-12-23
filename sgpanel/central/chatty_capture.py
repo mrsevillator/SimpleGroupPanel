@@ -367,14 +367,14 @@ class ChattyService:
 
     # -- estado por canal ------------------------------------------------
     def _refresh_channels(self) -> None:
-        """Cache de canales activos (evita una consulta por cada mensaje)."""
+        """Cache de canales activos (evita una consulta por cada mensaje).
+
+        Se cambia de golpe: quien la mira sin el cerrojo no la ve a medio llenar.
+        """
         with self._lock:
-            self._by_login = {}
-            self._channels = {}
-            for channel in self.store.channels(enabled_only=True):
-                channel_id = int(channel["id"])
-                self._by_login[str(channel["login"])] = channel_id
-                self._channels[channel_id] = channel
+            channels = {int(channel["id"]): channel for channel in self.store.channels(enabled_only=True)}
+            self._by_login = {str(channel["login"]): channel_id for channel_id, channel in channels.items()}
+            self._channels = channels
 
     def refresh(self) -> None:
         """Relee los canales (lo llaman las rutas al añadir, quitar o cambiar)."""

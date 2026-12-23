@@ -318,6 +318,9 @@ async def api_chatty_patch_channel(
         return store.update_channel(channel_id, now=now(request), **changes)
 
     def save() -> JSONResponse:
+        channel = store.channel(channel_id)
+        if channel is None or not channel["enabled"]:
+            return _error("canal desconocido", 404)  # lo han quitado mientras esto esperaba su turno
         if has_account and account_id is not None:
             # Mismo motivo que en el alta: entre el `channel_role` y la escritura la
             # cuenta puede haberse borrado (REVIEW-R2, sonda a).
@@ -330,8 +333,6 @@ async def api_chatty_patch_channel(
                 updated = apply()
         else:
             updated = apply()
-        if updated is None:
-            return _error("canal desconocido", 404)
         _service(request).refresh()
         audit.log_v3(
             get_config(request).db_path,

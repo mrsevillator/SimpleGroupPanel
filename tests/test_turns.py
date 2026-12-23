@@ -22,40 +22,45 @@ from sgpanel.turns import run_in_turn
 
 from .central_helpers import TOKEN_A, bearer, central_client, make_central_config, principal, snapshot_payload
 from .conftest import ROOT
-from .test_authcore import MEMBER, NOW, build_app, open_steam_session, seed_user, steam_config
+from .test_authcore import MEMBER, NOW, OWNER, build_app, open_steam_session, seed_user, steam_config
 from .test_session_check import CSRF, Call
 
 
-def test_mientras_una_accion_espera_al_disco_se_contesta_a_los_demas(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    "method, path, slow, status",
+    [("POST", "/logout", "close", 303), ("GET", "/api/me/sessions", "history", 200), ("GET", "/api/sessions", "history", 200)],
+)
+def test_mientras_una_peticion_espera_al_disco_se_contesta_a_los_demas(tmp_path: Path, monkeypatch, method, path, slow, status):
     cfg = steam_config(tmp_path)
     app = build_app(cfg)
     seed_user(cfg.db_path, MEMBER, "Miembro")
-    leaving, _ = open_steam_session(cfg.db_path, MEMBER, now=NOW)
+    seed_user(cfg.db_path, OWNER, "Dueño")
+    waiting, _ = open_steam_session(cfg.db_path, OWNER, now=NOW)
     staying, _ = open_steam_session(cfg.db_path, MEMBER, now=NOW)
-    writing, disk = threading.Event(), threading.Event()
-    close = sessions.close
+    started, disk = threading.Event(), threading.Event()
+    real = getattr(sessions, slow)
 
-    def close_on_a_stopped_disk(*args, **kwargs):
-        writing.set()
+    def on_a_stopped_disk(*args, **kwargs):
+        started.set()
         disk.wait(5)
-        return close(*args, **kwargs)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(sessions, "close", close_on_a_stopped_disk)
+    monkeypatch.setattr(sessions, slow, on_a_stopped_disk)
 
     async def main() -> None:
         async with app.router.lifespan_context(app):
-            logout = Call(app, "POST", "/logout", token=leaving, csrf=CSRF)
+            held = Call(app, method, path, token=waiting, csrf=CSRF)
             try:
-                assert await asyncio.to_thread(writing.wait, 10)
-                for path in ("/", "/login", "/api/me", "/api/state"):
-                    call = Call(app, "GET", path, token=staying)
-                    assert await call.reply() == 200, path
+                assert await asyncio.to_thread(started.wait, 10)
+                for other in ("/", "/login", "/api/me", "/api/state"):
+                    call = Call(app, "GET", other, token=staying)
+                    assert await call.reply() == 200, other
                     await call.finish()
-                assert not logout.task.done()
+                assert not held.task.done()
             finally:
                 disk.set()
-            assert await logout.reply() == 303
-            await logout.finish()
+            assert await held.reply() == status
+            await held.finish()
 
     asyncio.run(main())
 

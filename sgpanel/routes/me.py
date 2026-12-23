@@ -169,7 +169,7 @@ async def api_me(request: Request, principal: Principal = Depends(current_princi
 
 
 @router.get("/api/me/sessions")
-async def api_my_sessions(
+def api_my_sessions(
     request: Request,
     principal: Principal = Depends(current_principal),
     limit: int = Query(50, ge=1),

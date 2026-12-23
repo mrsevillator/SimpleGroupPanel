@@ -2629,15 +2629,11 @@ def api_icon_png(
 ) -> Response:
     """PNG del icono de esa clase; 404 si no existe o el nombre no es válido."""
     try:
-        target = _central(request).icons.path(classname)
+        content = _central(request).icons.read(classname)
     except ValueError:
-        target = None
-    if target is None:
+        content = None
+    if content is None:
         raise HTTPException(404, "icono desconocido")
-    try:
-        content = target.read_bytes()
-    except OSError as exc:
-        raise HTTPException(404, "icono desconocido") from exc
     return Response(
         content=content,
         media_type="image/png",

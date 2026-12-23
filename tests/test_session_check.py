@@ -66,6 +66,7 @@ class Call:
         token: str | None = None,
         csrf: str | None = None,
         hold: asyncio.Event | None = None,
+        ip: str = IP,
     ) -> None:
         cookies = []
         headers = [(b"host", b"testserver")]
@@ -79,7 +80,7 @@ class Call:
         scope = {
             "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
             "scheme": "https", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
-            "headers": headers, "client": (IP, 4567), "server": ("testserver", 443),
+            "headers": headers, "client": (ip, 4567), "server": ("testserver", 443),
         }
         self.status: int | None = None
         self.started = asyncio.Event()
@@ -169,7 +170,10 @@ def test_una_consulta_no_espera_al_turno_de_escritura(tmp_path: Path):
 
 
 def test_mientras_una_peticion_espera_el_panel_contesta_a_las_demas(tmp_path: Path):
-    """Un POST espera su turno para guardar la actividad; a los demás se les contesta igual."""
+    """45 POST esperan su turno para guardar la actividad; a los demás se les contesta igual.
+
+    Son más que los 40 hilos con los que se contesta: si esperasen ahí, no quedaría ninguno libre.
+    """
     cfg = steam_config(tmp_path)
     app = build_app(cfg)
     seed_user(cfg.db_path, MEMBER, "Miembro")
@@ -180,14 +184,17 @@ def test_mientras_una_peticion_espera_el_panel_contesta_a_las_demas(tmp_path: Pa
         async with app.router.lifespan_context(app):
             warm_pool(cfg.db_path)
             with writing(cfg.db_path):
-                post = Call(app, "POST", "/api/session/touch", token=token_post, csrf=CSRF)
+                posts = [
+                    Call(app, "POST", "/api/session/touch", token=token_post, csrf=CSRF, ip=f"203.0.113.{n}")
+                    for n in range(45)
+                ]
                 otra = Call(app, "GET", "/", token=token_otra)
                 login = Call(app, "GET", "/login")
                 assert await otra.reply() == 200
                 assert await login.reply() == 200
-                assert not post.task.done()  # sigue esperando su turno
-            assert await post.reply() == 200
-            for call in (post, otra, login):
+                assert not any(post.task.done() for post in posts)  # siguen esperando su turno
+            assert {await post.reply() for post in posts} == {200}
+            for call in (*posts, otra, login):
                 await call.finish()
 
     asyncio.run(main())

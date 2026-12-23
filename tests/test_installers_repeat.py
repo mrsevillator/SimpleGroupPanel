@@ -1829,6 +1829,8 @@ def test_the_script_of_the_guide_moves_the_panel_to_an_account_without_privilege
         Set-LocalUser svc-sgpanel -Password (ConvertTo-SecureString $env:SECRET -AsPlainText -Force)
         Stop-ScheduledTask SimpleGroupPanel
         while ((Get-ScheduledTask SimpleGroupPanel).State -eq 'Running') { Start-Sleep -Milliseconds 250 }
+        # El panel tarda algo más en cerrarse. Mientras tenga abierto panel.log, la tarea nueva no arranca.
+        while (Get-Process sgpanel-server -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 }
         $service = New-Object -ComObject Schedule.Service; $service.Connect()
         $tasks = $service.GetFolder('\\')
         $xml = $tasks.GetTask('SimpleGroupPanel').Xml.Replace('>Password<', '>S4U<')

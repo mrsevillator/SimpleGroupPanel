@@ -7,8 +7,8 @@ Cubre lo que se puede comprobar sin administrador ni una máquina de verdad:
 - la comprobación final del panel no usa `curl.exe` (Schannel) y fija el certificado;
 - `install-agent.ps1` deriva carpeta/tarea/puerto/id del `-ServerId`, escribe
   `[map] world_size` con su tabla y para el proceso por ruta exacta;
-- `New-PanelServiceAccount.ps1` no borra la tarea anterior antes de registrar la nueva,
-  no se pasa de los 48 caracteres de `New-LocalUser` y da lectura explícita a `panel.toml`;
+- `New-PanelServiceAccount.ps1` no se pasa de los 48 caracteres de `New-LocalUser` y
+  da lectura explícita a `panel.toml` (su comportamiento, en `test_install_service_account.py`);
 - la documentación cuenta lo mismo.
 """
 
@@ -211,42 +211,12 @@ def test_install_agent_stops_the_process_by_exact_executable_path():
 # -- New-PanelServiceAccount.ps1 --------------------------------------------
 
 
+@needs_powershell
 def test_service_account_description_fits_new_localuser_limit():
     """`New-LocalUser` rechaza descripciones de más de 48 caracteres."""
-    script = _text(SERVICE_PS1)
+    description = powershell(f". '{SERVICE_PS1.as_posix()}'; Get-AccountDescription")
 
-    descriptions = re.findall(r'-Description\s+"([^"]*)"', script)
-    assert descriptions, "no se encontró la descripción de la cuenta"
-    for description in descriptions:
-        assert len(description) <= 48, f"{description!r} tiene {len(description)} caracteres"
-
-
-def test_service_account_registers_the_new_task_before_deleting_the_old_one():
-    """El fallo: con S4U «Acceso denegado», decía «Hecho», salía con 0 y la tarea anterior ya no estaba."""
-    script = _text(SERVICE_PS1)
-
-    register = script.index("Register-ScheduledTask -TaskName $TaskName -Action $action")
-    # La definición anterior se guarda (para restaurarla) antes de tocar la tarea.
-    assert script.index("Export-ScheduledTask") < register
-    # Nada de borrar la tarea antes de registrar la nueva.
-    assert "Unregister-ScheduledTask" not in script.split("function Restore-PanelTask")[0]
-    # El registro con -Force sobreescribe sin dejar un hueco.
-    assert re.search(r"Register-ScheduledTask[^\n]*-Force", script) or "-Force " in script
-    # Y si falla: mensaje claro, restauración y código distinto de 0.
-    assert "catch {" in script
-    assert "Restore-PanelTask $previousXml" in script
-    assert re.search(r"no se pudo registrar la tarea[\s\S]{0,1200}?exit 1", script), "no sale con error"
-
-
-def test_service_account_offers_the_password_logon_prompted_never_as_a_plain_parameter():
-    """Alternativa documentada al S4U: contraseña pedida con Read-Host -AsSecureString."""
-    script = _text(SERVICE_PS1)
-
-    assert "[switch]$Password" in script
-    assert "[string]$Password" not in script, "la contraseña no se acepta en claro por parámetro"
-    assert "Read-Host -AsSecureString" in script
-    assert "-LogonType S4U" in script
-    assert "-User $Account -Password $secure" in script
+    assert 0 < len(description) <= 48, f"{description!r} tiene {len(description)} caracteres"
 
 
 def test_service_account_grants_read_on_panel_toml_of_a_non_inheriting_install():

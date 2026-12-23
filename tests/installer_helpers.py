@@ -50,6 +50,10 @@ def unzipped_release(folder: Path) -> Path:
     make_server_exe(folder)
     for name in ("install-windows.ps1", "install-agent.ps1", "install.cmd", "uninstall.cmd", "LEEME.txt"):
         shutil.copy(DEPLOY / name, folder / name)
+    guide = folder / "v3-deploy"
+    guide.mkdir()
+    for name in ("Caddyfile", "DEPLOY.md", "New-PanelServiceAccount.ps1"):
+        shutil.copy(DEPLOY / name, guide / name)
     return folder
 
 

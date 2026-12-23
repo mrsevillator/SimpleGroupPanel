@@ -1,17 +1,18 @@
 # Despliegue en el servidor: Caddy, dominio dinámico y cuenta de servicio
 
 Receta para el servidor Windows que ya tiene DayZ y el panel V2 instalado
-(`C:\SGPanel`, ver `deploy/LEEME.txt`). Al terminar, el panel se abre en
+(`C:\SGPanel`, ver `LEEME.txt`). Al terminar, el panel se abre en
 `https://<tu-dominio>` con certificado de Let's Encrypt, solo se entra con Steam
 y el proceso corre con una cuenta local sin privilegios, no como SYSTEM.
 
-Lo que hay en esta carpeta:
+Lo que hay en esta carpeta, que en el zip se llama `v3-deploy` y al instalar queda
+en `C:\SGPanel\v3-deploy`:
 
 | Fichero | Para qué |
 |---|---|
-| `deploy/Caddyfile` | Vhost de Caddy: 80/443, certificado automático, `X-Forwarded-For` y cabeceras. |
-| `deploy/New-PanelServiceAccount.ps1` | Crea la cuenta de servicio, sus permisos y la tarea que arranca el panel. |
-| `deploy/DEPLOY.md` | Este documento. |
+| `Caddyfile` | Vhost de Caddy: 80/443, certificado automático, `X-Forwarded-For` y cabeceras. |
+| `New-PanelServiceAccount.ps1` | Crea la cuenta de servicio, sus permisos y la tarea que arranca el panel. |
+| `DEPLOY.md` | Este documento. |
 
 Nada de esto se ejecuta solo: los pasos los lanzas tú. Los nombres
 (`panel.example.duckdns.org`, `C:\SGPanel`, `C:\DayZServer`, `76561190000000001`)
@@ -102,8 +103,8 @@ New-Item -ItemType Directory -Force C:\Caddy, C:\Caddy\logs | Out-Null
 # Devuelve directamente el binario: -o C:\Caddy\caddy.exe
 curl.exe -L -o C:\Caddy\caddy.exe "https://caddyserver.com/api/download?os=windows&arch=amd64"
 C:\Caddy\caddy.exe version
-Copy-Item C:\SGPanel\deploy\Caddyfile C:\Caddy\Caddyfile -Force   # o desde el repo
-notepad C:\Caddy\Caddyfile                                        # dominio y correo
+Copy-Item C:\SGPanel\v3-deploy\Caddyfile C:\Caddy\Caddyfile -Force   # o desde el repo
+notepad C:\Caddy\Caddyfile                                           # dominio y correo
 ```
 
 Si en vez de la API descargas el zip de la página de releases de Caddy
@@ -275,14 +276,15 @@ permisos sobre lo que lee y escribe.
 El script hace tres cosas y nada más: crea la cuenta (por defecto
 `svc-sgpanel`, un usuario local normal), le da las ACL y registra la tarea. Usa
 SID (no nombres) para las ACL, así que funciona igual en Windows en cualquier
-idioma, y se puede repetir: reemplaza la tarea y los permisos.
+idioma, y se puede repetir: reemplaza la tarea y los permisos. Al acabar para el
+panel y lo arranca con la cuenta nueva: son unos segundos.
 
 ```powershell
 # 1) Plan, sin tocar nada (no hace falta ser administrador):
-powershell -ExecutionPolicy Bypass -File C:\SGPanel\deploy\New-PanelServiceAccount.ps1 -DryRun
+powershell -ExecutionPolicy Bypass -File C:\SGPanel\v3-deploy\New-PanelServiceAccount.ps1 -DryRun
 
 # 2) De verdad, en una PowerShell de administrador:
-powershell -ExecutionPolicy Bypass -File C:\SGPanel\deploy\New-PanelServiceAccount.ps1 `
+powershell -ExecutionPolicy Bypass -File C:\SGPanel\v3-deploy\New-PanelServiceAccount.ps1 `
     -InstallDir C:\SGPanel `
     -ProfileDir C:\DayZServer\profiles `
     -PlayersDb  C:\DayZServer\mpmissions\dayzOffline.chernarusplus\storage_1\players.db
@@ -300,31 +302,30 @@ Qué puede tocar la cuenta (y nada más):
 | `C:\DayZServer\profiles\SimpleGroup\admin` | Modificar | `inbox/` de órdenes, `outbox/`, `status.json` |
 | carpeta de `players.db` y el propio `players.db` | Modificar | leer el personaje y el reset (`DELETE FROM Players`); SQLite crea ahí `-journal`/`-wal` |
 
-Lo que **no** tiene: no es administrador, no es SYSTEM, no puede iniciar sesión
-en el escritorio ni por escritorio remoto, y no tiene contraseña guardada (la
-tarea usa logon S4U, «no guardar contraseña»). Si el servidor DayZ corre con otra
+Lo que **no** tiene: no es administrador, no es SYSTEM y no puede iniciar sesión
+en el escritorio ni por escritorio remoto. Si el servidor DayZ corre con otra
 cuenta, dale también acceso a `SimpleGroup\admin` para que mod y panel compartan
 el canal de órdenes (normalmente ya lo tiene).
 
-**Si el registro con S4U falla.** El script registra la tarea nueva **antes** de
-borrar la anterior: si el Programador de tareas devuelve «Acceso denegado», no
-se queda sin tarea (la anterior se conserva o se restaura), imprime el motivo y
-**sale con código distinto de 0**. Casi siempre es que a la cuenta le falta
-«Iniciar sesión como tarea por lotes»:
+**Su contraseña no la ve nadie.** Es aleatoria: el script la genera y se la da al
+Programador de tareas, que la guarda en el Administrador de credenciales de Windows.
+No sale en la consola ni queda en ningún fichero del panel. Cada vez que repites el
+script pone otra. Si la cuenta la usa otra tarea, por ejemplo la de otro panel, esa
+dejaría de arrancar, así que el script se para sin tocar nada: usa otra cuenta con
+`-Account`, o repítelo con `-Password` y escribe la que ya tiene, que no se cambia.
+
+**Si la cuenta ya existía y no la creó este script**, su contraseña no se cambia. El
+script se para sin tocar nada y hay que repetirlo con `-Password`, que la pide sin
+enseñarla:
 
 ```powershell
-# Arreglarlo y repetir:
-secpol.msc    # Seguridad local > Asignación de derechos de usuario > «Iniciar sesión como tarea por lotes»: añade svc-sgpanel
-powershell -ExecutionPolicy Bypass -File C:\SGPanel\deploy\New-PanelServiceAccount.ps1 -ProfileDir C:\DayZServer\profiles -PlayersDb C:\DayZServer\mpmissions\dayzOffline.chernarusplus\storage_1\players.db
-
-# O registrar la tarea con la contraseña de la cuenta (la pide Read-Host -AsSecureString;
-# no hay parámetro para pasarla en claro y nunca se escribe en el script):
-powershell -ExecutionPolicy Bypass -File C:\SGPanel\deploy\New-PanelServiceAccount.ps1 -Password -ProfileDir C:\DayZServer\profiles -PlayersDb C:\DayZServer\mpmissions\dayzOffline.chernarusplus\storage_1\players.db
+powershell -ExecutionPolicy Bypass -File C:\SGPanel\v3-deploy\New-PanelServiceAccount.ps1 -Password `
+    -ProfileDir C:\DayZServer\profiles `
+    -PlayersDb  C:\DayZServer\mpmissions\dayzOffline.chernarusplus\storage_1\players.db
 ```
 
-Si la cuenta la creó el propio script (contraseña aleatoria que no se guarda) y
-usas `-Password`, tecleará esa contraseña como la de la cuenta: es la que
-guardará el Programador de tareas. Si la cuenta ya existía, se usa la suya.
+**Si la tarea no se puede registrar**, la que había se queda como estaba y el panel
+sigue en marcha. El script dice el motivo y sale con un código distinto de 0.
 
 Si el mod todavía no ha creado `SimpleGroup\admin`, el script avisa: repítelo
 cuando exista (o créala tú y vuelve a ejecutarlo).
@@ -357,8 +358,11 @@ mano (o usar `-NoTask`), lo que hace es:
 - acción: `cmd.exe /c ""C:\SGPanel\sgpanel-server.exe" --config "C:\SGPanel\panel.toml" >> "C:\SGPanel\data\panel.log" 2>&1"`,
   carpeta de trabajo `C:\SGPanel`;
 - desencadenador: al iniciar el sistema;
-- principal: la cuenta de servicio, logon S4U, **sin** «ejecutar con privilegios
-  más altos» (RunLevel Limited);
+- cuenta: la de servicio, con su contraseña y **sin** «ejecutar con los privilegios
+  más altos» (RunLevel Limited). Ponle antes una que sepas, con
+  `Set-LocalUser svc-sgpanel -Password (Read-Host -AsSecureString)`. No marques la
+  opción de no almacenar la contraseña (S4U): al parar la tarea, el panel seguiría
+  en marcha;
 - configuración: `StartWhenAvailable`, 999 reinicios cada minuto, instancia
   única.
 
@@ -415,8 +419,9 @@ Start-ScheduledTask -TaskName SimpleGroupPanel
 ```
 
 Hazla antes del primer arranque en modo Steam y después con la periodicidad que
-quieras (una tarea programada más, con la misma cuenta de servicio). Los backups
-de los reset de personaje ya los guarda el panel en `data\backups\`.
+quieras, con otra tarea programada que corra como SYSTEM. Si usa un `.ps1`, guárdalo
+en una carpeta que solo puedan cambiar los administradores. Los backups de los reset
+de personaje ya los guarda el panel en `data\backups\`.
 
 ## 9. Volver atrás
 
@@ -461,7 +466,8 @@ volver a entrar por IP. La huella del certificado vuelve a estar en
 | La página sale sin estilos ni scripts | Alguien añadió una `Content-Security-Policy` en Caddy: quítala, la pone el panel. |
 | Todas las IP de la auditoría son 127.0.0.1 | Falta `header_up X-Forwarded-For` o `trusted_proxies` no incluye `127.0.0.1/32`. |
 | 429 sin venir a cuento | `[ratelimit] per_ip_per_minute` bajo, o mucho tráfico desde una sola IP (NAT). Súbelo y reinicia. |
-| La tarea no arranca con `0x41303` o similar | La cuenta no tiene «Iniciar sesión como tarea por lotes»: `secpol.msc` → Asignación de derechos de usuario. |
+| La tarea no arranca con `0x41303` o similar | Alguien le ha cambiado la contraseña a la cuenta: repite el script del paso 5. O la cuenta no tiene «Iniciar sesión como tarea por lotes»: `secpol.msc` → Asignación de derechos de usuario. |
+| El script del paso 5 no registra la tarea y da `0x80070520` | Este Windows no deja guardar contraseñas. En `secpol.msc` → Directivas locales → Opciones de seguridad, deshabilita «Acceso a redes: no permitir el almacenamiento de contraseñas y credenciales para la autenticación de la red» y repite el script. |
 | El panel arranca pero no ve `groups.json`/`players.db` | Comprueba que `players_db` apunta al `storage_N` de la misión y que la cuenta puede leer su subcarpeta `SimpleGroup`. Usa `-InstanceId N` en los instaladores para otra instancia. Verifica los permisos del paso 5. |
 
 ## 11. Qué cambia respecto a la V2

@@ -734,8 +734,7 @@ def test_the_installer_of_the_same_folder_says_it_brings_no_new_program(
     folder = tmp_path / "SGPanel-Agent-nexo-1"
     config = _installed(folder, _config_for(script, server), token=TOKEN)
     before = config.read_bytes()
-    for file in release.iterdir():
-        shutil.copy(file, folder / file.name)
+    shutil.copytree(release, folder, dirs_exist_ok=True)
 
     result = run_installer(folder / script, *_switches(script), "-InstallDir", f"{folder}\\")
 
@@ -1434,9 +1433,9 @@ def _as_local_service(orders: dict[str, str]) -> dict[str, str]:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _install_at_the_default_folder(source: Path, server: DayzServer) -> subprocess.CompletedProcess:
+def _install_at_the_default_folder(source: Path, server: DayzServer, port: int | None = None) -> subprocess.CompletedProcess:
     return run_installer(
-        source / PANEL, "-DayZDir", server.dir, "-ProfileDir", server.profiles, "-Port", _free_port(),
+        source / PANEL, "-DayZDir", server.dir, "-ProfileDir", server.profiles, "-Port", port or _free_port(),
         "-PasswordFromStdin", stdin="una-contrasena-larga\n",
     )
 
@@ -1523,9 +1522,105 @@ def test_a_panel_in_the_folder_of_dayz_leaves_it_open(release: Path, server: Day
     assert {path: after[path] for path in before} == before
 
 
-def _give_access_to_the_service_account(folder: Path) -> None:
-    result = run_installer(DEPLOY / "New-PanelServiceAccount.ps1", "-InstallDir", folder, "-NoTask")
-    assert result.returncode == 0, _output(result)
+def _panel_processes() -> dict[str, str]:
+    """El número de cada proceso del panel y la cuenta con la que corre."""
+    lines = powershell(
+        "Get-CimInstance Win32_Process -Filter \"Name = 'sgpanel-server.exe'\" | ForEach-Object {"
+        " \"$($_.ProcessId)|\" + (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }"
+    )
+    return dict(line.split("|") for line in lines.splitlines())
+
+
+@pytest.fixture
+def no_service_account() -> Iterator[None]:
+    """Una máquina sin la cuenta de la guía. Al acabar se borra."""
+    remove = "Get-LocalUser | Where-Object Name -eq svc-sgpanel | Remove-LocalUser"
+    powershell(remove)
+    yield
+    powershell(remove)
+
+
+@on_a_clean_machine
+def test_the_script_of_the_guide_moves_the_panel_to_an_account_without_privileges(
+    release: Path, server: DayzServer, tmp_path: Path, no_service_account: None, default_folder: Path
+):
+    """Crea la cuenta y la tarea, y el panel contesta con ella. Si Windows no deja registrarla, sigue el de antes."""
+    port = _free_port()
+    installed = _install_at_the_default_folder(release, server, port)
+    assert installed.returncode == 0, _output(installed) + _log(default_folder)
+
+    def script(*arguments: object) -> subprocess.CompletedProcess:
+        return run_installer(
+            default_folder / "v3-deploy" / "New-PanelServiceAccount.ps1",
+            "-ProfileDir", server.profiles, "-PlayersDb", server.players_db, *arguments,
+        )
+
+    def assert_running_as(account: str) -> None:
+        assert _answers(f"https://127.0.0.1:{port}/login"), _log(default_folder)
+        assert set(_panel_processes().values()) == {account}
+        assert _task("SimpleGroupPanel") == f"SimpleGroupPanel|{account}|Running"
+
+    def refused(account: str) -> None:
+        """Con la cuenta deshabilitada la tarea no se puede registrar. El panel de antes ni se para."""
+        powershell("Disable-LocalUser svc-sgpanel")
+        before = _panel_processes()
+        result = script()
+        assert result.returncode == 1 and "Hecho" not in result.stdout, _output(result)
+        assert _panel_processes() == before
+        assert_running_as(account)
+        powershell("Enable-LocalUser svc-sgpanel")
+
+    def accepted() -> None:
+        before = _panel_processes()
+        result = script()
+        assert result.returncode == 0, _output(result) + _log(default_folder)
+        assert_running_as("svc-sgpanel")
+        assert _panel_processes() != before, "sigue en marcha el de antes"
+
+    assert script("-NoTask").returncode == 0
+    refused("SYSTEM")
+    powershell("Remove-LocalUser svc-sgpanel")
+    accepted()
+    accepted()
+    # Una tarea registrada a mano sin guardar la contraseña (S4U): al pararla, el panel sigue vivo y ocupa el puerto.
+    powershell(
+        """
+        Set-LocalUser svc-sgpanel -Password (ConvertTo-SecureString $env:SECRET -AsPlainText -Force)
+        Stop-ScheduledTask SimpleGroupPanel
+        while ((Get-ScheduledTask SimpleGroupPanel).State -eq 'Running') { Start-Sleep -Milliseconds 250 }
+        $service = New-Object -ComObject Schedule.Service; $service.Connect()
+        $tasks = $service.GetFolder('\\')
+        $xml = $tasks.GetTask('SimpleGroupPanel').Xml.Replace('>Password<', '>S4U<')
+        [void]$tasks.RegisterTask('SimpleGroupPanel', $xml, 6, 'svc-sgpanel', $env:SECRET, 2)
+        Start-ScheduledTask SimpleGroupPanel
+        """,
+        SECRET=f"aA1!{uuid.uuid4()}",
+    )
+    kind = "(Get-ScheduledTask SimpleGroupPanel).Principal | ForEach-Object { \"$($_.LogonType)|$($_.RunLevel)\" }"
+    assert powershell(kind) == "S4U|Limited"
+    assert_running_as("svc-sgpanel")
+    accepted()
+
+    # Sin privilegios, sin ningún grupo y sin poder abrir una sesión.
+    assert powershell(kind) == "Password|Limited"
+    sid = powershell("(Get-LocalUser svc-sgpanel).SID.Value")
+    policy = tmp_path / "derechos.inf"
+    groups = powershell(
+        f"secedit /export /areas USER_RIGHTS /cfg '{policy}' | Out-Null;"
+        "(Get-LocalGroup | Where-Object {"
+        f" Get-LocalGroupMember $_ -ErrorAction SilentlyContinue | Where-Object {{ $_.SID.Value -eq '{sid}' }} }}).Name"
+    )
+    assert groups == ""
+    rights = policy.read_text(encoding="utf-16").splitlines()
+    assert {line.split(" = ")[0] for line in rights if sid in line or "svc-sgpanel" in line} == {
+        "SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyRemoteInteractiveLogonRight",
+    }
+    assert _who_writes(default_folder, outside=default_folder / "data") <= ADMINS
+
+
+def _run_the_service_account_script(folder: Path, *arguments: object) -> None:
+    result = run_installer(DEPLOY / "New-PanelServiceAccount.ps1", "-InstallDir", folder, *arguments)
+    assert result.returncode == 0, _output(result) + _log(folder)
 
 
 @on_a_clean_machine
@@ -1547,14 +1642,6 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
     (folder / "data" / "panel.db").unlink()
     exe, log = folder / "sgpanel-server.exe", folder / "data" / "panel.log"
     exe.write_bytes((release / "sgpanel-server.exe").read_bytes())
-    password = f"aA1!{uuid.uuid4()}"
-    if by_hand:
-        principal = "-Principal (New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited)"
-    else:
-        _give_access_to_the_service_account(folder)
-        # La tarea se registra con contraseña: sin ella, el Windows del CI no deja hacerlo para otra cuenta.
-        powershell("Set-LocalUser svc-sgpanel -Password (ConvertTo-SecureString $env:SECRET -AsPlainText -Force)", SECRET=password)
-        principal = "-User svc-sgpanel -Password $env:SECRET -RunLevel Limited"
 
     def install_cmd() -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -1565,15 +1652,18 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
         )
 
     try:
-        powershell(
-            rf"""
-            $command = '/c ""{exe}" --config "{config}" >> "{log}" 2>&1"'
-            $action = New-ScheduledTaskAction -Execute cmd.exe -Argument $command -WorkingDirectory '{folder}'
-            Register-ScheduledTask -TaskName SimpleGroupPanel -Action $action {principal} | Out-Null
-            Start-ScheduledTask -TaskName SimpleGroupPanel
-            """,
-            SECRET=password,
-        )
+        if by_hand:
+            powershell(
+                rf"""
+                $command = '/c ""{exe}" --config "{config}" >> "{log}" 2>&1"'
+                $action = New-ScheduledTaskAction -Execute cmd.exe -Argument $command -WorkingDirectory '{folder}'
+                $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited
+                Register-ScheduledTask -TaskName SimpleGroupPanel -Action $action -Principal $principal | Out-Null
+                Start-ScheduledTask -TaskName SimpleGroupPanel
+                """
+            )
+        else:
+            _run_the_service_account_script(folder)
         assert _answers(login), _log(folder)
         account = _task("SimpleGroupPanel").split("|")[1]
         assert account != "SYSTEM"
@@ -1601,7 +1691,7 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(
                 powershell(command)
             (folder / "otra.dll").unlink(missing_ok=True)
             if not by_hand:
-                _give_access_to_the_service_account(folder)  # el script de la guía se puede repetir después
+                _run_the_service_account_script(folder, "-NoTask")  # el script de la guía se puede repetir después
             assert _who_writes(folder, outside=folder / "data") <= ADMINS
         if by_hand:
             # Sin la tarea se registra otra. Los datos siguen siendo de la cuenta de antes, y no estorban.

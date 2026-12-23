@@ -186,14 +186,17 @@ CREATE TABLE IF NOT EXISTS user_sessions (
 - Vence por inactividad cuando `now - last_activity > idle_minutes`, y en absoluto cuando
   `now - created_at > absolute_hours`. La hora de cierre registrada es la del vencimiento que llegue antes
   (`min(last_activity + idle, created_at + absolute)`), no la de detección.
+- **Comprobar la sesión es leer.** Va en cada petición, en un hilo aparte, y no pide el turno de escritura ni espera
+  al disco. Solo se escribe con actividad humana o si la sesión ha vencido.
 - **Transacciones** (SQLite, `BEGIN IMMEDIATE`): abrir sesión comprueba `users.disabled` dentro de la misma
-  transacción que inserta; deshabilitar un usuario cierra sus sesiones en la misma transacción. Validar, `touch`
-  y cerrar re-leen `last_activity`, `created_at` y `ended_at` **dentro** de la transacción que escribe: un barrido
+  transacción que inserta; deshabilitar un usuario cierra sus sesiones en la misma transacción. `touch`, cerrar y dar
+  por vencida re-leen `last_activity`, `created_at` y `ended_at` **dentro** de la transacción que escribe: un barrido
   no cierra con una `last_activity` vieja si un `touch` entró antes. El `session_end` de auditoría se escribe en
   esa misma transacción (con el escritor de §6).
 - **Actividad humana**: los POST de acción y `POST /api/session/touch` (el frontend lo envía con interacción
   real, como mucho una vez por minuto). Los GET de sondeo (`/api/state`, `/api/incidents`, ...) solo actualizan
-  `last_seen`.
+  `last_seen`, como mucho cada 15 s y después de contestar; si no se puede guardar, se registra y la petición
+  sigue adelante.
 - Barrido: tarea en `lifespan` cada 30 s y al arrancar; cierra las vencidas y registra el evento de auditoría
   (`session_end`, motivo). Cerrar una sesión es idempotente: la primera transición gana (`UPDATE ... WHERE
   ended_at IS NULL`) y solo esa escribe auditoría.
@@ -440,7 +443,9 @@ def open_session(db: Path, steam64: str, kind: str, ip: str, user_agent: str, no
                  write: AuditWriter) -> tuple[str, SessionInfo]
     # comprueba users.disabled (si existe la tabla) en la misma transacción; deshabilitado -> PermissionError
 def validate(db: Path, token: str | None, now: float, idle_s: float, absolute_s: float,
-             activity: bool, write: AuditWriter) -> SessionInfo | None   # vencida -> la cierra (evento) y None
+             activity: bool, write: AuditWriter, seen: set[str] | None = None) -> SessionInfo | None
+    # seen: apunta ahí la sesión, para guardar su last_seen después de contestar
+    # vencida -> la cierra (evento) y None
 def close(db: Path, session_id: str, reason: str, at: float, actor: Actor, write: AuditWriter) -> bool
     # True solo si la cerró esta llamada
 def close_all_in_tx(conn: sqlite3.Connection, steam64: str, now: float, reason: str, actor: Actor,

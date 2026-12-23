@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
 from . import (
@@ -202,6 +203,7 @@ class NetGate:
       (`netguard.MAX_PENDING_BODIES_PER_IP`, 4) → 429 la que sobra. Revisión de Sol R2 (P0):
       sustituye al cupo global de Uvicorn, que dejaba al panel en 503 a merced de una sola IP.
       El cupo se libera al terminar la lectura, no al responder.
+    - Con la respuesta ya enviada, guarda a qué hora se vio cada sesión (`_store_seen`).
 
     En modo `password` (compatibilidad V2) solo se resuelve la IP y se aplica el tope de cuerpo:
     la V2 no tenía límite de peticiones y su comportamiento no cambia (el cupo de subidas
@@ -233,6 +235,9 @@ class NetGate:
         self.enforce_rate = cfg.auth_mode == "steam"
         # Subidas con el cuerpo pendiente, por IP. Vive en el bucle de eventos (mismo hilo).
         self._pending_bodies: dict[str, int] = {}
+        # Sesiones vistas con la hora por guardar, y si ya se están guardando. También en el bucle.
+        self._seen: dict[str, float] = {}
+        self._storing_seen = False
 
     @staticmethod
     def _carries_body(method: str, headers: Headers) -> bool:
@@ -276,7 +281,7 @@ class NetGate:
         # llamada como `http.disconnect` y cortaba cualquier
         # `StreamingResponse` (la descarga de Chatty) tras el primer trozo.
         if not self._carries_body(scope.get("method", ""), headers):
-            await self.app(scope, receive, send)
+            await self._serve(scope, receive, send)
             return
 
         # Revisión de Sol R2 (P0): cupo POR IP de lecturas de cuerpo pendientes. Una IP sin
@@ -321,7 +326,35 @@ class NetGate:
             delivered = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        await self.app(scope, replay, send)
+        await self._serve(scope, replay, send)
+
+    async def _serve(self, scope, receive, send) -> None:
+        """La petición y, cuando el cliente ya tiene su respuesta, la hora a la que se vio su sesión.
+
+        `deps._steam_principal` apunta la sesión en `request.state.seen_sessions`. Guardar su hora
+        escribe en la base y puede esperar al disco; aquí ya no hace esperar a nadie. La petición no
+        se da por acabada hasta entonces, así que el apagado también espera a que quede guardada.
+        """
+        seen: set[str] = set()
+        scope["state"]["seen_sessions"] = seen
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            # La hora de acabar: con la de empezar, una descarga lenta dejaría `last_seen` más viejo
+            # de lo que ya lo guardaron otras peticiones.
+            self._seen.update(dict.fromkeys(seen, self.clock()))
+            if self._seen and not self._storing_seen:
+                await self._store_seen()
+
+    async def _store_seen(self) -> None:
+        """Guarda lo apuntado por turnos: con el disco parado espera un hilo, no uno por petición."""
+        self._storing_seen = True
+        try:
+            while self._seen:
+                seen, self._seen = self._seen, {}
+                await run_in_threadpool(sessions.store_seen, self.cfg.db_path, seen)
+        finally:
+            self._storing_seen = False
 
 
 class Panel:

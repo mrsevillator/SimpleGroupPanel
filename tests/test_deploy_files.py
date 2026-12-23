@@ -11,9 +11,11 @@ prueba con `-DryRun` y por dot-sourcing, nunca creando una cuenta de verdad.
 
 from __future__ import annotations
 
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -349,3 +351,19 @@ def test_the_loot_zones_named_in_the_example_config_are_in_the_zip():
     assert (root / "maps/chernarus-loot/loot-tiers.json").is_file()
     assert "maps\\chernarus-loot" in build
     # Que el instalador la deje junto a panel.toml se prueba en test_installers_repeat.py.
+
+
+@needs_powershell
+def test_the_build_refuses_any_python_but_the_pinned_one(tmp_path):
+    """El CI empaqueta con la versión de build/.python-version: con otra, lo publicado no sería lo probado."""
+    for name in ("build", "sgpanel"):
+        (tmp_path / name).mkdir()
+    shutil.copy(ROOT / "build" / "build.ps1", tmp_path / "build")
+    (tmp_path / "build" / ".python-version").write_text("0.0.0\n", encoding="ascii")
+    (tmp_path / "sgpanel" / "__init__.py").write_text('__version__ = "0"\n', encoding="ascii")
+
+    run = _powershell(f"& '{tmp_path / 'build' / 'build.ps1'}' -BasePython '{sys.executable}'")
+
+    assert run.returncode != 0
+    assert f"hace falta Python 0.0.0 y '{sys.executable}' es la {platform.python_version()}" in run.stdout
+    assert not (tmp_path / "build" / ".venv-build").exists()

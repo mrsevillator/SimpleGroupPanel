@@ -38,7 +38,7 @@ Diseño [DESIGN]:
    - huella correcta → reenvía y devuelve 200 de `/login` de un `sgpanel` real arrancado en el test (o un HTTPS stub con cert generado por `sgpanel.tls`);
    - huella incorrecta → ninguna petición llega al servidor (contador del stub = 0) y el proxy responde 502 con el aviso;
    - login completo a través del proxy (cookie de sesión + CSRF) y `/api/state` → 200.
-2. Build reproducible: `build\build.ps1` crea venv de build, instala `pyinstaller`, genera los dos zips en `dist\`. Exit 0.
+2. Build reproducible: `build\build.ps1` crea desde cero el venv de build con el Python de `build\.python-version` (con otro se niega; el CI usa el mismo), instala `pyinstaller`, genera los dos zips en `dist\`. Exit 0.
 3. Humo del servidor empaquetado: `sgpanel-server.exe check-config --config <toml de prueba>` → 0; arrancarlo con config de prueba en puerto libre → `curl.exe -sk https://127.0.0.1:<p>/login` 200; cerrarlo.
 4. Humo del cliente empaquetado: `sgpanel-client.exe --selftest --host 127.0.0.1 --port <p> --fingerprint <huella>` (modo sin GUI que arranca el proxy, hace GET `/login` por él y sale 0/≠0) contra el servidor del punto 3; y con huella falsa → ≠0.
 5. `install-windows.ps1` pasa `-NoTask -NoFirewall` contra carpetas de prueba (DayZDir/ProfileDir falsos con `SimpleGroup\groups.json` y un `BEServer_x64.cfg` con `RConPassword x` y `RConPort 2399`), con contraseña por stdin o parámetro de prueba `-PasswordFromStdin` (solo para tests), y el `panel.toml` resultante valida con `check-config` y contiene `port = 2399` en `[rcon]`.

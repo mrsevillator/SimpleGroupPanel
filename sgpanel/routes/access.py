@@ -48,8 +48,9 @@ from ..deps import (
     require_owner,
     require_perm,
 )
+from ..turns import ActionRoute
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 STEAM_ONLY = "solo en modo steam"
 
@@ -133,9 +134,9 @@ def in_tx_rule(
 ) -> users.Authorizer:
     """La regla de §4 re-evaluada con la transacción de ``users.grant``/``revoke`` abierta.
 
-    Entre que la dependencia construye el ``Principal`` y la escritura hay una
-    lectura de cuerpo que cede el bucle (hallazgo 4 de Sol): los permisos, el
-    ``disabled`` e incluso la sesión del concedente pueden haber cambiado. Aquí
+    Entre que la dependencia construye el ``Principal`` y la escritura, la acción
+    espera su turno (`turns`; hallazgo 4 de Sol): los permisos, el ``disabled`` e
+    incluso la sesión del concedente pueden haber cambiado. Aquí
     se re-leen los tres **con la conexión del llamador**, dentro de su ``BEGIN
     IMMEDIATE`` (`_in_tx_actor`), y se decide con ``perms.can_grant`` otra vez.
     Devuelve ``(ok, motivo)``; ``users`` lo convierte en ``Denied`` y la ruta, en
@@ -301,7 +302,7 @@ async def api_users(request: Request, principal: Principal = Depends(require_per
 
 
 @router.post("/api/users/{steam64}/grants")
-async def api_grant(
+def api_grant(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("perms.grant")),
@@ -310,7 +311,7 @@ async def api_grant(
     require_steam_mode(request)
     require_csrf(request)
     target = _checked_steam64(steam64)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     perm = body.get("perm")
     if not isinstance(perm, str) or not perm.strip():
         raise HTTPException(400, "falta perm")
@@ -346,7 +347,7 @@ async def api_grant(
 
 
 @router.delete("/api/users/{steam64}/grants/{perm}")
-async def api_revoke(
+def api_revoke(
     steam64: str,
     perm: str,
     request: Request,
@@ -385,7 +386,7 @@ async def api_revoke(
 
 
 @router.post("/api/users/{steam64}/disable")
-async def api_disable(
+def api_disable(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_owner),
@@ -394,7 +395,7 @@ async def api_disable(
     require_steam_mode(request)
     require_csrf(request)
     target = _checked_steam64(steam64)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     if "disabled" not in body:
         raise HTTPException(400, "falta disabled")
     disabled = _bool_body(body.get("disabled"))
@@ -456,7 +457,7 @@ async def api_user_alts(
 
 
 @router.post("/api/users/{steam64}/alts")
-async def api_add_user_alt(
+def api_add_user_alt(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("perms.grant")),
@@ -466,7 +467,7 @@ async def api_add_user_alt(
     require_csrf(request)
     target = _checked_steam64(steam64)
     _require_can_touch(request, principal, target)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     value = body.get("steam64")
     if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
         raise HTTPException(400, "falta steam64")
@@ -494,7 +495,7 @@ async def api_add_user_alt(
 
 
 @router.delete("/api/users/{steam64}/alts/{alt}")
-async def api_remove_user_alt(
+def api_remove_user_alt(
     steam64: str,
     alt: str,
     request: Request,

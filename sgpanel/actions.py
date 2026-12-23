@@ -287,7 +287,7 @@ def _adm_latest_event(cfg: Config, uid: str, adm_latest: dict | None):
     if adm_latest is not None:
         return adm_latest.get(uid)
     try:
-        state = adm_source.AdmTailer(cfg.dayz.profile_dir, cfg.dayz.adm_glob, None).poll()
+        state = adm_source.AdmTailer(cfg.dayz.profile_dir, cfg.dayz.adm_glob).poll()
     except Exception:
         return None
     return state.latest.get(uid)

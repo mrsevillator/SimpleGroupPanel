@@ -715,9 +715,9 @@ def _race_body_read(monkeypatch, action) -> None:
     """
     real = access.form_or_json
 
-    async def racing(request):
+    def racing(request):
         action()
-        return await real(request)
+        return real(request)
 
     monkeypatch.setattr(access, "form_or_json", racing)
 

@@ -28,6 +28,7 @@ from . import actions, audit, perms, sessions, users
 from .auditmodel import Actor
 from .auth import csrf_matches
 from .config import Config
+from .turns import run_in_turn
 
 SESSION_COOKIE = "sgp_session"
 CSRF_COOKIE = "sgp_csrf"
@@ -246,9 +247,11 @@ async def _steam_principal(request: Request) -> Principal | None:
     # §5: actividad humana = los POST de acción y `POST /api/session/touch`; todos exigen
     # CSRF, así que la actividad se cuenta solo si el token de la petición es válido.
     activity = request.method.upper() != "GET" and csrf_ok(request)
-    # `run_in_threadpool` y no `asyncio.to_thread`: esos hilos los ocupan los agentes que
-    # esperan órdenes y quien escribe en la base, y con el disco parado se acaban.
-    session, user, granted = await run_in_threadpool(
+    # La actividad se escribe, así que va por turnos: con el disco parado, 40 acciones a la vez
+    # ocuparían todos los hilos con los que se contesta a los demás. Lo que solo lee va en esos, y no
+    # en los de `asyncio.to_thread`, que ocupan los agentes que esperan órdenes.
+    run = run_in_turn if activity else run_in_threadpool
+    session, user, granted = await run(
         _read_principal,
         cfg,
         request.cookies.get(SESSION_COOKIE),
@@ -347,8 +350,8 @@ POLICY_DEPENDENCIES: frozenset[str] = frozenset(
 # -- helpers de petición/respuesta ---------------------------------------
 
 
-async def form_or_json(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+def form_or_json(request: Request) -> dict[str, Any]:
+    raw = request.state.body  # lo ha leído `NetGate`: aquí no se espera a nadie
     if not raw:
         return {}
     content_type = request.headers.get("content-type", "")

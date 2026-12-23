@@ -909,21 +909,21 @@ class HistoryStore:
         if before is not None:
             clauses.append("(at, id) < (?, ?)")
             params.extend(decode_before(before))
-        with self._lock:
-            conn = audit.connect(self.db_path)
-            try:
-                first = conn.execute(
-                    "SELECT at FROM group_events WHERE server_id = ? ORDER BY id ASC LIMIT 1",
-                    (str(server_id),),
-                ).fetchone()
-                rows = conn.execute(
-                    "SELECT id, at, not_before, kind, group_id, group_name, steam64, name, data "
-                    f"FROM group_events WHERE {' AND '.join(clauses)} "
-                    "ORDER BY at DESC, id DESC LIMIT ?",
-                    (*params, size + 1),
-                ).fetchall()
-            finally:
-                conn.close()
+        # Sin `_lock`: lo tiene quien escribe hasta que el disco contesta, y esto se lee en el bucle.
+        conn = audit.connect(self.db_path)
+        try:
+            first = conn.execute(
+                "SELECT at FROM group_events WHERE server_id = ? ORDER BY id ASC LIMIT 1",
+                (str(server_id),),
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT id, at, not_before, kind, group_id, group_name, steam64, name, data "
+                f"FROM group_events WHERE {' AND '.join(clauses)} "
+                "ORDER BY at DESC, id DESC LIMIT ?",
+                (*params, size + 1),
+            ).fetchall()
+        finally:
+            conn.close()
         next_before: str | None = None
         if len(rows) > size:
             rows = rows[:size]

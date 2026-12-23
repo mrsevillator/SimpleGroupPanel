@@ -5,9 +5,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from sgpanel import audit
+from sgpanel import audit, turns
 
 from .central_helpers import CSRF, central_client, make_central_config, principal, post
 
@@ -67,6 +70,54 @@ def test_sin_chatty_manage_no_se_puede_gestionar(tmp_path: Path):
             f"/api/chatty/channels/{channel_id}", headers={"X-CSRF-Token": CSRF}
         )
         assert removed.status_code == 403
+
+
+def _queue(count: int) -> None:
+    """Espera a que haya `count` acciones detrás de la que está en marcha."""
+    limit = time.monotonic() + 5
+    while turns._THREAD._work_queue.qsize() < count:
+        assert time.monotonic() < limit, "la acción no ha llegado a la cola"
+        time.sleep(0.01)
+
+
+def test_un_canal_quitado_mientras_se_esperaba_turno_no_se_cambia(tmp_path: Path):
+    """Quitar y cambiar a la vez: el cambio va detrás y, cuando le toca, el canal ya no está."""
+    cfg = _central(tmp_path)
+    headers = {"X-CSRF-Token": CSRF}
+    with central_client(cfg, principal("chatty.view", "chatty.manage", owner=True)) as client:
+        channel_id = _channel(client)["id"]
+        path = f"/api/chatty/channels/{channel_id}"
+        busy = threading.Event()
+        turns._THREAD.submit(busy.wait, 10)
+        with ThreadPoolExecutor(2) as people:
+            try:
+                removed = people.submit(client.delete, path, headers=headers)
+                _queue(1)
+                changed = people.submit(client.patch, path, json={"streamer_steam64": "76561190000000009"}, headers=headers)
+                _queue(2)
+            finally:
+                busy.set()
+            assert removed.result(10).status_code == 200
+            assert changed.result(10).status_code == 404
+        assert client.app.state.central.chatty_store.channel(channel_id)["streamer_steam64"] == ""
+        assert [r["action"] for r in audit.recent(cfg.db_path, 10) if r["action"].startswith("chatty_channel")] == ["chatty_channel_remove"]
+
+
+def test_mientras_se_releen_los_canales_se_ven_los_de_antes(tmp_path: Path, monkeypatch):
+    """La captura los relee desde el hilo de las acciones: quien mira en ese momento no los ve vacíos."""
+    with central_client(_central(tmp_path), principal(owner=True)) as client:
+        central = client.app.state.central
+        channel_id = _channel(client)["id"]
+        central.chatty.refresh()
+        read, during = central.chatty_store.channels, []
+
+        def channels(**kwargs):
+            during.append(list(central.chatty._channels))
+            return read(**kwargs)
+
+        monkeypatch.setattr(central.chatty_store, "channels", channels)
+        central.chatty.refresh()
+        assert during == [[channel_id]]
 
 
 def test_sin_csrf_no_escribe(tmp_path: Path):

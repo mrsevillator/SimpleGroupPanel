@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import inspect
 import os
+import re
 import socket
+import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -45,6 +50,46 @@ def pytest_collection_modifyitems(config, items):
     # Con la misma lista en todas las máquinas, entre todas pasan la batería entera: lo comprueba el CI.
     if listing := os.environ.get("SGPANEL_TEST_LIST"):
         Path(listing).write_text("\n".join(sorted(nodeids)), encoding="utf-8")
+
+
+_WRITES = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|BEGIN\s+IMMEDIATE)\b", re.IGNORECASE)
+
+
+@pytest.fixture(autouse=True)
+def writes_on_the_loop(monkeypatch):
+    """Ninguna ruta escribe en la base desde el bucle de eventos: con el disco parado, pararía el panel entero.
+
+    Si una prueba acaba en error por esto, la ruta que nombra tiene que escribir por turnos (`sgpanel/turns.py`).
+    """
+    seen: list[str] = []
+
+    def note(sql: str) -> None:
+        if not _WRITES.match(sql):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        frame = sys._getframe(1)
+        while frame is not None:
+            code = frame.f_code
+            if code.co_name in ("_spawn", "lifespan"):
+                return  # en marcha va en su propio hilo (aquí lo corre la prueba), o es el arranque
+            if code.co_flags & inspect.CO_COROUTINE and code.co_filename.startswith(str(ROOT / "sgpanel")):
+                seen.append(f"{Path(code.co_filename).name}, {code.co_name}: {' '.join(sql.split())[:90]}")
+                return
+            frame = frame.f_back
+
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(note)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    yield seen
+    assert not seen, "escrito desde el bucle de eventos:\n" + "\n".join(sorted(set(seen)))
 
 
 @pytest.fixture(autouse=True)

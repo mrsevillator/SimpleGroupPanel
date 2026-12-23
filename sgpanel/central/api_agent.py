@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 from .. import audit
 from ..deps import client_ip, get_config
+from ..turns import run_in_turn
 from .config import COMMAND_WAIT_MAX, AgentSpec
 
 router = APIRouter()
@@ -74,12 +75,13 @@ async def require_agent(request: Request) -> AgentSpec:
     raise HTTPException(401, "")
 
 
-def require_server(agent: AgentSpec, server_id: str, request: Request) -> None:
+async def require_server(agent: AgentSpec, server_id: str, request: Request) -> None:
     """403 (y auditoría) si el servidor no está en la lista de ese agente."""
     if agent.owns(server_id):
         return
     cfg = get_config(request)
-    audit.log_v3(
+    await run_in_turn(
+        audit.log_v3,
         cfg.db_path,
         "agent_server_denied",
         actor=f"agent={agent.id}",
@@ -133,7 +135,7 @@ async def api_agent_snapshot(
     """Guarda la última foto y devuelve los últimos cursores de eventos almacenados."""
     body = await _json_object(request)
     server_id = _required_server_id(body)
-    require_server(agent, server_id, request)
+    await require_server(agent, server_id, request)
 
     # Tipos del contrato: los contenedores que se guardan, estrictos; las
     # cadenas informativas (agent_id/version, sent_at) se aceptan tal cual.
@@ -172,7 +174,7 @@ async def api_agent_commands(
     if not server_id or not server_id.strip():
         raise HTTPException(400, "falta server_id")
     server_id = server_id.strip()
-    require_server(agent, server_id, request)
+    await require_server(agent, server_id, request)
     try:
         seconds = COMMAND_WAIT_MAX if wait is None else float(wait)
     except (TypeError, ValueError):
@@ -190,7 +192,7 @@ async def api_agent_results(
     """Resultados de órdenes. Idempotente: ignora ids desconocidos o ya cerrados."""
     body = await _json_object(request)
     server_id = _required_server_id(body)
-    require_server(agent, server_id, request)
+    await require_server(agent, server_id, request)
     results = body.get("results")
     if not isinstance(results, list):
         raise HTTPException(400, "results debe ser una lista")

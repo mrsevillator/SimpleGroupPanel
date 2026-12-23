@@ -23,6 +23,7 @@ Reloj y red: sin `time.sleep` ni red real (`FakeRconServer` y `FakeMod` de
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib
 import json
@@ -610,7 +611,7 @@ def _fake_await(monkeypatch: pytest.MonkeyPatch, revoke) -> None:
     """Sustituye la espera al mod: revoca lo que toque y devuelve un resultado válido."""
 
     async def await_result(cfg: Config, order_id: str, *, interval: float = 0.2):
-        revoke(cfg)
+        await asyncio.to_thread(revoke, cfg)  # lo hace otra persona, con su petición
         row = audit.get_order(cfg.db_path, order_id)
         doc = {
             "m_Version": 2,

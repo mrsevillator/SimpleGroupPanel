@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -84,8 +86,8 @@ def test_store_saves_lowercase_and_lists_sorted(tmp_path: Path):
     assert (tmp_path / "icons" / "akm.png").read_bytes() == PNG
     assert (tmp_path / "icons" / "bandage.png").is_file()
     assert store.names() == ["akm", "bandage"]
-    assert store.path("AKM") == tmp_path / "icons" / "akm.png"
-    assert store.path("noexiste") is None
+    assert store.read("AKM") == PNG
+    assert store.read("noexiste") is None
 
 
 def test_store_names_ignores_non_png_and_invalid_names(tmp_path: Path):
@@ -102,7 +104,7 @@ def test_store_names_ignores_non_png_and_invalid_names(tmp_path: Path):
 def test_store_missing_directory_lists_empty_and_put_creates_it(tmp_path: Path):
     store = IconStore(tmp_path / "no-existe" / "icons")
     assert store.names() == []
-    assert store.path("akm") is None
+    assert store.read("akm") is None
     store.put("akm", PNG)
     assert (tmp_path / "no-existe" / "icons" / "akm.png").is_file()
     assert store.names() == ["akm"]
@@ -117,7 +119,7 @@ def test_store_rejects_invalid_class_names(tmp_path: Path, bad_name: str):
     with pytest.raises(ValueError):
         store.put(bad_name, PNG)
     with pytest.raises(ValueError):
-        store.path(bad_name)
+        store.read(bad_name)
     with pytest.raises(ValueError):
         store.delete(bad_name)
     assert store.names() == []
@@ -158,7 +160,7 @@ def test_store_rejects_dimensions_out_of_range(tmp_path: Path, size: tuple[int, 
 def test_store_accepts_max_dimensions(tmp_path: Path):
     store = IconStore(tmp_path / "icons")
     store.put("mapa", make_png(1024, 1024))
-    assert store.path("mapa") is not None
+    assert store.read("mapa") is not None
 
 
 def test_store_rejects_too_large_and_leaves_previous_icon(tmp_path: Path):
@@ -170,6 +172,38 @@ def test_store_rejects_too_large_and_leaves_previous_icon(tmp_path: Path):
     assert (tmp_path / "icons" / "akm.png").read_bytes() == PNG
     # No queda ningún `.tmp` de una escritura fallida.
     assert list((tmp_path / "icons").glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("change", ["put", "delete"])
+def test_un_icono_se_cambia_aunque_alguien_lo_este_leyendo(tmp_path: Path, change: str):
+    """En Windows, un fichero abierto no se deja cambiar ni borrar: se repite hasta que queda libre."""
+    store = IconStore(tmp_path)
+    store.put("AKM", make_png(1, 1))
+    with ThreadPoolExecutor(1) as other:
+        with open(tmp_path / "akm.png", "rb"):
+            changing = other.submit(store.put, "AKM", make_png(2, 2)) if change == "put" else other.submit(store.delete, "AKM")
+            time.sleep(0.1)
+        changing.result(5)
+    assert store.names() == (["akm"] if change == "put" else [])
+    if change == "put":
+        assert (tmp_path / "akm.png").read_bytes() == make_png(2, 2)
+
+
+def test_leer_un_icono_justo_cuando_cambia_no_dice_que_falta(tmp_path: Path, monkeypatch):
+    """Mientras se cambia, Windows no deja abrirlo: eso no es un icono que no existe."""
+    cfg = _cfg(tmp_path)
+    with central_client(cfg, principal()) as client:
+        client.app.state.central.icons.put("AKM", make_png())
+        read, busy = Path.read_bytes, [PermissionError(13, "lo están cambiando")]
+
+        def read_bytes(path: Path) -> bytes:
+            if path.name == "akm.png" and busy:
+                raise busy.pop()
+            return read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", read_bytes)
+        response = client.get("/api/icons/akm.png")
+        assert (response.status_code, response.content) == (200, make_png())
 
 
 def test_store_delete_returns_true_only_once(tmp_path: Path):

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -36,7 +37,6 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .. import audit
 
 HEADER_RE = re.compile(
     r"AdminLog started on (\d{4})-(\d{2})-(\d{2}) at (\d{2}):(\d{2}):(\d{2})"
@@ -305,13 +305,11 @@ class AdmTailer:
         self,
         profile_dir: str | Path | None,
         pattern: str = "*.ADM",
-        state_db: str | Path | None = None,
         raw_sink: Callable[[list[RawLine]], object] | None = None,
         zone: dt.tzinfo | None = None,
     ):
         self.profile_dir = Path(profile_dir) if profile_dir else None
         self.pattern = pattern or "*.ADM"
-        self.state_db = Path(state_db) if state_db else None
         # Recibe las líneas fechadas del lote nuevo, incluidas las que el parser de
         # eventos descarta (StorageLogger, otros mods): el registro de
         # `sources/serverlog.py` se alimenta de este mismo sondeo, sin releer nada.
@@ -330,6 +328,7 @@ class AdmTailer:
         # (en la hora repetida `fold=1` es posterior a un `fold=0` mayor).
         self._last_event_epoch: float | None = None
         self.error = ""
+        self._lock = threading.Lock()
 
     @property
     def header(self) -> str:
@@ -345,16 +344,12 @@ class AdmTailer:
         self.last_event = None
         self._last_event_epoch = None
 
-    def _persist_offset(self) -> None:
-        if not (self.state_db and self._path):
-            return
-        try:
-            audit.set_state(self.state_db, f"adm_offset:{self._path.name}", str(self._offset))
-        except Exception:
-            pass
-
     def poll(self, now: float | None = None) -> AdmState:
-        now = time.time() if now is None else now
+        """Lee lo nuevo. Lo piden a la vez el bucle (estado, mapa) y el hilo de las acciones (`turns`)."""
+        with self._lock:
+            return self._poll(time.time() if now is None else now)
+
+    def _poll(self, now: float) -> AdmState:
         if self.profile_dir is None or not self.profile_dir.is_dir():
             return AdmState(status="missing", error="dayz.profile_dir no disponible")
 
@@ -410,7 +405,6 @@ class AdmTailer:
             if self._last_event_epoch is None or moment > self._last_event_epoch:
                 self.last_event = event.at
                 self._last_event_epoch = moment
-        self._persist_offset()
         if raw and self.raw_sink is not None:
             try:
                 self.raw_sink(raw)

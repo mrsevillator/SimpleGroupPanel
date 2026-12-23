@@ -23,13 +23,15 @@ from ..deps import (
     require_csrf,
     require_perm,
 )
+from ..turns import ActionRoute, in_turn
 from .orders import actor_text
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 
 @router.get("/api/incidents")
-async def api_incidents(
+@in_turn  # guarda los eventos nuevos del registro
+def api_incidents(
     request: Request,
     state: str = "open",
     severity: str | None = None,
@@ -60,7 +62,7 @@ async def api_incidents(
 
 
 @router.post("/api/incidents/{incident_id}/seen")
-async def api_incident_seen(
+def api_incident_seen(
     incident_id: int,
     request: Request,
     principal: Principal = Depends(require_perm("incidents.manage")),
@@ -77,14 +79,14 @@ async def api_incident_seen(
 
 
 @router.post("/api/incidents/{incident_id}/close")
-async def api_incident_close(
+def api_incident_close(
     incident_id: int,
     request: Request,
     principal: Principal = Depends(require_perm("incidents.manage")),
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     try:
         incident = incidents.close(cfg, incident_id, body, actor_text(principal))
     except incidents.IncidentsError as exc:

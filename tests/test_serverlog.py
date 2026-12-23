@@ -506,7 +506,7 @@ def test_adm_tailer_feeds_the_registry_with_the_lines_it_discards(tmp_path: Path
         encoding="utf-8",
     )
     registry = serverlog.ServerLog(zone=UTC)
-    tailer = adm.AdmTailer(tmp_path, "*.ADM", None, raw_sink=registry.feed)
+    tailer = adm.AdmTailer(tmp_path, "*.ADM", raw_sink=registry.feed)
     state = tailer.poll()
     # El parser de siempre sigue viendo solo la línea de `Player` (nada cambia).
     assert [event.kind for event in state.events] == ["connected"]
@@ -516,7 +516,7 @@ def test_adm_tailer_feeds_the_registry_with_the_lines_it_discards(tmp_path: Path
 
 def test_sample_adm_fixture_covers_every_category():
     registry = serverlog.ServerLog(zone=UTC)
-    tailer = adm.AdmTailer(SAMPLE, "*.ADM", None, raw_sink=registry.feed)
+    tailer = adm.AdmTailer(SAMPLE, "*.ADM", raw_sink=registry.feed)
     assert tailer.poll().status == "ok"
 
     snapshot = registry.snapshot(limit=500)

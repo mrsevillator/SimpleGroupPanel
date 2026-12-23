@@ -22,6 +22,7 @@ from .. import audit, orders
 from ..deps import Principal, current_principal, get_config, order_error
 from ..sources import adminqueue
 from ..sources import groups as groups_source
+from ..turns import in_turn
 
 router = APIRouter()
 
@@ -96,7 +97,8 @@ def enqueue_order(
 
 
 @router.get("/api/orders/{order_id}")
-async def api_order(
+@in_turn  # cierra la orden si el mod ya ha contestado
+def api_order(
     order_id: str,
     request: Request,
     principal: Principal = Depends(current_principal),

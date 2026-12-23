@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -53,7 +56,7 @@ def test_lines_without_header_are_not_dated():
 
 def test_tailer_latest_and_no_duplicates(tmp_path: Path):
     (tmp_path / "server.ADM").write_text((FIXTURES / "sample.ADM").read_text(encoding="utf-8"))
-    tailer = adm.AdmTailer(tmp_path, "*.ADM", None)
+    tailer = adm.AdmTailer(tmp_path, "*.ADM")
     state = tailer.poll()
     assert state.status == "ok" and len(state.events) == 7
     assert state.latest[PLAYER_UID].kind == "disconnected"
@@ -63,7 +66,7 @@ def test_tailer_latest_and_no_duplicates(tmp_path: Path):
 def test_tailer_picks_up_appended_lines(tmp_path: Path):
     path = tmp_path / "server.ADM"
     path.write_text((FIXTURES / "sample.ADM").read_text(encoding="utf-8"))
-    tailer = adm.AdmTailer(tmp_path, "*.ADM", None)
+    tailer = adm.AdmTailer(tmp_path, "*.ADM")
     tailer.poll()
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f'18:40:00 | Player "TestPlayerA" (id={PLAYER_UID} pos=<1, 2, 3>) is connected\n')
@@ -72,8 +75,8 @@ def test_tailer_picks_up_appended_lines(tmp_path: Path):
 
 
 def test_tailer_missing_dir(tmp_path: Path):
-    assert adm.AdmTailer(tmp_path / "nope", "*.ADM", None).poll().status == "missing"
-    assert adm.AdmTailer(tmp_path, "*.ADM", None).poll().status == "missing"
+    assert adm.AdmTailer(tmp_path / "nope", "*.ADM").poll().status == "missing"
+    assert adm.AdmTailer(tmp_path, "*.ADM").poll().status == "missing"
 
 
 # -- hora del ADM: hora local del servidor (BRIEF h4-admtime) ----------------
@@ -182,7 +185,7 @@ def test_tailer_age_seconds_uses_the_configured_zone(tmp_path: Path):
     )
     # Un minuto después de las 04:57:06 en Nueva York (09:57:06Z).
     now = _epoch(2026, 12, 4, 9, 58, 6)
-    state = adm.AdmTailer(tmp_path, "*.ADM", None, zone=NEW_YORK).poll(now)
+    state = adm.AdmTailer(tmp_path, "*.ADM", zone=NEW_YORK).poll(now)
     assert state.age_seconds == pytest.approx(60.0)
     # Sin zona (local) y con la máquina en otro huso el valor sería otro; lo que
     # se comprueba es que la zona inyectada manda.
@@ -255,7 +258,7 @@ def test_adm_y_serverlog_fechas_iguales_en_la_hora_repetida(tmp_path: Path):
         encoding="utf-8",
     )
     raw: list[adm.RawLine] = []
-    tailer = adm.AdmTailer(tmp_path, "*.ADM", None, raw_sink=raw.extend, zone=MADRID)
+    tailer = adm.AdmTailer(tmp_path, "*.ADM", raw_sink=raw.extend, zone=MADRID)
     state = tailer.poll()
 
     registry = serverlog.ServerLog(zone=MADRID)
@@ -332,3 +335,25 @@ def test_un_hueco_de_una_hora_de_noche_tambien_cambia_de_dia():
 
     assert [event.at.date() for event in events] == [dt.date(2026, 7, 1), dt.date(2026, 7, 2)]
     assert events[-1].at.fold == 0
+
+
+def test_two_polls_at_once_do_not_repeat_events(tmp_path: Path):
+    """El mapa lo pide el bucle de eventos y la ficha de un jugador, el hilo de las acciones."""
+    log = tmp_path / "server.ADM"
+    log.write_text((FIXTURES / "sample.ADM").read_text(encoding="utf-8"), encoding="utf-8")
+    tailer = adm.AdmTailer(tmp_path, "*.ADM")
+    before = len(tailer.poll().events)
+    with log.open("a", encoding="utf-8") as file:
+        file.write(f'20:00:00 | Player "B" (id={PLAYER_UID} pos=<1, 2, 3>) is connected\n')
+    both_inside = threading.Barrier(2)
+    feed = tailer._parser.feed
+
+    def slow_feed(*args):
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_inside.wait(0.3)
+        return feed(*args)
+
+    tailer._parser.feed = slow_feed
+    with ThreadPoolExecutor(2) as pool:
+        states = [job.result(10) for job in [pool.submit(tailer.poll), pool.submit(tailer.poll)]]
+    assert [len(state.events) for state in states] == [before + 1, before + 1]

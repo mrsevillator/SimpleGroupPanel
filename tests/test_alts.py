@@ -518,7 +518,7 @@ def test_un_fallo_leyendo_las_alternativas_impide_evaluar_el_ciclo(tmp_path, mon
     assert audit.active_incidents(cfg.db_path, "panel_while_playing")
 
 
-def test_el_primer_ciclo_de_arranque_ve_la_regla_con_una_bd_anterior_a_h5(tmp_path):
+def test_el_primer_ciclo_de_arranque_ve_la_regla_con_una_bd_anterior_a_h5(tmp_path, monkeypatch):
     """El arranque crea `user_alts` antes de evaluar el primer ciclo (Sol R2).
 
     En una `panel.db` anterior a H5 la tabla no existe. Si el primer ciclo se
@@ -541,6 +541,7 @@ def test_el_primer_ciclo_de_arranque_ve_la_regla_con_una_bd_anterior_a_h5(tmp_pa
         finally:
             conn.close()
 
+        monkeypatch.setattr(users, "_INITIALIZED", set())  # el arranque es otro proceso: aún no ha mirado las tablas
         cfg.incidents.interval_seconds = 3600  # un solo ciclo: el del arranque
         app = create_app(cfg, queued_poll_interval=None, incidents_interval=None, clock=lambda: NOW)
         with TestClient(app, base_url="https://testserver"):

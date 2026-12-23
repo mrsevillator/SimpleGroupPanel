@@ -19,20 +19,21 @@ from ..deps import (
     require_perm,
 )
 from ..sources import groups as groups_source
+from ..turns import ActionRoute
 from .orders import actor_text
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 
 @router.post("/api/players/{steam64}/kick")
-async def api_kick(
+def api_kick(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("players.kick")),
 ):
     cfg = get_config(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     gstate = groups_source.read_server_groups(cfg)
     try:
         result = actions.kick_player(cfg, gstate, steam64, body.get("reason"), actor_text(principal))
@@ -42,7 +43,7 @@ async def api_kick(
 
 
 @router.post("/api/players/{steam64}/reset")
-async def api_reset(
+def api_reset(
     steam64: str,
     request: Request,
     principal: Principal = Depends(require_perm("players.reset")),
@@ -50,7 +51,7 @@ async def api_reset(
     cfg = get_config(request)
     panel = get_panel(request)
     require_csrf(request)
-    body = await form_or_json(request)
+    body = form_or_json(request)
     gstate = groups_source.read_server_groups(cfg)
     who = actor_text(principal)
     confirm = body.get("confirm") is True or str(body.get("confirm", "")).lower() in ("true", "1", "on", "yes")

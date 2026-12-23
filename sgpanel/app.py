@@ -257,7 +257,7 @@ class NetGate:
         headers = Headers(scope=scope)
         peer = (scope.get("client") or ("", 0))[0]
         ip = netguard.client_ip(peer, headers.get("x-forwarded-for"), self.cfg.server.trusted_proxies)
-        scope.setdefault("state", {})["client_ip"] = ip
+        scope.setdefault("state", {}).update(client_ip=ip, body=b"")
 
         if self.enforce_rate:
             stamp = self.clock()
@@ -317,6 +317,7 @@ class NetGate:
             await _reject(send, scope, receive, 413, "cuerpo demasiado grande")
             return
 
+        scope["state"]["body"] = body  # para `deps.form_or_json`, que no puede esperar a leerlo
         delivered = False
 
         async def replay():
@@ -373,7 +374,6 @@ class Panel:
         self.tailer = adm_source.AdmTailer(
             cfg.dayz.profile_dir,
             cfg.dayz.adm_glob,
-            cfg.db_path,
             raw_sink=self._feed_serverlog,
             zone=self.adm_zone,
         )

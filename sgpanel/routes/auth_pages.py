@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -23,8 +25,9 @@ from ..deps import (
     require_session,
     static_response,
 )
+from ..turns import ActionRoute
 
-router = APIRouter()
+router = APIRouter(route_class=ActionRoute)
 
 
 def _login_response(
@@ -57,7 +60,7 @@ def _login_response(
 
 
 @router.get("/login")
-async def login_page(request: Request):
+def login_page(request: Request):
     panel = get_panel(request)
     if auth_mode(request) == "steam":
         # En modo steam no hay formulario de contraseña (§12); la página sigue sirviéndose.
@@ -68,13 +71,13 @@ async def login_page(request: Request):
 
 
 @router.post("/login")
-async def login_submit(request: Request):
+def login_submit(request: Request):
     if auth_mode(request) == "steam":
         # §2/§12: con Steam no existe el login por contraseña desde la web.
         raise HTTPException(404, "no encontrado")
     panel = get_panel(request)
     cfg = get_config(request)
-    form = await form_or_json(request)
+    form = form_or_json(request)
     ip = client_ip(request)
     supplied = form.get("csrf_token") or request.headers.get("X-CSRF-Token")
     if not csrf_matches(request.cookies.get(CSRF_COOKIE), supplied):
@@ -143,13 +146,12 @@ def _steam_logout(request: Request) -> RedirectResponse:
     return response
 
 
-@router.post("/logout", dependencies=[Depends(require_session)])
-async def logout(request: Request):
+@router.post("/logout")
+def logout(request: Request, session: Any = Depends(require_session)):
     if auth_mode(request) == "steam":
         return _steam_logout(request)
     panel = get_panel(request)
     cfg = get_config(request)
-    session = await require_session(request)
     require_csrf(request)
     panel.auth.delete_session(request.cookies.get(SESSION_COOKIE))
     audit.log(cfg.db_path, "logout", actor=actor(request, session))
@@ -159,7 +161,7 @@ async def logout(request: Request):
 
 
 @router.get("/", dependencies=[Depends(require_session)])
-async def index():
+def index():
     return HTMLResponse(render("index.html", {}))
 
 
@@ -176,47 +178,47 @@ async def session_touch(request: Request):
 
 
 @router.get("/static/favicon.svg")
-async def favicon_svg():
+def favicon_svg():
     return static_response("favicon.svg", "image/svg+xml")
 
 
 @router.get("/static/login.css")
-async def login_css():
+def login_css():
     return static_response("login.css", "text/css")
 
 
 @router.get("/static/app.css", dependencies=[Depends(require_session)])
-async def app_css():
+def app_css():
     return static_response("app.css", "text/css")
 
 
 @router.get("/static/app.js", dependencies=[Depends(require_session)])
-async def app_js():
+def app_js():
     return static_response("app.js", "application/javascript")
 
 
 @router.get("/static/chatty.css", dependencies=[Depends(require_session)])
-async def chatty_css():
+def chatty_css():
     return static_response("chatty.css", "text/css")
 
 
 @router.get("/static/tasks.css", dependencies=[Depends(require_session)])
-async def tasks_css():
+def tasks_css():
     return static_response("tasks.css", "text/css")
 
 
 @router.get("/static/chatty.js", dependencies=[Depends(require_session)])
-async def chatty_js():
+def chatty_js():
     return static_response("chatty.js", "application/javascript")
 
 
 @router.get("/static/social.css", dependencies=[Depends(require_session)])
-async def social_css():
+def social_css():
     return static_response("social.css", "text/css")
 
 
 @router.get("/static/social.js", dependencies=[Depends(require_session)])
-async def social_js():
+def social_js():
     return static_response("social.js", "application/javascript")
 
 
@@ -224,10 +226,10 @@ async def social_js():
 # con sesión, igual que `app.css` y `app.js`. La CSP es `default-src 'self'`:
 # sin estas rutas el front no puede cargarlos.
 @router.get("/static/inventory-db.css", dependencies=[Depends(require_session)])
-async def inventory_db_css():
+def inventory_db_css():
     return static_response("inventory-db.css", "text/css")
 
 
 @router.get("/static/inventory-db.js", dependencies=[Depends(require_session)])
-async def inventory_db_js():
+def inventory_db_js():
     return static_response("inventory-db.js", "application/javascript")

@@ -15,6 +15,7 @@ import re
 import shutil
 import socket
 import ssl
+import string
 import subprocess
 import threading
 import time
@@ -94,9 +95,20 @@ def _output(result: subprocess.CompletedProcess) -> str:
     return result.stdout + result.stderr
 
 
+#: La carpeta de estas pruebas y las que tiene encima. En algunos equipos las puede mover otra cuenta, y el instalador lo dice.
+OUTSIDE: set[str] = set()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _outside(tmp_path_factory: pytest.TempPathFactory) -> None:
+    base = tmp_path_factory.getbasetemp()
+    OUTSIDE.update(map(str, (base, *base.parents)))
+
+
 def _orders(output: str) -> list[str]:
     """Las órdenes que da el instalador para cerrar lo que está abierto."""
-    return re.findall(r"^ *((?:icacls|takeown) .*)$", output, re.MULTILINE)
+    orders = re.findall(r"^ *((?:icacls|takeown) .*)$", output, re.MULTILINE)
+    return [order for order in orders if not ('"' in order and order.split('"')[1] in OUTSIDE)]
 
 
 def _follow(orders: list[str]) -> None:
@@ -1268,8 +1280,9 @@ def test_an_update_says_how_to_close_a_folder_where_anyone_can_write(
     after = tree_access(folder)
     assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
     orders = _orders(result.stdout)
-    assert len(orders) == 10 and orders[5] == f'icacls "{exe}" /reset', _output(result)
-    usual = "\n".join(orders[:5] + orders[6:]).replace(str(folder), r"C:\SGPanel")
+    above = _keep_in_place(folder.parent) if disk == "todos" else []  # ahí también pueden apartar la carpeta
+    assert orders[10:] == above and orders[5] == f'icacls "{exe}" /reset', _output(result)
+    usual = "\n".join(orders[:5] + orders[6:10]).replace(str(folder), r"C:\SGPanel")
     assert f"{usual}\n".replace("<la cuenta que lo arranca>", "svc-sgpanel") in _guide_blocks(DEPLOY / "DEPLOY.md"), "la guía da otras"
     _follow(orders)
 
@@ -1307,10 +1320,11 @@ def test_updating_a_manual_agent_says_how_to_close_its_folder(
     assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
     account = "<la cuenta que lo arranca>"
     writes, *orders = _orders(result.stdout)
-    assert writes == f'icacls "{data}" /grant "{account}:(OI)(CI)M"' and len(orders) == 4, _output(result)
+    above = _keep_in_place(root) if disk == "todos" else []  # ahí también pueden apartar la carpeta
+    assert writes == f'icacls "{data}" /grant "{account}:(OI)(CI)M"' and orders[4:] == above, _output(result)
     # La guía las da para SYSTEM, que no necesita un permiso aparte.
     guide = (ROOT / "docs" / "INSTALAR-2.0.md").read_text(encoding="utf-8")
-    for_system = "\n".join(orders).replace(str(folder), r"C:\SGPanel-Agent").replace(f' "{account}:(OI)(CI)RX"', "")
+    for_system = "\n".join(orders[:4]).replace(str(folder), r"C:\SGPanel-Agent").replace(f' "{account}:(OI)(CI)RX"', "")
     assert for_system in guide, "la guía da otras"
     _follow([writes, *orders])
 
@@ -1484,6 +1498,160 @@ def test_an_update_goes_on_if_it_cannot_look_at_the_folder(tmp_path: Path):
     finally:
         powershell(f"icacls '{private}' /reset | Out-Null")
     assert code == 0 and output.startswith("AVISO: No he podido comprobar") and output.endswith("sigue"), output
+
+
+# -- La carpeta de encima ----------------------------------------------------
+
+
+def _keep_in_place(folder: Path) -> list[str]:
+    """Las órdenes para que nadie aparte esa carpeta. La raíz de un disco va sin comillas, que se comerían la barra."""
+    target = str(folder) if folder == Path(folder.anchor) else f'"{folder}"'
+    return [f"takeown /F {target} /A", f'icacls {target} /deny "*S-1-1-0:(DE,DC,WDAC,WO)"']
+
+
+#: Permisos de la carpeta de encima con los que otra cuenta puede apartar la del programa, aunque esta esté cerrada.
+MOVABLE = {
+    "borrarla": "(A;;SD;;;AU)",
+    "borrar lo de dentro": "(A;;DT;;;BU)",
+    "cambiar los permisos": "(A;;WD;;;WD)",
+    "hacerse con ella": "(A;;WO;;;LS)",
+    "todo": "(A;OICI;FA;;;AU)",
+    "todo menos borrarla": "(D;;SD;;;WD)(A;;FA;;;AU)",
+    "todo menos para otra": "(D;;FA;;;LS)(A;;FA;;;AU)",
+    "todo si es jefe": '(XA;;FA;;;AU;(@User.Puesto == "jefe"))',
+}
+#: Y con los que no.
+FIXED = {
+    "leer": "(A;OICI;0x1200a9;;;BU)",
+    "crear": "(A;CI;LC;;;BU)(A;CI;DC;;;BU)",
+    "todo con lo de dentro": "(A;OICIIO;FA;;;AU)",
+    "lo que pone Windows": "(A;;FA;;;OW)(A;OICIIO;GA;;;CO)(A;;FA;;;AC)"
+    "(A;;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+    "una cuenta borrada": f"(A;;FA;;;{STRANGER})",
+    "con la orden": "(D;;DTSDWDWO;;;WD)(A;OICI;FA;;;WD)",
+}
+
+
+def test_which_folders_above_let_another_account_replace_the_program(tmp_path: Path):
+    """Con el programa parado, quien aparta la de encima puede poner otra en su sitio, y la tarea arranca lo que haya en ella."""
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    ours = f"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"
+    access = {name: f"D:P{extra}{ours}" for name, extra in {**MOVABLE, **FIXED}.items()}
+    access["sin lista de permisos"] = "D:NO_ACCESS_CONTROL"
+    for name in access:
+        (tmp_path / name).mkdir()
+    set_access({tmp_path / name: sddl for name, sddl in access.items()})
+    ask = f"""
+        foreach ($path in [IO.Directory]::GetDirectories('{tmp_path}')) {{
+            if (@(Get-MovableParent "$path\\SGPanel\\") -contains $path) {{ Split-Path -Leaf $path }}
+        }}
+    """
+
+    code, output = _with_fake_scheduler(tmp_path, ask, [])
+    assert code == 0 and set(output.splitlines()) == {*MOVABLE, "sin lista de permisos"}, output
+
+    # Su dueño puede en todas: siempre se puede dar los permisos que le falten, y quitar esa orden.
+    code, output = _with_fake_scheduler(tmp_path, f"\nfunction Get-OwnerSid {{ 'S-1-5-20' }}\n{ask}", [])
+    assert code == 0 and set(output.splitlines()) == set(access), output
+
+
+@pytest.fixture
+def disk_letter() -> str:
+    """Una letra libre. La de una unidad de red sin conexión no existe, pero está cogida."""
+    used = ctypes.windll.kernel32.GetLogicalDrives()
+    return next(letter for n, letter in reversed([*enumerate(string.ascii_uppercase)]) if not used >> n & 1)
+
+
+def test_the_root_of_a_data_disk_is_not_moved(tmp_path: Path, disk_letter: str):
+    """`D:\\SGPanel` no da un aviso falso: en algunos discos cualquiera tiene permiso para borrar la raíz, pero no se puede mover."""
+    disk, root = tmp_path / "disco", Path(f"{disk_letter}:/")
+    (disk / "Datos").mkdir(parents=True)
+    me = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    ours = f"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"
+    call = f"""
+        Set-ExactAcl '{disk}' 'D:P{DISKS["cambiar"]}(A;;0x1301bf;;;AU){ours}'
+        "en la raiz: $(Get-MovableParent '{root}SGPanel')"
+        Show-MovableParent '{root}SGPanel'
+        "dentro de otra: $(Get-MovableParent '{root}Datos\\SGPanel')"
+        $real = ${{function:Get-OwnerSid}}
+        function Get-OwnerSid {{ 'S-1-5-20' }}
+        "del servicio de red: $(Get-MovableParent '{root}SGPanel')"
+        function Get-OwnerSid {{ 'S-1-5-19' }}
+        "de otra cuenta: $(Get-MovableParent '{root}SGPanel')"
+        ${{function:Get-OwnerSid}} = $real
+        foreach ($right in 'DT', 'WD', 'WO') {{
+            Set-ExactAcl '{disk}' "D:P(A;;$right;;;AU){ours}"
+            "con ${{right}}: $(Get-MovableParent '{root}SGPanel')"
+        }}
+        Set-ExactAcl '{disk}' 'D:P{DISKS["todos"]}{ours}'
+        Show-MovableParent '{root}SGPanel'
+    """
+    subprocess.run(["subst", f"{disk_letter}:", str(disk)], check=True)
+    try:
+        code, output = _with_fake_scheduler(tmp_path, call, [])
+    finally:
+        subprocess.run(["subst", f"{disk_letter}:", "/D"], check=True)
+
+    found = [line.strip() for line in output.splitlines()[:7]]
+    assert code == 0, output
+    # Borrar lo que cuelga de ella (DT), o darse ese permiso (WD y WO), sí deja apartar la del programa.
+    assert found == [
+        "en la raiz:", f"dentro de otra: {root}Datos", "del servicio de red:", f"de otra cuenta: {root}",
+        *(f"con {right}: {root}" for right in ("DT", "WD", "WO")),
+    ], output
+    assert _orders(output) == _keep_in_place(root), output
+
+
+def test_a_link_above_the_program_is_said(tmp_path: Path):
+    """Los permisos que se leen son los de la carpeta a la que lleva, no los suyos. De las que cuelgan de ella sí da las órdenes."""
+    link, real = tmp_path / "enlace", tmp_path / "real"
+    (real / "Datos").mkdir(parents=True)
+    powershell(f"icacls '{real}\\Datos' /grant '*S-1-5-11:(OI)(CI)M' | Out-Null")
+    create = f"New-Item -ItemType Junction -Path '{link}' -Value '{real}' | Out-Null"
+
+    code, output = _with_fake_scheduler(tmp_path, f"{create}; Show-MovableParent '{link}\\Datos\\SGPanel' -agent; 'sigue'", [])
+
+    assert code == 0 and output.startswith("AVISO: No he podido comprobar") and output.endswith("sigue"), output
+    assert f"{link} es un enlace." in output and "apartar la carpeta del agente" in output, output
+    assert _orders(output) == _keep_in_place(link / "Datos"), output
+
+
+@pytest.mark.parametrize(("script", "disk"), [(PANEL, "cambiar"), (AGENT, "todos")], ids=["panel", "agente"])
+def test_an_update_says_how_to_keep_the_folder_above_in_its_place(
+    release: Path, server: DayzServer, tmp_path: Path, script: str, disk: str
+):
+    """La del programa ya está cerrada. La de encima no se cierra, porque puede tener más cosas: aquí, la partida."""
+    root, me = _disk(tmp_path, disk)
+    above = root / "Datos"
+    folder, game = above / "SGPanel", above / "DayZServer" / "storage_1"
+    game.mkdir(parents=True)
+    (game / "players.db").write_bytes(b"la partida")
+    _installed(folder, _config_for(script, server), token=TOKEN)
+    set_access({folder: f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"})
+    before = tree_access(root)
+    movable = [above] if disk == "cambiar" else [above, root]
+    in_guide = "".join(f"{order}\n" for order in _keep_in_place(Path(r"C:\Datos")))
+    assert in_guide in _guide_blocks(DEPLOY / "DEPLOY.md"), "la guía da otras"
+    (undo,) = re.findall(r'`(icacls "C:\\Datos" /remove:d [^`]+)`', (DEPLOY / "DEPLOY.md").read_text(encoding="utf-8"))
+    update = (release / script, *_switches(script), "-InstallDir", folder)
+
+    try:
+        result = run_installer(*update)
+        after = tree_access(root)
+        orders = _orders(result.stdout)
+        assert result.returncode == 0 and orders == [order for path in movable for order in _keep_in_place(path)], _output(result)
+        assert f"apartar la carpeta del {'agente' if script == AGENT else 'panel'} y poner otra" in result.stdout, _output(result)
+        assert {path: after[path] for path in before} == before, "actualizar no cambia permisos"
+        _follow(orders)
+
+        after = tree_access(root)
+        assert {path for path in before if after[path] != before[path]} == set(movable), "lo de dentro tiene que seguir igual"
+        assert not _orders(run_installer(*update).stdout)
+    finally:
+        for path in reversed(movable):
+            powershell(undo.replace(r"C:\Datos", str(path)) + " | Out-Null")
+    after = tree_access(root)
+    assert {path: after[path] for path in before} == before, "la guía dice que se puede deshacer"
 
 
 # -- install.cmd y uninstall.cmd ---------------------------------------------
@@ -2060,7 +2228,7 @@ def test_install_cmd_updates_a_central_without_asking_and_keeps_its_account(rele
         assert ("hecho" in done.values(), set(done.values()) == {"hecho"}) == (is_open, is_open), done
 
         # La guía dice de pararlo antes, pero tampoco pasa nada si sigue en marcha.
-        for stopped in (False, True):
+        for stopped in (False, True) if is_open else (False,):
             process = powershell("(Get-Process sgpanel-server).Id")
             if stopped:
                 powershell("Stop-ScheduledTask -TaskName SimpleGroupPanel")
@@ -2262,6 +2430,116 @@ def test_an_agent_mounted_by_hand_is_closed_with_the_orders_it_gets(release: Pat
             _assert_private(folder)
     finally:
         run_installer(release / AGENT, "-InstallDir", folder, "-TaskName", task, "-Uninstall")
+        _delete(folder)
+
+
+#: Con la carpeta del programa cerrada, otra cuenta la quita de en medio para poner otra. Aquí la devuelve.
+ASIDE = {
+    "apartar la del programa": '[IO.Directory]::Move($dir, "$dir-otra"); [IO.Directory]::Move("$dir-otra", $dir)',
+    "apartar la de encima": """
+        $above = [IO.Path]::GetDirectoryName($dir)
+        [IO.Directory]::Move($above, "$above-otra"); [IO.Directory]::Move("$above-otra", $above)
+    """,
+}
+
+
+def _install_at(folder: Path, release: Path, server: DayzServer, script: str, task: str) -> subprocess.CompletedProcess:
+    own = ["-Port", _free_port(), "-NoFirewall", "-PasswordFromStdin"]
+    if script == AGENT:
+        own = ["-ServerId", "nexo-1", "-CentralUrl", f"http://127.0.0.1:{_free_port()}"]
+    return run_installer(
+        release / script, "-InstallDir", folder, "-TaskName", task, "-DayZDir", server.dir, "-ProfileDir", server.profiles, *own,
+        stdin="una-contrasena-larga\n",
+    )
+
+
+def _stop(task: str) -> None:
+    running = "Get-Process sgpanel-server -ErrorAction SilentlyContinue"
+    powershell(f"Stop-ScheduledTask {task}; while ({running}) {{ Start-Sleep -Milliseconds 250 }}")
+
+
+@on_a_clean_machine
+@pytest.mark.parametrize("script", [PANEL, AGENT])
+def test_another_account_moves_the_folder_above_until_its_orders_are_followed(release: Path, server: DayzServer, script: str):
+    """`C:\\Datos`, creada sin más. Las órdenes no la cierran: las demás cuentas siguen trabajando en ella."""
+    above, task = Path("C:/SGPanelPrueba-Datos"), f"SGPanelPrueba-{uuid.uuid4().hex[:8]}"
+    folder, game = above / "SGPanel", above / "DayZServer"
+    assert not above.exists()
+    game.mkdir(parents=True)
+    (game / "players.db").write_bytes(b"la partida")
+    blocked = dict.fromkeys(ASIDE, "IOException")
+    try:
+        result = _install_at(folder, release, server, script, task)
+        orders = _orders(result.stdout)
+        assert result.returncode == 0 and orders == _keep_in_place(above), _output(result) + _log(folder)
+
+        assert _as_local_service(ASIDE, folder) == blocked, "con el programa en marcha, Windows no deja"
+        _stop(task)
+        assert _as_local_service(ASIDE, folder) == {**blocked, "apartar la de encima": "hecho"}
+
+        for order in orders:
+            powershell(order)
+        others = {
+            "guardar la partida": f"[IO.File]::Delete('{game}\\players.db'); [IO.File]::WriteAllText('{game}\\players.db', 'x')",
+            "apartar otra carpeta": f"[IO.Directory]::Move('{game}', '{game}-otra'); [IO.Directory]::Move('{game}-otra', '{game}')",
+        }
+        assert _as_local_service({**ASIDE, **others}, folder) == {**blocked, **dict.fromkeys(others, "hecho")}
+        result = run_installer(release / script, "-InstallDir", folder)
+        assert result.returncode == 0 and not _orders(result.stdout), _output(result) + _log(folder)
+    finally:
+        run_installer(release / script, "-InstallDir", folder, "-TaskName", task, "-Uninstall")
+        _delete(above)
+    assert not above.exists(), "un administrador la tiene que poder borrar"
+
+
+@pytest.fixture
+def data_disk(tmp_path: Path, disk_letter: str) -> Iterator[Path]:
+    """Un disco de datos recién formateado, en un fichero. Al acabar se quita."""
+    image, script = Path("C:/SGPanelPrueba.vhdx"), tmp_path / "diskpart.txt"
+
+    def diskpart(*orders: str) -> None:
+        script.write_text("\n".join(orders), encoding="ascii")
+        done = subprocess.run(["diskpart", "/s", str(script)], capture_output=True, text=True, errors="replace", timeout=120.0)
+        assert done.returncode == 0, done.stdout
+
+    diskpart(
+        f"create vdisk file={image} maximum=1000 type=expandable", "attach vdisk", "create partition primary",
+        "format fs=ntfs quick", f"assign letter={disk_letter}",
+    )
+    try:
+        powershell(f"Format-Volume -DriveLetter {disk_letter} -FileSystem NTFS -Confirm:$false | Out-Null")
+        yield Path(f"{disk_letter}:/")
+    finally:
+        diskpart(f"select vdisk file={image}", "detach vdisk")
+        image.unlink()
+
+
+@on_a_clean_machine
+def test_a_data_disk_gets_orders_only_if_anyone_can_change_its_root(release: Path, server: DayzServer, data_disk: Path):
+    """`D:\\SGPanel` no da un aviso falso, y ahí nadie aparta la carpeta. Con el disco abierto a todos, sí."""
+    folder, task = data_disk / "SGPanel", f"SGPanelPrueba-{uuid.uuid4().hex[:8]}"
+    aside = {"apartarla": ASIDE["apartar la del programa"]}
+    owner = f"[IO.Directory]::GetAccessControl('{data_disk}').GetOwner([Security.Principal.SecurityIdentifier]).Value"
+    assert powershell(owner) == "S-1-5-20", "la raíz de un disco recién formateado es del servicio de red"
+    ours = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    try:
+        result = _install_at(folder, release, server, PANEL, task)
+        assert result.returncode == 0 and not _orders(result.stdout), _output(result) + _log(folder)
+        _stop(task)
+        assert _as_local_service(aside, folder) == {"apartarla": "IOException"}
+
+        # En otros discos cualquiera puede borrar la raíz, pero una raíz no se mueve.
+        for anyone, orders in (("(A;OICIIO;SDGXGWGR;;;AU)(A;;0x1301bf;;;AU)", []), ("(A;OICI;FA;;;WD)", _keep_in_place(data_disk))):
+            set_access({data_disk: f"D:P{anyone}{ours}"})
+            result = run_installer(release / PANEL, "-InstallDir", folder)
+            assert result.returncode == 0 and _orders(result.stdout) == orders, _output(result) + _log(folder)
+            _stop(task)
+            assert _as_local_service(aside, folder) == {"apartarla": "hecho" if orders else "IOException"}
+            for order in orders:
+                powershell(order)
+        assert _as_local_service(aside, folder) == {"apartarla": "IOException"}
+    finally:
+        run_installer(release / PANEL, "-InstallDir", folder, "-TaskName", task, "-Uninstall")
         _delete(folder)
 
 

@@ -439,6 +439,23 @@ No hace falta parar el panel. No juntes en una las de `/inheritance:d` y `/remov
 `icacls` diría que ha ido bien y no quitaría nada. Cuando actualices, el instalador avisa
 si algo sigue abierto o si dentro queda algo de otra cuenta.
 
+**Si el panel está dentro de otra carpeta**, por ejemplo en `C:\Datos\SGPanel`, cerrar la
+suya no basta. Con el panel parado, cualquier usuario puede cambiarle el nombre a
+`C:\Datos` y poner otra en su sitio, y la tarea arrancaría el programa que hubiera en
+ella. Lo más sencillo es que la del panel cuelgue directamente del disco, como
+`C:\SGPanel` o `D:\SGPanel`. Si no puede ser, ejecuta esto en una PowerShell de
+administrador, con cada carpeta que tenga por encima:
+
+```powershell
+takeown /F "C:\Datos" /A
+icacls "C:\Datos" /deny "*S-1-1-0:(DE,DC,WDAC,WO)"
+```
+
+Eso no la cierra: solo impide moverla, borrarla y cambiar sus permisos. Lo que tiene
+dentro sigue como estaba. Se deshace con `icacls "C:\Datos" /remove:d "*S-1-1-0"`. El
+instalador avisa si hace falta, al instalar y al actualizar, y da las órdenes con tus
+rutas.
+
 ## 6. Arrancar el panel como servicio
 
 El paso 5 ya registró la tarea `SimpleGroupPanel` con esa cuenta: al iniciar

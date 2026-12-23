@@ -859,3 +859,30 @@ def test_with_con_excepcion_deshace_propaga_y_deja_la_conexion_abierta(
     assert audit.get_state(db, "mal", "ausente") == "ausente"
     assert audit.get_state(db, "bien") == "si"
     assert len(opens) == 1
+
+
+# -- 17. ordenaciones grandes ------------------------------------------------
+
+
+@pytest.mark.parametrize("whose", ["audit", "chatty"])
+def test_una_ordenacion_grande_no_usa_ficheros_temporales(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whose: str
+) -> None:
+    """Lo que SQLite ordena no pasa por el disco, ocupe lo que ocupe.
+
+    A partir de 2 MB lo ordenaba en un fichero temporal, y con el disco ocupado
+    crearlo, escribirlo o borrarlo hacía esperar a la lectura: más de 1 s en el CI.
+    """
+    cfg = make_central_config(tmp_path, central={"chatty": {"enabled": True}})
+    store = ChattyStore(cfg.db_path, central_config.load(cfg).chatty, clock=lambda: T0)
+    # Sin directorio temporal no se puede crear el fichero: «unable to open database file».
+    for name in ("TMP", "TEMP"):
+        monkeypatch.setenv(name, str(tmp_path / "no-existe"))
+
+    with closing(store), closing(audit.connect(cfg.db_path) if whose == "audit" else store._conn()) as conn:
+        rows = conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) "
+            "SELECT i FROM n ORDER BY hex(randomblob(100))"  # unos 4 MB
+        ).fetchall()
+
+    assert len(rows) == 20_000

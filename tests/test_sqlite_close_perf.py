@@ -9,6 +9,10 @@ conexión de un pool por fichero de BD y su `close()` la devuelve al pool (los
 ponen un lector de la vista contra los escritores largos del panel (la purga de
 `server_events`, la purga de la auditoría y las fotos con muchos eventos) y miden
 cuánto tarda cada lectura y cuánto de eso se va en `close()`.
+
+El disco del CI se para a ratos (hasta 3,9 s medidos). Leer de la BD no lo nota;
+abrir, crear o cerrar un fichero, sí. Si una lectura se pasa del límite, lo primero
+es mirar si vuelve a tocar alguno.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import json
 import sqlite3
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -50,8 +55,9 @@ def timed_connect(monkeypatch):
 
     `audit.connect` ya no abre y cierra una conexión por llamada: las reutiliza
     (pool por fichero de BD). Los `close()` que se miden son los de las
-    conexiones de debajo (`audit._open_raw`), que tras el arreglo son pocos: los
-    del tope del pool y los del apagado entre tests.
+    conexiones de debajo, que tras el arreglo son pocos: los del tope del pool y
+    los del apagado entre tests. Las abre `audit._open_raw`, la de verdad: aquí
+    solo se le cambia la clase.
     """
 
     closes: list[float] = []
@@ -61,14 +67,7 @@ def timed_connect(monkeypatch):
 
     Timed.closes = closes
 
-    def open_raw(db_path):
-        conn = sqlite3.connect(
-            str(db_path), timeout=5.0, check_same_thread=False, factory=Timed
-        )
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    monkeypatch.setattr(audit, "_open_raw", open_raw)
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=Timed))
     audit.close_pool()  # sin conexiones guardadas de otros tests
     return closes
 

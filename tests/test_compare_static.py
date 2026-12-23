@@ -6,6 +6,8 @@ La muerte de uno a manos del otro llega en las dos historias y tiene que salir u
 from __future__ import annotations
 
 import json
+import math
+import random
 import shutil
 import subprocess
 from pathlib import Path
@@ -167,7 +169,108 @@ def test_without_sessions_there_is_no_window(tmp_path: Path) -> None:
     assert call(tmp_path, "comparisonSession", [], []) is None
 
 
+Track = list[list[float]]
+
+
+def near(tmp_path: Path, a: Track, b: Track, cuts_a: tuple[int, ...] = (), cuts_b: tuple[int, ...] = (), radius: float = 100) -> Any:
+    """Las cuentas de los ratos cerca; `cuts` son los puntos donde se corta el recorrido (el primero, siempre)."""
+    sides = [{"track": track, "breaks": [int(i == 0 or i in cuts) for i in range(len(track))]} for track, cuts in ((a, cuts_a), (b, cuts_b))]
+    return call(tmp_path, "closeEncounters", *sides, radius)
+
+
+def rounded(found: Any) -> list[tuple[float, ...]]:
+    return [tuple(round(row[key], 3) for key in ("start", "end", "at", "distance")) for row in found["encounters"]]
+
+
+STILL: Track = [[0, 0, 0], [600, 0, 0]]
+
+
+def test_passing_by_between_two_samples_counts(tmp_path: Path) -> None:
+    # Pasa a 60 m a mitad de camino; en los dos puntos guardados está lejísimos.
+    found = near(tmp_path, STILL, [[0, -300, 60], [60, 300, 60]])
+    assert found["seconds"] == pytest.approx(60)
+    assert rounded(found) == [(22, 38, 30, 60)]
+
+
+def test_samples_at_different_times(tmp_path: Path) -> None:
+    # Los dos van a la par, a 50 m, y ningún punto cae a la misma hora.
+    a = [[t, t * 2, 0] for t in range(0, 301, 30)]
+    b = [[t, t * 2, 50] for t in range(17, 330, 30)]
+    found = near(tmp_path, a, b)
+    assert found["seconds"] == pytest.approx(283)
+    assert [row[:2] + row[3:] for row in rounded(found)] == [(17, 300, 50)]
+
+
+def test_a_cut_is_not_crossed(tmp_path: Path) -> None:
+    b = [[0, 50, 0], [30, 50, 0], [60, 50, 0], [90, 50, 0]]
+    assert [row[:2] for row in rounded(near(tmp_path, STILL, b, cuts_b=(2,)))] == [(0, 30), (60, 90)]
+    # Una posición suelta entre dos cortes no dice cuánto rato estuvo ahí.
+    alone = near(tmp_path, STILL, b[:1])
+    assert alone == {"seconds": 0, "encounters": []}
+
+
+def test_a_short_step_away_does_not_split(tmp_path: Path) -> None:
+    def away(seconds: float) -> Track:
+        return [[0, 100, 0], [100, 100, 0], [100 + seconds / 2, 150, 0], [100 + seconds, 100, 0], [300, 90, 0]]
+
+    assert [row[:2] for row in rounded(near(tmp_path, STILL, away(60)))] == [(0, 300)]
+    assert [row[:2] for row in rounded(near(tmp_path, STILL, away(62)))] == [(0, 100), (162, 300)]
+
+
+def test_never_near_is_not_the_same_as_not_knowing(tmp_path: Path) -> None:
+    assert near(tmp_path, STILL, [[100, 5000, 0], [160, 5000, 0]]) == {"seconds": 60, "encounters": []}
+    assert near(tmp_path, STILL, [[700, 0, 0], [760, 0, 0]]) == {"seconds": 0, "encounters": []}
+    assert near(tmp_path, STILL, []) == {"seconds": 0, "encounters": []}
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_against_looking_second_by_second(tmp_path: Path, seed: int) -> None:
+    """Dos paseos al azar con cortes: lo mismo que mirando cada décima de segundo."""
+    rng = random.Random(seed)
+
+    def walk() -> tuple[Track, tuple[int, ...]]:
+        t, x, z, track = float(rng.randint(0, 40)), 0.0, 0.0, []
+        for _ in range(60):
+            track.append([t, x, z])
+            t, x, z = t + rng.choice([20, 30, 30, 37]), x + rng.uniform(-90, 90), z + rng.uniform(-90, 90)
+        return track, tuple(rng.sample(range(1, 60), 5))
+
+    def where(track: Track, cuts: tuple[int, ...], t: float) -> tuple[float, float] | None:
+        for i in range(1, len(track)):
+            (t0, x0, z0), (t1, x1, z1) = track[i - 1], track[i]
+            if i not in cuts and t0 <= t <= t1:
+                f = (t - t0) / (t1 - t0)
+                return x0 + f * (x1 - x0), z0 + f * (z1 - z0)
+        return None
+
+    (a, cuts_a), (b, cuts_b) = walk(), walk()
+    step, known, rows, blind = 0.1, 0, [], True
+    for k in range(int(max(a[-1][0], b[-1][0]) / step) + 1):
+        t = k * step
+        pa, pb = where(a, cuts_a, t), where(b, cuts_b, t)
+        if pa is None or pb is None:
+            blind = True
+            continue
+        known += 1
+        d = math.dist(pa, pb)
+        if d <= 100:
+            if rows and not blind and t - rows[-1][1] <= 60:
+                rows[-1][1] = t
+                rows[-1][2] = min(rows[-1][2], d)
+            else:
+                rows.append([t, t, d])
+            blind = False
+    found = near(tmp_path, a, b, cuts_a, cuts_b)
+    assert found["seconds"] == pytest.approx(known * step, abs=3)
+    # Un roce de menos de medio segundo se le puede escapar a cualquiera de los dos.
+    got = [(row["start"], row["end"], row["distance"]) for row in found["encounters"] if row["end"] - row["start"] > 0.5]
+    want = [tuple(row) for row in rows if row[1] - row[0] > 0.5]
+    assert len(got) == len(want) > 0
+    for one, other in zip(got, want, strict=True):
+        assert one == pytest.approx(other, abs=0.8)
+
+
 def test_the_page_has_the_pieces() -> None:
     html = (STATIC / "index.html").read_text(encoding="utf-8")
-    for element in ("compare-bar", "compare-cancel", "history-compare", "history-players", "history-cursor-b", "compare-status"):
+    for element in ("compare-bar", "compare-cancel", "history-compare", "history-players", "history-cursor-b", "compare-status", "history-distance", "history-near"):
         assert f'id="{element}"' in html, f"falta #{element} en index.html"

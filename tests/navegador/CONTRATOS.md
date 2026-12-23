@@ -241,7 +241,7 @@ La parte 3 sigue valiendo, salvo la casilla de H6, que cambia en P26.
 - **L2:** se encuentra por su nombre, es la segunda parada del tabulador, enseña su recuadro y al pulsarlo abre el inicio.
 - **L3:** hasta 850 px no se ve.
 
-## 8. Comparar dos jugadores en el mapa (C1 a C25, `comparar.cjs`)
+## 8. Comparar dos jugadores en el mapa (C1 a C37, `comparar.cjs`)
 
 Se monta encima del modo historia: las partes 3 y 6 siguen valiendo con un solo jugador. Va igual de suave que con uno (`historia_peso.cjs`).
 
@@ -286,6 +286,24 @@ Se monta encima del modo historia: las partes 3 y 6 siguen valiendo con un solo 
 - **C23. Lector y foco.** Al marcar, desmarcar y cancelar se anuncia en una región `role="status"` que está siempre en la página (`#compare-status`, fuera de `#compare-bar`). Cancelar con el lateral en Eventos no deja el foco en ninguna parte.
 - **C24. No jugó en ese tramo.** Quien tiene sesiones, pero ninguna coincide con el tramo, sale como «Sin actividad en este tramo.», sin hablar de desde cuándo se guarda el recorrido.
 - **C25. El aviso de fallo de los dos** se lee entero, también a 390 px.
+- **C26. A qué distancia están.** `#history-distance`, junto a las coordenadas, dice los metros entre los dos a la hora elegida: «45 m» o, desde 1.000 m, «1,2 km». Cambia al mover el tiempo y va también en el `aria-valuetext`
+  de `#history-time`. Si a esa hora falta la posición de alguno o solo hay la última conocida, dice «Distancia desconocida», sin número. En un evento elegido usa las posiciones de C18. A 100 m o menos lleva `data-near`,
+  y se nota también sin ver el color.
+- **C27. Cuándo estuvieron cerca.** `details#history-near`, en el lateral, lista los ratos del tramo a 100 m o menos. Su `summary` dice cuántos son y los 100 m. Cada uno es un `button[data-near="<n>"]`, por orden de hora, con
+  de cuándo a cuándo, cuánto duró y la distancia mínima. Entre dos posiciones guardadas la distancia es estimada, y ahí mismo se dice. Más de 100 ratos no frenan la página: van por páginas, como los eventos.
+- **C28. Ir a un rato.** Al pulsarlo, el tiempo va al momento en que estuvieron más cerca, los dos caben en el mapa sin pasar de 4 aumentos y deja de haber evento elegido. Lleva `aria-current` el rato en el que cae la hora elegida, también al mover el tiempo a mano.
+- **C29. En la línea de tiempo.** Los ratos se ven en `#history-ticks` como una franja `#86f5b2` detrás de las marcas de los eventos, de principio a fin de cada rato.
+- **C30. Sin inventar.** Si no hay ningún rato, `#history-near` lo dice. Si no hay ningún momento con posición de los dos, dice «No hay posiciones de los dos a la vez.», que no es lo mismo que no haberse acercado. Un hueco, una muerte
+  o un salto cortan el rato: no se une lo de antes con lo de después. Si no se ha podido cargar la historia de uno, `#history-near` no sale.
+- **C31. Con el resto.** Con un solo jugador no hay ni distancia ni ratos, tampoco tras quitar a uno. Al actualizar no se cierra ni se abre `#history-near` solo, ni se pierde el foco. A 360 y 390 px, C14 vale también para esto.
+- **C32. Un refresco que falla.** Si al actualizar falla la historia de uno o la de los dos y se mantienen sus datos, `#history-near`, la franja y el foco siguen donde estaban, con los datos que se ven.
+- **C33. Dos refrescos seguidos.** Los ratos y la franja corresponden siempre a los recorridos que se ven, aunque un refresco corte a otro cuando ya habían llegado los datos.
+- **C34. Antes de la primera posición.** El cursor se adelanta hasta 30 s para no empezar vacío, pero esa posición es de después: hasta que llega la hora de la primera, «Distancia desconocida».
+- **C35. Pantallas bajas y estrechas.** A 640 × 360 el mapa y `#history-clock`, con la distancia, se ven enteros a la vez, con el mapa a 110 px o más. A 851 × 900, con uno en un hueco, `.map-toolbar` queda entera por encima de `.statusline`.
+- **C36. Textos que cuadran.** Sin posiciones de los dos a la vez, el `summary` dice «Sin datos» y no un número de ratos, y al abrirlo se lee por qué. La nota habla de «posiciones guardadas», no de 30 s, y avisa de que los segundos
+  anteriores a una muerte pueden faltar. Con más de 100 ratos se lee cuáles se ven, como «1 a 100 de 150». En el nombre accesible de cada rato, horas, duración y distancia van separadas. 999,6 m es «1,0 km»; 100,3 m no puede leerse
+  «100 m» sin `data-near`. La duración cuadra con las dos horas de su fila.
+- **C37. La franja se distingue.** `#history-ticks` tiene en los dos temas un fondo (`background-color`) con contraste 3:1 o más frente a la franja y a los colores de A y B. Una marca que cae sobre la franja lleva a los lados un borde oscuro (`#071421`).
 - **Panel local.** Sin central no hay nada de esto: ni los botones «Comparar» ni el de la historia.
 
 Las cuentas las prueba aparte `tests/test_compare_static.py`:
@@ -293,6 +311,9 @@ Las cuentas las prueba aparte `tests/test_compare_static.py`:
 - `mergeHistoryEvents(a, b)` recibe `{ steam, events }` de cada uno y devuelve la lista de C6 y C7: copias de los eventos con `who`, un array de Steam64 (uno, o los dos en el orden víctima, autor). Ordenada por `t`; con la
   misma hora, primero los de `a`, y cada uno en el orden en que venía. La muerte compartida conserva los datos de la víctima y, en `killerPos`, la posición del autor (`null` si no venía). No cambia lo que recibe.
 - `comparisonSession(a, b)` recibe las dos listas de sesiones (la más nueva primero) y devuelve la de C3, o `null` si no hay ninguna. `end: null` cuenta como abierta. Tocarse solo en un extremo no es coincidir.
+- `closeEncounters(a, b, radius)` recibe `{ track, breaks }` de cada uno: los puntos `[t, x, z]` y, por punto, si ahí se corta el recorrido (`prepareHistoryRoute`). Entre dos puntos sin corte la posición va en línea recta. Devuelve
+  `{ seconds, encounters }`: cuántos segundos hay posición de los dos a la vez y los ratos a `radius` metros o menos, `{ start, end, at, distance }`, donde `at` es el momento más cercano (el primero, si hay varios) y `distance` la
+  distancia entonces. Entrada, salida y mínimo son exactos, no los del punto guardado más próximo. Dos ratos separados 60 s o menos son uno, si en medio se sabe siempre dónde estaban los dos. No cambia lo que recibe.
 
 ## 9. Coordenadas del mapa y zonas de botín (Z1 a Z5, `zonas.cjs`)
 

@@ -2,6 +2,7 @@
 "use strict";
 const fs = require("node:fs"), path = require("node:path");
 const { bench, copy, ANA, BERTO, CARLA } = require("./banco.cjs");
+const { tell, place } = require("./vista-datos.cjs");
 const base = "GET /api/servers/nexo-1/", N = 1797930000;
 // Las zonas de verdad del repositorio: se comprueba el color que dejan en el mapa.
 const LAYERS = path.join(__dirname, "../../maps/chernarus-loot");
@@ -184,16 +185,18 @@ bench("ZONAS", async ({ open, part, recorded }) => {
 
   await part("Z5", async (check) => {
     const track = Array.from({ length: 41 }, (_, i) => [N + i * 30, 12000 + i * 7.5, 8000]);
+    const events = [{ t: N, kind: "connected", category: "connection", role: "self", important: true, text: "se conectó", pos: [12000, 8000] }];
+    const span = { since: N, until: N + 1200, open: false, start: N, end: N + 1200, played: 1200, meters: 300, kills: 0, deaths: 0, events: 1 };
     const history = { server_id: "nexo-1", steam64: ANA, name: "Ana", retention_days: 30, since: N, until: N + 1200, track_since: N, truncated: false,
-      sessions: [{ start: N, end: N + 1200, start_known: true, end_known: true, kills: 0, deaths: 0 }], track,
-      events: [{ t: N, kind: "connected", category: "connection", role: "self", important: true, text: "se conectó", pos: [12000, 8000] }] };
+      sessions: [{ start: N, end: N + 1200, start_known: true, end_known: true, kills: 0, deaths: 0 }], track, events, cuts: [0], guesses: [],
+      days: [{ day: "2026-12-22", ...span }], runs: [{ ...span, born: false, sessions: 1, death: null }], steps: tell([place(N, N + 1200, ["connected", "disconnected"], [12000, 8000])], events) };
     const p = await openMap(open, { map: { loot_tiers: CATALOG }, answers: { [base + "players/" + ANA + "/history"]: history } }), { page } = p;
     await box(page, "tier1").check();
     await loaded(page, "tier1");
     const green = await ink(page, 13900, 10500);
     await page.locator('#markers .player[aria-label^="Ana"]').click();
     await page.locator('#player-menu [data-player-action="history"]').click();
-    await page.waitForSelector("#history-clock:not([hidden])");
+    await page.waitForSelector("#map-history:not([hidden]) li[data-step]");
     await tick(page);
     const painted = await page.evaluate(() => {
       const c = document.querySelector("#map-stage canvas"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;

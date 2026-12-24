@@ -184,6 +184,9 @@ def _pos(raw: str | None, *, height_second: bool = False) -> list[float] | None:
         return None
     if not (math.isfinite(x) and math.isfinite(z)):
         return None
+    # Al salir, el motor escribe a veces el mínimo de un float: no es una posición.
+    if abs(x) > 1e6 or abs(z) > 1e6:
+        return None
     return [x, z]
 
 

@@ -127,16 +127,30 @@ no dice cuándo caduca. Una persona sin nombre sale con su Steam64.
 
 ## 3. Historia de un jugador en el mapa (`historia.cjs`)
 
-Datos: `GET /api/servers/{id}/players/{steam64}/history?since=&until=` (permiso `map.view`; horas en epoch, segundos):
+Datos: `GET /api/servers/{id}/players/{steam64}/history?last=&since=&until=&tz=` (permiso `map.view`; horas en epoch, segundos):
 
 ```
-{"server_id", "steam64", "name", "retention_days", "since", "until", "track_since", "truncated",
+{"server_id", "steam64", "name", "retention_days", "since", "until", "track_since", "truncated", "tz", "stop_seconds",
  "sessions": [{"start", "end" (null = sigue dentro), "start_known", "end_known", "kills", "deaths"}],   la más nueva primero, siempre todas
  "track": [[t, x, z]],                                                                            en orden de tiempo, solo la ventana pedida
+ "cuts": [i], "guesses": [i],                 índices de track: hasta ese punto no anduvo (empieza otro tramo), o no hay datos de cómo llegó (se supone)
+ "days": [{"day", "since", "until", "open", "start", "end", "played", "meters", "kills", "deaths", "events"}],                el más nuevo primero, siempre todos
+ "runs": [{"since", "until", "open", "born", "start", "end", "played", "meters", "kills", "deaths", "sessions", "events", "death": {"t", "text", "other"?}|null}],
+ "steps": [sitio | camino | fuera],                                                              en orden y sin huecos: la ventana pedida, contada
  "events": [{"t", "kind", "category", "role": "self"|"killer", "important", "text", "pos": [x, z]|null, "other"?: {"steam64", "name"}, "group"?: {"id", "name"}, "incident_id"?}]}
 ```
 
-Sin `since` ni `until` devuelve la última sesión.
+```
+sitio   {"kind": "place", "n", "since", "until", "tags", "pos": [x, z]|null, "place", "base": {"id", "name", "own"}|null, "kills", "events", "counts": {categoría: cuántos}}
+camino  {"kind": "move", "since", "until", "meters", "guessed", "jumps", "events", "counts"}
+fuera   {"kind": "away", "since", "until", "why": "offline"|"dead", "events", "counts"}
+```
+
+Sin `since` ni `until` devuelve la última sesión; con `last=day` o `last=run`, el último día o la última run. Un evento es del último paso que empieza antes o a la vez que él. `events` y `counts` de un
+paso los cuentan todos, aunque no quepan en la respuesta. `tags` dice cómo empieza y cómo acaba la estancia: las de entrada van en el primer sitio de cada rato que
+jugó (`connected` y `spawn` pueden ir juntas) y las de salida, en el último. Una muerte es siempre un sitio aparte, aunque muera donde estaba parado. Lo que significa cada campo lo fija `tests/test_player_route.py`.
+
+Con un solo jugador manda la parte 11. H3, H4, H6 y H7 describen la lista de sesiones, la de eventos y la barra tal como siguen al comparar (parte 8).
 
 - **H1. Al pulsar un jugador en el mapa** sale `#player-menu` junto a él, con su nombre y dos botones: `[data-player-action="card"]` «Ver ficha» y `[data-player-action="history"]` «Ver historia». Se cierra con
   Escape (el foco vuelve al marcador), al pulsar fuera y al elegir. Sin Steam64 no hay menú: sale la etiqueta, como hoy. Si la cuenta no puede abrir fichas, solo «Ver
@@ -147,8 +161,8 @@ Sin `since` ni `until` devuelve la última sesión.
   elegida (`aria-current="true"`). Arriba, `[data-session="all"]` «Todas» enseña los días guardados de golpe.
 - **H4. Elegir una sesión** pide su ventana (`since=start&until=end`, sin `until` si sigue abierta) y enseña su recorrido y sus eventos. «Todas» pide desde el principio de la sesión más vieja. Si se eligen
   dos seguidas, manda la última, conteste cuando conteste.
-- **H5. Recorrido.** Se dibuja en `<canvas id="history-route">`, encima del terreno y debajo de los marcadores, y sigue al mapa al mover y acercar. Entre dos puntos con más de 10 minutos de hueco no hay línea. Se
-  distinguen el principio y el final. Al elegir una sesión, el mapa encuadra su recorrido.
+- **H5. Recorrido.** Se dibuja en `<canvas id="history-route">`, encima del terreno y debajo de los marcadores, y sigue al mapa al mover y acercar. Se distinguen el principio y el final. Al comparar,
+  entre dos puntos con más de 10 minutos de hueco no hay línea; con un solo jugador, los cortes son los de V7.
 - **H6. Eventos marcados.** Los importantes con posición son botones `.history-mark` sobre el mapa, con su texto como etiqueta. `#history-events` los lista con hora, texto e icono; al pulsar uno, el mapa va a su
   posición y el cursor de tiempo a su hora. `#history-important` (casilla, puesta de entrada) deja solo los importantes en la lista. Con «Todas» y muchos eventos la lista no
   puede bloquear la página.
@@ -206,7 +220,8 @@ Lo de las partes 1 a 4 sigue valiendo.
 
 ## 6. El modo historia, segunda vuelta (P19 a P31, `ronda-historia.cjs`)
 
-La parte 3 sigue valiendo, salvo la casilla de H6, que cambia en P26.
+P19, P21, P23 a P26, P28 y P29 describen el modo historia al comparar (parte 8). Con un solo jugador siguen P20, P22, P27, P30 y P31 (menos la leyenda y el aviso de
+`truncated`, que son los de V18 y V15), y lo demás está en la parte 11.
 
 - **P19. El recorrido no inventa caminos.** Además de en los huecos de H5, la línea se corta entre el último punto antes de una muerte del jugador (`category: "death"`, `role: "self"`) y el primero de después, y entre dos puntos seguidos que pidan
   ir a más de 100 m/s (reaparece, o un administrador lo mueve). Mientras tanto el cursor se queda en la última posición conocida, como en un hueco.
@@ -216,8 +231,7 @@ La parte 3 sigue valiendo, salvo la casilla de H6, que cambia en P26.
 - **P22. La historia no depende de `/map`.** Si `/map` falla, antes o durante, se ven el recorrido, las marcas y el cursor, y se puede mover y acercar: el tamaño del mundo también viene en `world_size` de `GET /api/servers`. El terreno que ya se veía no se borra
   mientras se sigue en el modo historia.
 - **P23. Encuadre.** Al abrir una sesión caben en el mapa el recorrido y todos sus eventos importantes con posición. Al elegir un evento, el mapa lo centra y no se acerca más de 4 aumentos (`400 %`); si ya estaba más cerca, se queda como estaba.
-- **P24. Se lee en claro y en oscuro.** En «Todas», los tramos de fondo tienen al menos 2:1 de contraste con el mapa y el tramo elegido 3:1, en los dos temas. Al elegir un evento o mover el tiempo, lo ya andado se ve más fuerte que lo que queda por andar;
-  recién abierta la sesión, todo igual.
+- **P24. Lo andado.** Al elegir un evento o mover el tiempo, lo ya andado se ve más fuerte que lo que queda por andar (`#history-active`); recién abierta la sesión, todo igual.
 - **P25. Moverse por el tiempo.** Junto a `#history-moment`, `#history-prev` («Evento anterior») y `#history-next` («Evento siguiente») eligen el evento de antes o de después en la lista, con el filtro puesto y desde donde esté el cursor, sin saltarse los que
   coinciden en hora. Recién abierta la sesión, «siguiente» elige el primero. Si no hay más en ese sentido, `disabled`. En `#history-time`, una flecha del teclado son 30 s con una sesión y 5 min con «Todas». En un hueco, `#history-position` dice «Última conocida
   hace <cuánto>» y sus coordenadas, y `#history-cursor` lleva la clase `is-gap` y se ve distinto.
@@ -243,7 +257,7 @@ La parte 3 sigue valiendo, salvo la casilla de H6, que cambia en P26.
 
 ## 8. Comparar dos jugadores en el mapa (C1 a C37, `comparar.cjs`)
 
-Se monta encima del modo historia: las partes 3 y 6 siguen valiendo con un solo jugador. Va igual de suave que con uno (`historia_peso.cjs`).
+Se monta encima del modo historia: valen las partes 3 y 6, no la 11. Va igual de suave que con uno (`historia_peso.cjs`).
 
 - **C1. Marcar dos.** En la lista Jugadores del mapa (`#map-player-list`) cada fila lleva, además del botón de siempre, `button.map-compare` con `aria-pressed` y un nombre accesible
   que incluye «Comparar» y el del jugador. Marcar al primero no pide nada: sale `#compare-bar`, con su nombre, qué hacer ahora y `#compare-cancel`. Marcar al segundo entra en la
@@ -351,3 +365,74 @@ Amplía la parte 2. Todo se comprueba a 1440 y a 360 px de ancho.
   caben, «Ver más cambios» sigue en el centro, y sin avisos ni botones no queda un hueco. El foco se comporta como hasta ahora.
   - **Reintentar se nota.** Al pulsarlo, el aviso pasa a «Cargando historial…» hasta que llega la respuesta, y el botón y el foco siguen donde estaban. Si vuelve a fallar, sale otra vez «No se pudo cargar el historial.» y un lector de
     pantalla lo oye. Igual si lo que falló fue «Ver más cambios», con los cambios que ya había a la vista.
+
+## 11. La historia de un jugador, de un vistazo (V1 a V20, `vista.cjs`)
+
+Antes había que elegir una sesión y arrastrar una barra para saber por dónde había ido, y lo que salía en la lista no era lo que se veía en el mapa. Ahora se ve de entrada la ruta entera, con flechas y paradas
+numeradas, y al lado los mismos pasos en orden. Vale con un solo jugador: al comparar no sale nada de esta parte.
+
+- **V1. Días y runs.** `#history-tabs` (`role="tablist"`) tiene `#history-tab-days` «Días» y `#history-tab-runs` «Runs» (`role="tab"`, con las flechas del teclado). Al abrir la historia sale «Días» con el último día en que
+  jugó (`last=day`); al pasar a «Runs», la última run, de que nace a que muere (`last=run`). Toda petición lleva `tz` con la zona del navegador. Cada pestaña recuerda lo que se veía en ella hasta que se sale de la historia.
+- **V2. Hacia atrás.** `#history-older` y `#history-newer` llevan al día o a la run de antes y de después («Día anterior», «Run siguiente»…); en los extremos, y si no hay ninguno a la vista porque no ha cargado, `disabled`.
+  `details#history-spans` guarda la lista entera, lo más nuevo primero: su `summary` dice cuántos hay y cada uno es un `button[data-span="<índice>"]` con fecha, horas, tiempo jugado, distancia, bajas y muertes. El que se ve
+  lleva `aria-current="true"`. Al elegir uno se cierra la lista y se pide su tramo: el `since` y el `until` de su fila, o solo `since` si está abierta (`open`). Si se eligen dos seguidos, manda el último, conteste cuando
+  conteste. Escape con la lista abierta solo cierra la lista, y el foco vuelve a su `summary`.
+- **V3. Qué se está viendo.** `#history-current` dice qué día es, con «Hoy» o «Ayer» si toca, o cuándo nació la run; de qué hora a qué hora; y el resumen de su fila: tiempo jugado, distancia, bajas y muertes. Una run dice
+  además cómo acabó: el texto de `death`, «En curso» si está abierta, o que no consta cómo murió si ha acabado sin muerte. La abierta empieza por «Desde» («Desde 21 dic · 21:12»). Con `born: false`, que empezó antes de lo que
+  hay guardado.
+- **V4. Los pasos.** `ol#history-steps` cuenta el tramo en orden, con un `li[data-step="<índice en steps>"]` por paso y, dentro, un `button.history-step` que lo resume:
+  - un sitio: su número (`n`), de qué hora a qué hora, cuánto estuvo, dónde («En la base de Los Lobos», «En su base, Los Lobos») y qué hizo: «1 baja · 3 golpes · 84 objetos», solo lo que hubo, sin contar las conexiones ni
+    repetir su muerte. Las etiquetas van en palabras: `connected` «Entra», `spawn` «Personaje nuevo», `inside` «Ya estaba dentro», `seen` «Primera señal», `death` «Muere», `disconnected` «Sale», `now` «Sigue dentro»,
+    `continues` «Sigue después», `lost` «Se pierde la señal». Si `place` ya había salido, dice a qué número vuelve: «Vuelve a la 1». Donde mató una sola vez o murió, dice también cómo, con el texto de su evento (en una muerte,
+    el que da la causa);
+  - un camino: distancia y tiempo («3,4 km · 14 min»); «estimado» si `guessed` es la mitad de `meters` o más, «en parte estimado» si es menos, y nada si es 0; con `jumps`, «1 salto de posición» o «2 saltos de posición»;
+  - un rato fuera: «Fuera 8 h 12 min» o «Muerto 3 min».
+
+  Un camino o un rato fuera con eventos dice además qué pasó, como un sitio («3,4 km · 14 min · 2 golpes»). Un paso sin eventos no lleva la punta de desplegar; se elige igual, y se resalta en el mapa.
+
+  Los tiempos van al minuto más cercano; si no llega a un minuto, un sitio lleva solo su hora y lo demás dice «menos de 1 min». Las distancias, en metros hasta 1 km y después en kilómetros con un decimal como mucho («850 m»,
+  «3 km», «8,9 km»). Si el tramo pasa de un día a otro, un `li.history-date` con la fecha separa los pasos de cada día.
+- **V5. Uno abierto.** Pulsar un paso lo abre (`aria-expanded="true"`) y cierra el que hubiera; pulsarlo otra vez lo cierra. Dentro va `#history-events` con sus eventos en orden, cada uno un `button.history-event[data-event]`
+  con hora, texto e icono, y sus enlaces. La fecha no se repite en cada uno; solo sale si el paso pasa de un día a otro. Van de 100 en 100 («1 a 100 de 412»). Si no tiene ninguno, lo dice.
+- **V6. La lista y el mapa dicen lo mismo.** Elegir un paso en la lista o pulsar su número en el mapa hace lo mismo: queda abierto, a la vista en la lista, con `aria-current="true"` en los dos sitios y con su tramo resaltado
+  en `#history-active` (en un sitio, al menos el punto donde estuvo). En el mapa hay una `.history-mark` por cada evento con posición de `#history-events`, también los de otras páginas, y ninguna más; juntas si se pisan (P27).
+  Si el icono va separado del punto para no taparlo, una raya lo une con su sitio exacto. Sin ningún paso abierto no hay marcas: solo la ruta y los números. Elegir un evento, en la lista o en el mapa, lo marca en los dos
+  sitios, y en la lista queda siempre a la vista, se elija como se elija; sale además en `#history-selection`, con su hora, sus coordenadas en una sola línea y `#history-copy`. En el móvil se ven a la vez la fila elegida y
+  `#history-selection`.
+- **V7. La ruta entera.** En `#history-route` está toda la ruta del tramo: línea continua donde hay datos, discontinua donde se supone (`guesses`) y nada en los cortes (`cuts`). Lleva puntas de flecha hacia donde iba: encima
+  de la propia línea, también en las curvas; una cada 160 px de recorrido a la vista como mucho, aunque el camino vaya en tramos cortos; al menos una entre dos paradas con 60 px o más de ruta entre sus bordes; y ninguna debajo
+  de una parada. Son más largas que anchas, para que se note hacia dónde apuntan. Vale con cualquier zoom y por larga que sea la ruta. Se lee sobre el terreno en los dos temas (3:1).
+- **V8. Las paradas.** `#history-stops` tiene los sitios con posición: `button.history-stop[data-step]`, centrado en su `pos` y con su número. Cuanto más tiempo estuvo, más grande: de 26 px a 44. Los que se pisarían salen
+  juntos en uno, con `data-cluster="<cuántos>"` y sus números, los seguidos como intervalo («1–4», «6–7 · 9»); a partir de tres trozos, los dos primeros y cuántas paradas faltan («10 · 12 · +2»). Si la elegida es una de ellas,
+  se lee su número y cuántas más hay («2 · +3»). Cada pulsación elige la siguiente. El grupo va en el centro de sus paradas o, si la elegida es una de ellas, encima de esa. Cada sitio con posición está en uno y solo uno. Donde
+  murió o mató lleva además un icono: no se distingue solo por el color. Si en un grupo hay una baja y una muerte, los dos. También se distinguen el primero y el último, y su nombre lo dice («primera parada», «última parada»).
+- **V9. Encuadre.** Al abrir un día o una run, y con `#fit-map`, caben la ruta entera y todas las paradas. Al elegir un paso caben su sitio, sus eventos y su tramo, sin pasar de 8 aumentos. Al elegir un evento, el mapa lo
+  centra, a 4 aumentos o más si ya estaba más cerca. Si se ha movido el mapa a mano, se queda donde está hasta que se elija otra cosa.
+- **V10. Filtro.** `#history-filters`, encima de los pasos, tiene la palabra «Eventos», `#history-filter` y cuántos pasos hay. De entrada está en «Todos». Vale para la lista de eventos y para las marcas. Con otro filtro dice
+  cuántos pasos tienen algo («4 de 13 pasos»). Los pasos siguen saliendo todos, porque son la ruta; los que no tienen ningún evento de ese tipo se ven apagados (`data-empty`), y dentro dicen que no hay con ese filtro. En un tramo recortado
+  (`truncated`), un paso solo se apaga si tampoco consta en su resumen (`kills`, `counts`).
+- **V11. Minuto a minuto.** La barra no sale de entrada. `#history-minute` (botón, `aria-expanded`) enseña `#history-clock` debajo del mapa. `#history-time` recorre solo el tiempo jugado: va de 0 a la suma de lo que duran los
+  pasos que no son `away`, y a la mitad está la mitad de ese tiempo. Sin nada elegido está al principio. `#history-play` («Reproducir», «Pausar») lo recorre entero en un minuto, dure lo que dure; se para al final, al mover la
+  barra o al elegir otra cosa, y al final vuelve a empezar. `#history-prev` y `#history-next` pasan al evento de antes o de después con el filtro puesto, aunque sea de otro paso; si no hay más en ese sentido, `disabled`. Una
+  flecha del teclado en la barra son 30 s. `#history-ticks` lleva una marca donde pasó cada evento importante.
+- **V12. La lista sigue al tiempo.** Al mover la barra o reproducir, el paso en el que cae la hora es el elegido: `aria-current`, a la vista en la lista, y si había otro abierto se cierra con sus marcas. Al soltar la barra o
+  pausar se abre ese paso con su último evento hasta esa hora marcado y a la vista. Al revés igual: elegir un paso o un evento lleva la barra a su hora.
+- **V13. Dónde estaba.** Con `#history-clock` a la vista, `#history-cursor` marca dónde estaba a esa hora y `#history-position` da las coordenadas. Entre dos puntos seguidos, la posición intermedia; si ahí se supone, lo dice
+  («estimado») y el cursor lleva `is-guess`. En un corte, y mientras estaba fuera o muerto aunque volviera al mismo sitio, se queda en la última conocida, con `is-gap` y «Última conocida hace <cuánto>». Encima de una parada
+  deja ver su número. El `aria-valuetext` de `#history-time` dice la hora y dónde estaba. Sin `#history-clock` a la vista no hay cursor.
+- **V14. Actualizar.** `#refresh` vuelve a pedir lo que se ve. Mientras llega se sigue viendo lo anterior; al llegar no cambian la cámara, el paso abierto, el evento elegido, la hora ni el foco, aunque haya pasos nuevos o el
+  último dure más. Vale también para un paso recortado: el evento elegido y la página siguen ahí cuando llegan los suyos. Si falla, queda lo anterior, con aviso y «Reintentar»; mientras se reintenta, `#history-status` lo dice
+  («Actualizando historia…»). Si ese día o esa run se ha cerrado entretanto, se sigue viendo solo eso, con su final: se pide con su `until`. Si ya no está guardada, lo dice y se puede elegir otra.
+- **V15. Lo que falta, se dice.** Sin días: que no hay actividad en los últimos `retention_days` días. Con pasos pero sin ninguna posición: que no hay posiciones para dibujar la ruta; los pasos salen igual. Un paso con más
+  eventos de los que han llegado (`truncated`) pide los suyos al abrirlo (`since` y `until` del paso), sin que cambie lo demás; si tampoco caben, dice cuántos se ven de cuántos («Se ven 50 de 120») y, con un filtro puesto, que
+  no hay «entre los que se ven». Si falla la carga, aviso y «Reintentar».
+- **V16. Móvil.** A 360 × 640 y a 390 × 844 se ven a la vez, nada más abrir, el mapa, las pestañas y `#history-current`. Al bajar por los pasos el mapa sigue a la vista, con 160 px de alto o más, y no tapa el paso elegido.
+  También siguen a la vista de quién es la historia, de qué día o run, y `#history-exit`; la leyenda, no. Con «Minuto a minuto» abierto se ven a la vez el mapa y `#history-clock`. Nada se sale a lo ancho, lo que se pulsa mide
+  40 × 40 px y ningún texto baja de 12 px. A 640 × 360 y a 720 × 450 se ven a la vez el mapa, con 110 px de alto o más, y `#history-current`.
+- **V17. Teclado y lector de pantalla.** El panel se llama «Historia de <nombre>». El nombre de un paso se entiende solo: «Parada 3, de 19:13 a 19:41, 28 min, en la base de Los Lobos, 84 objetos». El de un número del mapa empieza igual y, si son varios, dice cuántos y
+  que se pulse para ver el siguiente. Al rehacer la lista o el mapa no se pierde el foco. `Inicio` sobre `#map-stage` encuadra la ruta. Escape sale de la historia.
+- **V18. Textos.** `#history-key` explica la línea continua, la discontinua, los números y su tamaño, la primera y la última parada, y los iconos de baja y de muerte. Los nombres de base se escapan, y un grupo que empieza por
+  `#TEMP#` es «un grupo sin nombre».
+- **V19. Peso.** En un día normal, pellizcar el mapa y mover la barra cuestan menos de 35 ms de un móvil por imagen. Una run con 4000 puntos, 250 pasos y 2000 eventos en uno solo se arrastra y se reproduce con ese mismo tope; abrirla, abrir ese paso, refrescar,
+  acercar con el botón y mover la barra responden en menos de 150 ms. Lo mide `historia_peso.cjs`.
+- **V20. Con el resto.** Al pasar a comparar (`#history-compare`) no queda nada de esto, y al quitar a uno de los dos vuelve, en «Días». `#history-copy` sigue copiando el evento elegido, con `#history-clock` a la vista o no.

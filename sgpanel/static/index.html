@@ -327,6 +327,7 @@
             <canvas id="terrain" aria-hidden="true"></canvas>
             <canvas id="history-route" aria-hidden="true" hidden></canvas>
             <canvas id="history-active" aria-hidden="true" hidden></canvas>
+            <div id="history-stops" hidden></div>
             <div id="history-marks" hidden></div>
             <div id="history-cursor" aria-hidden="true" hidden></div>
             <div id="history-cursor-b" aria-hidden="true" hidden></div>
@@ -338,6 +339,7 @@
           </div>
           <div id="history-clock" hidden>
             <div class="history-readout">
+              <button type="button" class="icon-button" id="history-play" hidden></button>
               <button type="button" class="icon-button" id="history-prev" aria-label="Evento anterior" title="Evento anterior" disabled><span data-icon="arrow"></span></button>
               <output id="history-moment" for="history-time"></output>
               <span id="history-distance" hidden></span>
@@ -356,6 +358,7 @@
             <button type="button" class="icon-button" id="event-dismiss" aria-label="Quitar marcador"><span data-icon="close"></span></button>
           </div>
           <div class="map-toolbar">
+            <button type="button" class="button" id="history-minute" aria-expanded="false" aria-controls="history-clock" hidden><span data-icon="clock"></span>Minuto a minuto</button>
             <div class="zoom-tools" role="group" aria-label="Escala del mapa">
               <button id="zoom-out" class="icon-button" aria-label="Alejar" title="Alejar"><span data-icon="minus"></span></button>
               <output id="zoom-level" aria-label="Zoom">100 %</output>
@@ -378,13 +381,31 @@
           <p id="history-key" class="card-note" hidden><span>○ Inicio</span><span>⚑ Final</span><span>≈ hora aproximada</span>Recorrido aproximado · Muestras cada 30 s</p>
         </article>
         <aside id="map-history" class="card" aria-labelledby="history-title" hidden>
-          <div class="card-bar">
-            <h2 id="history-title"><span data-icon="clock"></span>Historia de <span id="history-name"></span></h2>
+          <div class="card-bar" id="history-heading">
+            <h2 id="history-title"><span data-icon="clock"></span><span class="history-prefix">Historia de</span> <span id="history-name"></span></h2>
+            <span id="history-caption"></span>
             <div id="history-players" hidden></div>
             <button type="button" class="button" id="history-compare" hidden><span data-icon="users"></span>Comparar</button>
             <button type="button" class="button" id="history-exit"><span data-icon="close"></span>Salir</button>
           </div>
           <div id="history-status" role="status" hidden></div>
+          <div id="history-overview" hidden>
+            <div class="history-nav">
+              <div id="history-tabs" class="detail-tabs" role="tablist" aria-label="Ver por">
+                <button type="button" id="history-tab-days" role="tab" data-period="days" aria-selected="true" aria-controls="history-period">Días</button>
+                <button type="button" id="history-tab-runs" role="tab" data-period="runs" aria-selected="false" aria-controls="history-period" tabindex="-1">Runs</button>
+              </div>
+              <details id="history-spans">
+                <summary></summary>
+                <div></div>
+              </details>
+            </div>
+            <div id="history-period" role="tabpanel" aria-labelledby="history-tab-days">
+              <button type="button" class="icon-button" id="history-older" disabled><span data-icon="arrow"></span></button>
+              <div id="history-current" aria-live="polite"></div>
+              <button type="button" class="icon-button" id="history-newer" disabled><span data-icon="arrow"></span></button>
+            </div>
+          </div>
           <div id="history-sessions" role="group" aria-label="Sesiones"></div>
           <details id="history-near" hidden>
             <summary></summary>
@@ -393,12 +414,14 @@
           </details>
           <div id="history-filters" hidden>
             <h3>Eventos <span id="history-count" class="count"></span></h3>
+            <span id="history-step-count" hidden></span>
             <select id="history-filter" aria-label="Filtrar eventos">
               <option value="important">Importantes</option>
               <option value="combat">Combate</option>
               <option value="all">Todos</option>
             </select>
           </div>
+          <ol id="history-steps" aria-label="Pasos del recorrido" hidden></ol>
           <ol id="history-events" aria-label="Eventos en orden cronológico"></ol>
         </aside>
         <aside class="card server-events" aria-labelledby="events-title">

@@ -1,6 +1,7 @@
 "use strict";
 // Contrato: CONTRATOS.md, parte 10 (G9 a G11). Cada parte va a 1440 px y, con « · 360», en un móvil de 360 px.
 const { bench, copy, deferred, ANA, BERTO, CARLA } = require("./banco.cjs");
+const { tell, place } = require("./vista-datos.cjs");
 const example = require("./grupos-ejemplo.json");
 const base = "GET /api/servers/nexo-1/", other = "GET /api/servers/nexo-2/", route = base + "group-history";
 const TEMP = "#TEMP#0001_1234567_421", GONE = "#TEMP#0002_7654321_137", NAMELESS = "Grupo sin nombre";
@@ -186,9 +187,11 @@ bench("DETALLES", async ({ open, part, recorded }) => {
   });
 
   both("G9 · mapa", async (check, screen, suffix) => {
-    const steps = { server_id: "nexo-1", steam64: ANA, name: "Ana", retention_days: 30, since: start / 1000 - 7200, until: start / 1000, track_since: start / 1000 - 7200, truncated: false,
-      sessions: [{ start: start / 1000 - 7200, end: start / 1000, start_known: true, end_known: true, kills: 0, deaths: 0 }], track: [[start / 1000 - 7200, 6000, 6000], [start / 1000 - 7170, 6050, 6000]],
-      events: [{ t: start / 1000 - 7100, kind: "leader", category: "group", role: "self", important: true, text: "es ahora el líder del grupo", pos: [6000, 6000], group: { id: fresh.id, name: TEMP } }] };
+    const until = start / 1000, since = until - 7200, span = { since, until, open: false, start: since, end: until, played: 7200, meters: 50, kills: 0, deaths: 0, events: 1 };
+    const events = [{ t: since + 100, kind: "leader", category: "group", role: "self", important: true, text: "es ahora el líder del grupo", pos: [6000, 6000], group: { id: fresh.id, name: TEMP } }];
+    const steps = { server_id: "nexo-1", steam64: ANA, name: "Ana", retention_days: 30, since, until, track_since: since, truncated: false,
+      sessions: [{ start: since, end: until, start_known: true, end_known: true, kills: 0, deaths: 0 }], track: [[since, 6000, 6000], [since + 30, 6050, 6000]], events, cuts: [0], guesses: [],
+      days: [{ day: "2026-12-22", ...span }], runs: [{ ...span, born: false, sessions: 1, death: null }], steps: tell([place(since, until, ["connected", "disconnected"], [6000, 6000])], events) };
     const p = await openGroups(open, { ...screen, answers: central([], { [base + "players/" + ANA + "/history"]: steps }) }), { page } = p;
     const title = "#detail-title", mark = (id) => `#markers [data-marker="flag:${id}"]`;
     await p.tab("map");
@@ -233,6 +236,7 @@ bench("DETALLES", async ({ open, part, recorded }) => {
     await p.tab("players");
     await page.click(`#players-body [data-card="${ANA}"]`);
     await page.locator('#detail [data-player-action="history"]').first().click();
+    await page.locator('#history-steps [data-step="0"] > .history-step').click();
     await page.locator("#history-events .history-links [data-group-card]").first().waitFor({ state: "attached" });
     check(clean(await page.locator("#history-events .history-links [data-group-card]").first().textContent()) === NAMELESS, "la historia de un jugador enlaza al grupo como «" + clean(await page.locator("#history-events .history-links [data-group-card]").first().textContent()) + "»");
     await hidden(page, check, "historia de un jugador");

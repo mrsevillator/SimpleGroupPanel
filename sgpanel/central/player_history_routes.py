@@ -39,6 +39,8 @@ async def api_player_history(
     request: Request,
     since: str | None = None,
     until: str | None = None,
+    last: str | None = None,
+    tz: str | None = None,
     principal: Principal = Depends(require_perm("map.view")),
 ) -> JSONResponse:
     """Sesiones, recorrido y eventos de un jugador (horas en epoch, segundos)."""
@@ -51,6 +53,11 @@ async def api_player_history(
     until_value, error = _epoch(until, "until")
     if error:
         return _invalid(error)
+    last_value = last.strip() if isinstance(last, str) and last.strip() else None
+    if last_value is not None and last_value not in ("session", "day", "run"):
+        return _invalid("last debe ser session, day o run")
+    if last_value is not None and (since_value is not None or until_value is not None):
+        return _invalid("last no se puede mezclar con since ni until")
     if since_value is not None and until_value is not None and since_value > until_value:
         return _invalid("since no puede ser mayor que until")
     central = request.app.state.central
@@ -62,5 +69,7 @@ async def api_player_history(
         since=since_value,
         until=until_value,
         include_incidents=principal.has("incidents.view"),
+        last=last_value,
+        tz=tz,
     )
     return JSONResponse(body)

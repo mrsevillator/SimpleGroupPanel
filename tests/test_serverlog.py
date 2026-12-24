@@ -82,6 +82,17 @@ def test_connection_without_position():
     assert event is not None and event.pos is None
 
 
+@pytest.mark.parametrize("bad", ["-3.40282e+38", "3.4028234663852886e+38", "nan", "1000001"])
+def test_an_impossible_position_is_no_position(bad: str):
+    """Al salir, el motor escribe a veces el mínimo de un float en vez de dónde estaba."""
+    line = f'Player "Dev" (id={DEV} pos=<{bad}, {bad}, {bad}>) has been disconnected'
+    event = _parse(_at("18:00:09", line))
+    assert event is not None and event.kind == "disconnected" and event.pos is None
+    stored = f'[StorageLog] [TAKE] [{DEV_STEAM}] "Dev" [<{bad}, 300.0, 1000.0>] Nails from Barrel TO hands'
+    event = _parse(_at("18:00:09", stored))
+    assert event is not None and event.kind == "take" and event.pos is None
+
+
 # -- interacción -----------------------------------------------------------
 
 

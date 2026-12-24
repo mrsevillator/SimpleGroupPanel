@@ -101,6 +101,8 @@ async function bench(name, test) {
     let cdp;
     page.on("pageerror", (error) => fails.push("error de JavaScript: " + (error.stack || error.message).split("\n").slice(0, 4).map((line) => line.trim()).join(" | ")));
     if (clock) {
+      // El reloj falso cambia también requestAnimationFrame: se guarda el de verdad para `painted`.
+      await context.addInitScript(() => { window.realFrame = window.requestAnimationFrame.bind(window); });
       // install lo deja corriendo a la vez que el del ordenador: pauseAt es lo que lo para, y no puede ir hacia atrás. De ahí la hora de margen.
       await page.clock.install({ time: new Date(Date.parse(now) - 3600000) });
       await page.clock.pauseAt(new Date(now));
@@ -156,6 +158,8 @@ async function bench(name, test) {
       },
       // Deja pasar los fotogramas que haya pendientes, también con el reloj parado: el mapa coloca los marcadores en el siguiente.
       frame: () => clock ? page.clock.runFor(50) : page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))),
+      // Espera a que el navegador pinte. Los fotogramas del reloj falso van seguidos, sin pintar entre medias, y una fila con content-visibility toma su altura al pintarse.
+      painted: () => page.evaluate(() => new Promise((done) => { const frame = window.realFrame || requestAnimationFrame; frame(() => frame(() => done())); })),
       // Espera de verdad (no por el reloj de la página) hasta que `test` sea cierto; devuelve si llegó a serlo.
       until: async (test, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await test()) return true; return Boolean(await test()); },
       // Dedos de verdad, con touch: true. fingers("touchStart", [[x, y], [x, y]]); en "touchEnd" se pasan los que se levantan, donde estaban ([] los levanta todos). Un dedo puede llevar su número: [x, y, 1].

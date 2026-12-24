@@ -22,6 +22,16 @@ const PEOPLE = {
       ev(N - 12000, "disconnected", "se desconectó", [11000, 11600], { category: "disconnection" })] },
   [CARLA]: { name: "Carla", sessions: [], track: [], events: [] },
 };
+// Lo nuevo de la parte 11 (días, runs, pasos, cortes y suposiciones) contado sobre la ventana pedida: la vista de un solo jugador
+// pide `?last=day`, `?last=run` o sin parámetros y necesita que la respuesta lo traiga también.
+function newFields(since, until, track, events, open) {
+  if (since == null || until == null || since > until) return { days: [], runs: [], steps: [], cuts: [], guesses: [] };
+  const counts = events.reduce((all, e) => { all[e.category] = (all[e.category] || 0) + 1; return all; }, {});
+  const span = { since, until, open, start: since, end: open ? null : until, played: Math.max(0, until - since), meters: 0, kills: 0, deaths: 0, events: events.length };
+  const steps = [{ kind: "place", n: 1, since, until, tags: [], pos: track[0] ? [track[0][1], track[0][2]] : null, place: track.length ? 1 : null, base: null, kills: 0, events: events.length, counts }];
+  return { days: [{ day: new Date(since * 1000).toISOString().slice(0, 10), ...span }],
+    runs: [{ ...span, born: true, sessions: 1, death: null }], steps, cuts: track.length ? [0] : [], guesses: [] };
+}
 // `change` recibe una copia de los datos del jugador y los cambia antes de recortarlos; now: hasta cuándo llegan los de una sesión abierta.
 const answer = (steam, change, now = () => NOW) => ({ url }) => {
   const p = copy(PEOPLE[steam]);
@@ -30,8 +40,9 @@ const answer = (steam, change, now = () => NOW) => ({ url }) => {
   const since = q.has("since") ? Number(q.get("since")) : last?.start ?? null, until = q.has("until") ? Number(q.get("until")) : last ? last.end ?? now() : null;
   if (since > until) return { status: 400, body: { detail: "since no puede ser mayor que until" } };
   const inside = (t) => since != null && t >= since && t <= until;
+  const track = p.track.filter((x) => inside(x[0])), events = p.events.filter((x) => inside(x.t));
   return { server_id: "nexo-1", steam64: steam, name: p.name, retention_days: 30, since, until, track_since: p.track[0]?.[0] ?? null, truncated: Boolean(p.truncated),
-    sessions: p.sessions, track: p.track.filter((x) => inside(x[0])), events: p.events.filter((x) => inside(x.t)) };
+    sessions: p.sessions, track, events, ...newFields(since, until, track, events, Boolean(last && last.end == null)) };
 };
 const renamed = (name) => (p) => { p.name = name; };
 const DOWNED = { status: 500, body: { detail: "fallo" } };
@@ -67,6 +78,24 @@ async function settled(p, since = N - 20000) {
   await p.page.waitForFunction((t) => document.querySelector("#history-time").min === String(t) && !document.querySelector("#history-clock").hidden, since);
   await tick(p.page);
 }
+// Cuando se queda uno solo: vale para la pantalla de hoy y para la nueva. Espera a que la historia del que queda esté pintada
+// (sin comparación, con «Comparar» a la vista y con algo suyo en pantalla), sin mirar dentro de su vista.
+async function single(p, steam) {
+  let stable = 0;
+  await p.until(async () => {
+    const ok = await p.page.evaluate(() => {
+      const panel = document.querySelector("#map-history"), compare = document.querySelector("#history-compare"), status = document.querySelector("#history-status"), players = document.querySelector("#history-players");
+      if (!panel || panel.hidden || panel.hasAttribute("data-comparing") || !compare || !compare.checkVisibility() || (players && players.checkVisibility())) return false;
+      if (status && !status.hidden && /cargando/i.test(status.textContent)) return false;
+      return !!document.querySelector("#history-sessions button[data-session]:not([data-session='all']), #history-steps li[data-step], #history-spans button[data-span], #history-steps .history-events-none");
+    });
+    const mine = p.calls.filter((c) => c.path.endsWith(steam + "/history"));
+    const quiet = mine.length > 0 && mine.every((c) => c.done);
+    stable = ok && quiet ? stable + 1 : 0;
+    return stable >= 2;
+  });
+  await tick(p.page);
+}
 async function compare(open, options = {}, a = "Ana", b = "Berto") {
   const p = await list(open, options);
   await p.press(cmp(a));
@@ -87,11 +116,11 @@ const ink = (page, hex) => page.evaluate((h) => {
   return n;
 }, hex);
 // De qué color es el recorrido en un punto del mundo: el más vivo de los píxeles de alrededor, porque la línea es fina.
-const inkAt = (page, x, z) => page.evaluate(([a, b]) => {
-  const c = document.querySelector("#history-route"), p = project(mapView(), a, b), k = c.width / c.clientWidth, d = c.getContext("2d").getImageData(Math.round(p.x * k) - 3, Math.round(p.y * k) - 3, 7, 7).data;
+const inkAt = (page, x, z, layer = "#history-route") => page.evaluate(([a, b, layer]) => {
+  const c = document.querySelector(layer), p = project(mapView(), a, b), k = c.width / c.clientWidth, d = c.getContext("2d").getImageData(Math.round(p.x * k) - 3, Math.round(p.y * k) - 3, 7, 7).data;
   const all = Array.from({ length: 49 }, (_, i) => [...d.slice(i * 4, i * 4 + 3)]), sum = (v) => v[0] + v[1] + v[2];
   return "#" + all.reduce((best, v) => sum(v) > sum(best) ? v : best).map((v) => v.toString(16).padStart(2, "0")).join("");
-}, [x, z]);
+}, [x, z, layer]);
 const A = "#6ae7ff", B = "#ffcb6b";
 // Si el centro de lo que diga `selector` cae dentro del mapa. Con varios, cuántos caen fuera.
 const outside = (page, selector) => page.$$eval(selector, (all) => {
@@ -150,6 +179,15 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     check(await page.locator(current).getAttribute("data-player") === ANA, "«Anterior» no vuelve al otro jugador");
     await page.locator("#history-time").press("ArrowRight");
     check(await page.locator("#history-time").inputValue() === String(N - 20000 + 30), "la flecha no avanza 30 s: " + (await page.locator("#history-time").inputValue() - N + 20000));
+    await page.locator("#history-time").press("ArrowLeft");
+    check(await page.locator("#history-time").inputValue() === String(N - 20000), "la flecha izquierda no retrocede 30 s");
+    await page.locator('[data-session="all"]').press("Enter");
+    await settled(p, N - 90000);
+    await seek(page, N - 50000);
+    await page.locator("#history-time").press("ArrowRight");
+    const later = await page.locator("#history-time").inputValue() - N + 50000;
+    for (let i = 0; i < 2; i++) await page.locator("#history-time").press("ArrowLeft");
+    check(later === 300 && await page.locator("#history-time").inputValue() - N + 50000 === -300, "con «Todas», una flecha no son 5 minutos: " + later);
     await page.keyboard.press("Escape");
     check(await focused(page, '[data-marker="player:uid-2"] .map-compare'), "al salir con Escape, el foco no vuelve al último botón pulsado");
     await p.close();
@@ -173,9 +211,9 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     await page.locator("#history-exit").click();
     await marker("Berto").click();
     await page.locator('#player-menu [data-player-action="history"]').click();
-    await settled(p, N - 18000);
+    await single(p, BERTO);
     await page.locator("#history-compare").click();
-    check(await page.locator("#map-history").isHidden() && await page.locator("#map-side-players").isVisible() && (await text(page, "#compare-bar")).includes("Berto") && await marked(page, "Berto"), "«Comparar» en la historia de Berto no vuelve a la lista con él marcado");
+    check(await page.locator("#map-history").isHidden() && await page.locator("#map-player-list").isVisible() && (await text(page, "#compare-bar")).includes("Berto") && await marked(page, "Berto"), "«Comparar» en la historia de Berto no vuelve a la lista con él marcado");
     await page.locator(cmp("Ana")).click();
     await settled(p, N - 18000);
     check(await page.locator("#history-players [data-compare-player]").first().getAttribute("data-compare-player") === BERTO, "el primero marcado no es A");
@@ -220,6 +258,27 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     await p.close();
   });
 
+  await part("C5 · muertes y saltos", async (check) => {
+    // Ana anda hacia el este, muere en (6000, 5000), reaparece dos minutos después en (6000, 8000), sigue andando y un administrador la lleva a (10000, 8000). Berto, lejos: entre
+    // sus puntos pasan 600 s y, después, 601.
+    const DIED = N - 17000;
+    const p = await compare(open, { answers: { [route(ANA)]: answer(ANA, (d) => {
+      d.track = [...walk(N - 20000, DIED - 20, 5000, 5000, 10, 0), [DIED - 5, 6000, 5000], ...walk(DIED + 120, N - 15600, 6000, 8000, 10, 0), ...walk(N - 15590, N - 14000, 10000, 8000, 10, 0)];
+      d.events = [ev(N - 20000, "connected", "se conectó", [5000, 5000]), ev(DIED, "died", "murió (causa desconocida)", [6000, 5000], { category: "death" })];
+    }), [route(BERTO)]: answer(BERTO, (d) => { d.track = [[N - 17000, 3000, 11000], [N - 16400, 5000, 11000], [N - 15799, 7000, 11000]]; d.events = []; }) } }), { page } = p;
+    const near = await inkAt(page, 4000, 11000), far = await inkAt(page, 6000, 11000);
+    check(near === B && far === "#000000", "con 600 s entre dos puntos hay línea y con 601 no: " + [near, far]);
+    const seen = [];
+    for (const [x, z] of [[5500, 5000], [6200, 8000], [10300, 8000], [6000, 6500], [8300, 8000]]) seen.push(await inkAt(page, x, z));
+    check(seen.slice(0, 3).every((color) => color === A), "falta lo que sí anduvo: " + seen);
+    check(seen[3] === "#000000", "hay una línea de donde murió a donde reapareció: " + seen[3]);
+    check(seen[4] === "#000000", "hay una línea en un salto de más de 100 m/s: " + seen[4]);
+    await seek(page, DIED + 60);
+    const where = (await position(page)).replace(/\s+/g, " ");
+    check(/Última conocida/.test(where) && /6000\D+5000/.test(where) && await page.locator("#history-cursor").evaluate((n) => n.classList.contains("is-gap")), "entre morir y reaparecer, el cursor no se queda donde murió: " + where);
+    await p.close();
+  });
+
   await part("C6 y C7", async (check) => {
     const p = await compare(open), { page } = p;
     let all = await rows(page);
@@ -260,7 +319,10 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
 
   await part("C8", async (check) => {
     const p = await compare(open), { page } = p, a = page.locator("#history-cursor"), b = page.locator("#history-cursor-b");
+    const walked = async () => [await inkAt(page, 5200, 5000, "#history-active") === A, await inkAt(page, 6800, 5000, "#history-active") === A].join();
+    check(await walked() === "false,false", "recién abierta la sesión, un trozo del recorrido se ve más fuerte que otro");
     await seek(page, N - 19000);
+    check(await walked() === "true,false", "al mover el tiempo, lo andado no se ve más fuerte que lo que queda: " + await walked());
     check(await a.isVisible() && await b.isHidden(), "se ve el cursor de Berto antes de que entrara, o falta el de Ana");
     await seek(page, N - 17000);
     check(await a.isVisible() && await b.isVisible() && await a.innerText() === "A" && await b.innerText() === "B", "faltan cursores o su letra");
@@ -288,7 +350,10 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
   await part("C9", async (check) => {
     const slow = deferred();
     let hold = false;
-    const p = await compare(open, { answers: { [route(BERTO)]: async (r) => { if (hold && Number(r.url.searchParams.get("since")) === N) await slow.promise; return answer(BERTO)(r); } } }), { page } = p;
+    const p = await compare(open, { answers: { [route(ANA)]: answer(ANA, (d) => { d.sessions[2].start_known = false; }),
+      [route(BERTO)]: async (r) => { if (hold && Number(r.url.searchParams.get("since")) === N) await slow.promise; return answer(BERTO)(r); } } }), { page } = p;
+    const approx = await page.$$eval('#history-sessions [data-session]:not([data-session="all"])', (n) => n.map((b) => b.querySelectorAll('[aria-label="Hora aproximada"]').length));
+    check(approx.join() === "0,0,0,1,0", "la hora que no se sabe seguro no va marcada como aproximada, o va también otra: " + approx);
     const all = await page.$$eval('#history-sessions [data-session]:not([data-session="all"])', (n) => n.map((b) => [b.dataset.player, b.innerText, b.getAttribute("aria-current")]));
     check(all.map((s) => s[0]).join() === [ANA, BERTO, ANA, ANA, BERTO].join(), "las sesiones de los dos no van de la más nueva a la más vieja: " + all.map((s) => s[0]));
     check(all.every((s) => (s[0] === ANA ? /\bA\b/ : /\bB\b/).test(s[1])) && all[2][2] === "true", "las sesiones no llevan su letra o no está marcada la elegida: " + JSON.stringify(all));
@@ -327,13 +392,12 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
   });
 
   await part("C10", async (check) => {
-    for (const [remove, left, since] of [[ANA, "Berto", N - 18000], [BERTO, "Ana", N]]) {
+    for (const [remove, steam, left] of [[ANA, BERTO, "Berto"], [BERTO, ANA, "Ana"]]) {
       const p = await compare(open), { page } = p;
       await page.locator(`[data-compare-remove="${remove}"]`).click();
-      await page.waitForFunction(() => !document.querySelector("#map-history").hasAttribute("data-comparing"));
-      await settled(p, since);
-      check((await text(page, "#history-name")).includes(left), "al quitar a uno no queda " + left);
-      check(await page.locator("#history-players").isHidden() && await page.locator("#history-cursor-b").isHidden() && !await page.locator("#map-history [data-letter], #history-cursor[data-letter], #history-cursor-b[data-letter]").count() && (await rows(page)).every((r) => !r.who), "quedan restos de la comparación en la historia de " + left);
+      await single(p, steam);
+      check((await text(page, "#history-name")).includes(left) && await page.locator("#history-compare").isVisible(), "al quitar a uno no queda la historia de " + left + " con «Comparar» a la vista");
+      check(await page.locator("#map-history").getAttribute("data-comparing") === null && await page.locator("#history-players").isHidden() && await page.locator("#history-cursor-b").isHidden() && !await page.locator("#map-history [data-letter], #history-cursor[data-letter], #history-cursor-b[data-letter], [data-compare-player]").count() && (await rows(page)).every((r) => !r.who), "quedan restos de la comparación en la historia de " + left);
       await page.keyboard.press("Escape");
       check(await page.locator("#map-history").isHidden() && await page.locator("#map-side-players").isVisible() && await page.locator("#compare-bar").isHidden(), "Escape no sale del todo de la historia de " + left);
       await p.close();
@@ -354,13 +418,13 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     const late = deferred();
     const p = await compare(open, { wait: false, answers: { [route(BERTO)]: async (r) => { if (r.url.searchParams.has("since")) await late.promise; return answer(BERTO)(r); } } }), { page } = p;
     check(await p.until(() => p.count(route(BERTO)) === 2), "no se ha llegado a pedir el tramo de Berto");
-    if (action === "quitar") { await page.locator(`[data-compare-remove="${BERTO}"]`).click(); await settled(p, N); } else await page.locator("#history-exit").click();
+    if (action === "quitar") { await page.locator(`[data-compare-remove="${BERTO}"]`).click(); await single(p, ANA); } else await page.locator("#history-exit").click();
     late.resolve();
     await p.until(() => p.calls.filter((c) => c.path.endsWith("/history")).every((c) => c.done));
     await tick(page);
-    check(!await page.locator("#map-history[data-comparing], #history-events [data-player]").count(), "vuelve la comparación");
+    check(!await page.locator("#map-history[data-comparing], #history-events [data-player], [data-compare-player]").count(), "vuelve la comparación");
     if (action === "salir") check(await page.locator("#map-history").isHidden() && !await page.locator(".history-mark").count(), "vuelve la historia");
-    else check(await text(page, "#history-name") === "Ana" && await page.locator("#history-clock").isVisible(), "se pierde la historia de Ana");
+    else check(await text(page, "#history-name") === "Ana" && await page.locator("#history-compare").isVisible() && await page.locator("#history-sessions button[data-session], #history-steps li[data-step]").count() > 0, "se pierde la historia de Ana");
     await p.close();
   });
 
@@ -491,7 +555,7 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), "un nombre largo ensancha la página");
     check(await page.locator("[data-compare-player]").count() === 2 && await page.locator(shared).count() === 1, "con el mismo nombre se confunden los dos");
     await page.locator(`[data-compare-remove="${ANA}"]`).tap();
-    await settled(p, N - 18000);
+    await single(p, BERTO);
     check(await page.locator("#history-name").textContent() === hostile && !await page.locator("#map-history [data-letter]").count(), "al quitar a uno queda el que no es, o alguna letra");
     await p.close();
   });
@@ -802,10 +866,10 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     await page.evaluate(() => document.querySelector("#refresh").click());
     check(await p.until(async () => (await rows(page)).some((r) => r.text.includes("gesto nuevo"))) && !await page.locator("#history-near").evaluate((n) => n.open), "el refresco abre los ratos que estaban cerrados");
     await page.locator(`[data-compare-remove="${BERTO}"]`).click();
-    await p.until(() => page.locator("#map-history[data-comparing]").count().then((n) => !n));
-    await page.waitForFunction(() => !document.querySelector("#history-clock").hidden); await tick(page);
+    await single(p, ANA);
+    if (await page.locator("#history-clock").isHidden()) { await page.locator("#history-minute").click(); await tick(page); }
     check(await page.locator("#history-near").isHidden() && await page.locator("#history-distance").isHidden(), "con uno solo siguen la distancia o los ratos");
-    check(!/desconocida|\d m( |$)/.test(await page.locator("#history-time").getAttribute("aria-valuetext")), "con uno solo el lector oye una distancia");
+    check(!/desconocida|\d m( |$)/.test((await page.locator("#history-time").getAttribute("aria-valuetext")) || ""), "con uno solo el lector oye una distancia");
     await p.close();
   });
 

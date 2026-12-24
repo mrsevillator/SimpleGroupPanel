@@ -5293,11 +5293,12 @@ function openPlayerMenu(marker) {
 function clearHistoryWindow() {
   const h = playerHistory;
   h.controller?.abort();
+  if (h.period) clearHistoryOverview(h);
   h.data = h.bounds = h.route = h.scale = h.selected = h.view = null;
   for (const p of h.players) {
     p.data = p.position = null;
     p.cursor.hidden = true;
-    p.cursor.classList.remove("is-gap", "paired");
+    p.cursor.classList.remove("is-gap", "is-guess", "at-stop", "paired");
   }
   h.exploring = false;
   h.fit = false;
@@ -5315,6 +5316,7 @@ function clearHistoryWindow() {
   $("#history-distance").textContent = "";
   $("#history-position").textContent = $("#history-count").textContent = "";
   const range = $("#history-time");
+  range.disabled = $("#history-prev").disabled = $("#history-next").disabled = true;
   range.removeAttribute("aria-valuetext");
   range.removeAttribute("min");
   range.removeAttribute("max");
@@ -5324,6 +5326,16 @@ function exitHistory(focus = true) {
   if (!playerHistory) return;
   const { previous, opener } = playerHistory;
   clearHistoryWindow();
+  if (playerHistory.period) {
+    $("#tab-map").classList.remove("history-single");
+    $("#history-overview").hidden = $("#history-step-count").hidden = $("#history-play").hidden = true;
+    $("#history-minute").setAttribute("aria-expanded", "false");
+    $("#map-history").prepend($("#history-heading"));
+    $(".map-card").append($("#history-key"));
+    $("#history-clock").append($("#history-selection"));
+    $("#history-events").hidden = false;
+    put($("#history-key"), playerHistory.comparisonKey);
+  }
   playerHistory = null;
   $("#fit-map").lastChild.data = "Encuadrar todo";
   if (!state.map) renderImageStatus();
@@ -5377,12 +5389,24 @@ function enterHistory(steam, name, opener, second) {
   $("#map-history").hidden = false;
   $("#markers").hidden = true;
   historyHeading(playerHistory);
-  $("#history-filter").value = "important";
+  $("#history-filter").value = second ? "important" : "all";
+  if (!second) {
+    Object.assign(playerHistory, { period: "days", periods: {}, saved: {}, zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      comparisonKey: $("#history-key").innerHTML });
+    $("#tab-map").classList.add("history-single");
+    $("#history-overview").hidden = $("#history-step-count").hidden = false;
+    layoutHistoryOverview();
+    put($("#history-key"), `<span class="key-line">Continua · con datos</span><span class="key-line estimated">Discontinua · estimado</span>
+      <span>Números de parada · mayor tamaño, más tiempo</span>
+      <span class="key-first">Primera</span><span class="key-last">Última</span>
+      <span>${icon("kill")}Baja</span><span>${icon("death")}Muerte</span>`);
+  }
   $("#fit-map").lastChild.data = "Encuadrar recorrido";
   $("#history-exit").focus({ preventScroll: true });
   $(".map-layout").scrollIntoView({ block: "start" });
   scheduleMap();
-  loadHistory();
+  if (second) loadComparison();
+  else loadHistoryPeriod("days");
 }
 const historyMinute = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" });
 const historyNearRadius = 100;
@@ -5461,16 +5485,15 @@ function historySessions(h) {
   const dated = ms => eventDay.format(ms) + " " + historyMinute.format(ms);
   const buttons = h.sessions.map((s, i) => {
     const end = s.end ?? h.latest;
-    const duration = h.players.length === 2 && s.end == null && end < s.start ? "" : age(Math.max(0, end - s.start)) + " · ";
+    const duration = s.end == null && end < s.start ? "" : age(Math.max(0, end - s.start)) + " · ";
     const sameDay = eventDay.format(s.start * 1000) === eventDay.format(end * 1000);
     const approx = '<span role="img" aria-label="Hora aproximada" title="Hora aproximada">≈</span>';
     const from = (s.start_known ? "" : approx) + localTime(s.start, dated);
     const to = s.end == null ? badge("En curso", "good") :
       (s.end_known ? "" : approx) + localTime(s.end, sameDay ? historyMinute.format : dated);
     const player = h.players.find(p => p.steam === s.steam);
-    const owner = player.letter ? ` data-player="${player.steam}"` : "";
-    return `<button type="button" data-session="${i}"${owner} data-focus="history-session:${s.steam}:${esc(s.start)}">
-      <span>${player.letter ? historyLetter(player) + " " : ""}${from} – ${to}</span>
+    return `<button type="button" data-session="${i}" data-player="${player.steam}" data-focus="history-session:${s.steam}:${esc(s.start)}">
+      <span>${historyLetter(player)} ${from} – ${to}</span>
       <span class="meta">${duration}${esc(s.kills)} ${s.kills === 1 ? "baja" : "bajas"} · ${esc(s.deaths)} ${s.deaths === 1 ? "muerte" : "muertes"}</span></button>`;
   });
   const list = $("#history-sessions");
@@ -5523,20 +5546,17 @@ function historyNotes(h, results, keep) {
   let retry = false;
   results.forEach(({ data, error }, i) => {
     const player = h.players[i];
-    const prefix = player.letter ? historyLetter(player) + " " + esc(player.name) + " · " : "";
+    const prefix = historyLetter(player) + " " + esc(player.name) + " · ";
     if (error) {
-      if (!keep && error.status === 404 && !prefix) notes.push("La historia no está disponible en esta versión del central.");
-      else {
-        retry = true;
-        notes.push(prefix + (keep && player.data?.steam64 ? "No se pudo actualizar la historia. Se mantienen los datos anteriores." : "No se pudo cargar la historia."));
-      }
+      retry = true;
+      notes.push(prefix + (keep && player.data?.steam64 ? "No se pudo actualizar la historia. Se mantienen los datos anteriores." : "No se pudo cargar la historia."));
       return;
     }
     if (!data.sessions.length) {
       notes.push(prefix + `No hay actividad en los últimos ${esc(data.retention_days)} días.`);
       return;
     }
-    if (player.letter && !data.sessions.some(s => s.start < data.until && (s.end ?? Infinity) > data.since)) {
+    if (!data.sessions.some(s => s.start < data.until && (s.end ?? Infinity) > data.since)) {
       notes.push(prefix + "Sin actividad en este tramo.");
     } else if (!data.track.length) {
       notes.push(prefix + "Sin recorrido. Se guarda desde " + (data.track_since ? localTime(data.track_since) : "la actualización del panel") + ".");
@@ -5549,14 +5569,12 @@ function historyNotes(h, results, keep) {
   });
   let message = notes.join(" ");
   if (retry) {
-    if (h.players.length === 2) {
-      if (results.every(r => r.error)) {
-        const both = h.players.map(historyLetter).join(" y ");
-        message = keep ? `No se pudieron actualizar las historias de ${both}. Se mantienen los datos anteriores.`
-          : `No se pudieron cargar las historias de ${both}.`;
-      }
-      message = "<div>" + message + "</div>";
+    if (results.every(r => r.error)) {
+      const both = h.players.map(historyLetter).join(" y ");
+      message = keep ? `No se pudieron actualizar las historias de ${both}. Se mantienen los datos anteriores.`
+        : `No se pudieron cargar las historias de ${both}.`;
     }
+    message = "<div>" + message + "</div>";
     message += ' <button type="button" class="button" id="history-retry">Reintentar</button>';
   }
   historyStatus(message);
@@ -5567,7 +5585,7 @@ function missingHistorySession(h) {
   historySessions(h);
   historyStatus("La sesión ya no está disponible. Elige otra sesión.");
 }
-async function loadHistory(key, keep = false) {
+async function loadComparison(key, keep = false) {
   const h = playerHistory;
   if (!h || !h.players.every(p => canSeeHistory(p.steam))) return;
   if (keep) h.controller?.abort();
@@ -5576,17 +5594,22 @@ async function loadHistory(key, keep = false) {
   const current = () => h === playerHistory && h.controller === controller && !controller.signal.aborted;
   h.key = key ?? "0";
   selectHistorySession(h.key);
-  if (!keep) historyStatus("Cargando historia…");
-  const comparing = h.players.length === 2, all = key === "all";
+  if (!keep) {
+    historyStatus("Cargando historia…");
+    // Al comparar, la barra conserva su sitio mientras se determina el tramo de los dos.
+    $("#history-clock").hidden = false;
+    put($("#history-moment"), "Cargando…");
+  }
+  const all = key === "all";
   let session = all ? h.sessions.at(-1) : h.sessions[key];
   let results, sessions;
   // El final de un tramo cerrado no da la hora actual de las sesiones abiertas.
-  if (!session || (comparing && (keep || all || session.end == null))) {
+  if (!session || keep || all || session.end == null) {
     results = await fetchHistories(h, null, controller.signal);
     if (!current()) return;
-    if (comparing && results.some(r => r.data)) h.latest = 0;
+    if (results.some(r => r.data)) h.latest = 0;
     sessions = collectHistorySessions(h, results);
-    if (comparing && key == null) {
+    if (key == null) {
       session = comparisonSession(h.players[0].sessions || [], h.players[1].sessions || []);
     } else if (all) session = sessions.at(-1);
     else if (session) {
@@ -5599,10 +5622,9 @@ async function loadHistory(key, keep = false) {
     }
   }
   if (session && (!results || results.some(r => r.data))) {
-    const span = { since: session.start };
-    if (comparing) span.until = all ? h.latest : session.end ?? h.latest;
-    else if (!all && session.end != null) span.until = session.end;
+    const span = { since: session.start, until: all ? h.latest : session.end ?? h.latest };
     if (span.until < span.since) {
+      if (!keep) $("#history-clock").hidden = true;
       if (results?.some(r => r.error)) historyNotes(h, results, keep);
       else historyStatus('No se pudo determinar el final del tramo. <button type="button" class="button" id="history-retry">Reintentar</button>');
       return;
@@ -5614,17 +5636,18 @@ async function loadHistory(key, keep = false) {
   // Hasta recibir el tramo, los botones siguen apuntando a la lista que se ve.
   h.sessions = sessions;
   historyHeading(h);
-  h.retryDiscovery = comparing && key == null && results.some(result => result.error);
+  h.retryDiscovery = key == null && results.some(result => result.error);
   if (!results.some(result => result.data)) {
+    if (!keep) $("#history-clock").hidden = true;
     if (h.sessions.length) historySessions(h);
     historyNotes(h, results, keep);
     return;
   }
   if (!h.sessions.length) {
-    if (keep) clearHistoryWindow();
+    clearHistoryWindow();
     historySessions(h);
     historyNotes(h, results, keep);
-    if (comparing && results.every(r => r.data)) {
+    if (results.every(r => r.data)) {
       h.near = { seconds: 0, encounters: [] };
       renderHistoryNear(h);
     }
@@ -5655,11 +5678,11 @@ async function loadHistory(key, keep = false) {
     ...p, data: results[i].data || (keep && p.data) || { sessions: [], events: [], track: [] },
   }));
   const sources = players.map(p => ({ steam: p.steam, events: p.data.events }));
-  const events = comparing ? mergeHistoryEvents(...sources) : sources[0].events;
+  const events = mergeHistoryEvents(...sources);
   // Preparar los cortes aparte: si otro refresco interrumpe este, seguirá viendo los recorridos y ratos anteriores.
   const next = { players, data: { since, until, events } };
-  prepareHistoryRoute(next);
-  if (large && comparing) {
+  prepareComparisonRoute(next);
+  if (large) {
     await new Promise(resolve => setTimeout(resolve, 0));
     if (!current()) return;
   }
@@ -5669,20 +5692,21 @@ async function loadHistory(key, keep = false) {
     e.who?.[0] === chosen.who?.[0]) : -1;
   h.selected = match < 0 ? null : match;
   Object.assign(h, next);
+  range.disabled = false;
   range.min = since;
   range.max = until;
   range.value = at ?? since;
   $("#history-clock").hidden = $("#history-filters").hidden = false;
-  $("#history-distance").hidden = !comparing;
+  $("#history-distance").hidden = false;
   h.fit = !keep;
   h.route = h.buttons = null;
   $("#history-active").hidden = true;
   $("#history-route").hidden = $("#history-key").hidden = !h.pointCount;
   $("#history-marks").hidden = false;
-  filterHistoryEvents(h, keep);
+  filterComparisonEvents(h, keep);
   showHistorySelection(h);
   setHistoryTime(range.valueAsNumber, events[h.selected]?.pos, false);
-  if (comparing && players.every(p => p.data.steam64)) {
+  if (players.every(p => p.data.steam64)) {
     const routes = players.map(p => ({ track: p.data.track, breaks: p.breaks }));
     h.near = closeEncounters(routes[0], routes[1], historyNearRadius);
     renderHistoryNear(h, keep ? h.nearPage : 0);
@@ -5692,6 +5716,563 @@ async function loadHistory(key, keep = false) {
     if (playerHistory === h && h.data) scheduleMap();
   });
   else scheduleMap();
+}
+
+const historyDate = new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" });
+function historyLength(meters) {
+  return meters < 1000 ? Math.round(meters) + " m" : (Math.round(meters / 100) / 10).toString().replace(".", ",") + " km";
+}
+function historyAmount(n, one, many = one + "s") {
+  return `${Number(n)} ${n === 1 ? one : many}`;
+}
+function historyDuration(seconds) {
+  return seconds < 60 ? "menos de 1 min" : duration(Math.round(seconds / 60));
+}
+function historySpan(row, run, current) {
+  const { start, end, played, meters, kills, deaths } = row;
+  let day = localTime(start, historyDate.format);
+  if (!run && current) {
+    const today = new Date(), date = eventDay.format(start * 1000);
+    if (date === eventDay.format(today)) day = "Hoy";
+    else if (date === eventDay.format(today.setDate(today.getDate() - 1))) day = "Ayer";
+  }
+  const last = end != null && eventDay.format(start * 1000) !== eventDay.format(end * 1000);
+  const to = end == null || (run && row.open) ? "" : " – " + (last ? localTime(end, historyDate.format) + " " : "") + localTime(end, historyMinute.format);
+  const title = `${run && row.open ? "Desde " : ""}${day} · ${localTime(start, historyMinute.format)}${to}`;
+  const facts = [historyDuration(played), historyLength(meters), historyAmount(kills, "baja"), historyAmount(deaths, "muerte")];
+  let outcome = "";
+  if (run) {
+    const message = row.open ? "En curso" : row.death ? esc(row.death.text) : "No consta cómo murió";
+    outcome = `<span class="history-outcome${row.death ? " fatal" : ""}">${row.born ? "" : "Empezó antes de lo guardado · "}${message}</span>`;
+  }
+  return `<strong>${title}</strong><span>${facts.join(" · ")}</span>${outcome}`;
+}
+function layoutHistoryOverview() {
+  const h = playerHistory;
+  if (!h?.period) return;
+  const heading = $("#history-heading"), key = $("#history-key"), selection = $("#history-selection");
+  const focused = document.activeElement;
+  if (mobileScreen.matches) {
+    $("#map-stage").before(heading);
+    $(".map-card").append(selection);
+    $("#history-filters").before(key);
+  } else {
+    $("#map-history").prepend(heading);
+    $(".map-card").append(key);
+    $("#history-steps").before(selection);
+  }
+  if (heading.contains(focused) || selection.contains(focused) || key.contains(focused)) {
+    recoverFocus(focused);
+    if (h.pageY != null && window.scrollY !== h.pageY) window.scrollTo(window.scrollX, h.pageY);
+  }
+  h.mobile = mobileScreen.matches;
+  h.pageY = window.scrollY;
+}
+function historyPeriods(h) {
+  const run = h.period === "runs", rows = h.periods[h.period] || [];
+  const index = rows.findIndex(row => row.since === h.span?.since);
+  for (const tab of $$("#history-tabs button")) {
+    const selected = tab.dataset.period === h.period;
+    tab.setAttribute("aria-selected", selected);
+    tab.tabIndex = selected ? 0 : -1;
+    if (selected) $("#history-period").setAttribute("aria-labelledby", tab.id);
+  }
+  for (const [id, label, disabled] of [["older", "anterior", index < 0 || index + 1 >= rows.length], ["newer", "siguiente", index <= 0]]) {
+    const button = $("#history-" + id);
+    button.disabled = disabled;
+    button.title = (run ? "Run " : "Día ") + label;
+    button.setAttribute("aria-label", button.title);
+  }
+  const row = rows[index];
+  put($("#history-current"), row ? historySpan(row, run, true) : "");
+  put($("#history-caption"), row ? (run ? "Run · " : "") + localTime(row.start, historyDate.format) +
+    (run ? " " + localTime(row.start, historyMinute.format) : "") : "");
+  $("#history-spans").hidden = !rows.length;
+  put($("#history-spans summary"), historyAmount(rows.length, run ? "run" : "día") + icon("chevron"));
+  put($("#history-spans > div"), rows.map((row, i) =>
+    `<button type="button" data-span="${i}" data-focus="span:${row.since}"${i === index ? ' aria-current="true"' : ""}>${historySpan(row, run, false)}</button>`).join(""));
+}
+
+const historyTags = {
+  connected: "Entra", spawn: "Personaje nuevo", inside: "Ya estaba dentro", seen: "Primera señal",
+  death: "Muere", disconnected: "Sale", now: "Sigue dentro", continues: "Sigue después", lost: "Se pierde la señal",
+};
+function describeHistoryStep(step, events, previous) {
+  const { kind, n, since, until, base, counts, kills, tags, meters, guessed, jumps } = step;
+  const length = historyDuration(until - since);
+  const actions = kills ? [historyAmount(kills, "baja")] : [];
+  for (const [key, count] of Object.entries(counts)) {
+    if (!count || ["death", "connection", "disconnection"].includes(key)) continue;
+    const [many, one] = key === "build" ? ["construcciones", "construcción"] :
+      key === "group" ? ["cambios de grupo", "cambio de grupo"] : key === "incident" ? ["incidencias", "incidencia"] : eventCategories[eventCategory(key)];
+    actions.push(historyAmount(count, one.toLowerCase(), many.toLowerCase()));
+  }
+  const chevron = step.events ? icon("chevron") : "";
+  if (kind !== "place") {
+    const move = kind === "move";
+    const parts = move ? [historyLength(meters), length] : [(step.why === "dead" ? "Muerto " : "Fuera ") + length];
+    parts.push(...actions);
+    if (guessed) parts.push(guessed * 2 >= meters ? "estimado" : "en parte estimado");
+    if (jumps) parts.push(historyAmount(jumps, "salto") + " de posición");
+    step.label = (move ? "Camino, " : "") + parts.join(", ");
+    return `${icon(move ? "arrow" : "clock")}<span>${parts.join(" · ")}</span>${chevron}`;
+  }
+  const long = until - since >= 60;
+  const from = historyMinute.format(since * 1000), to = historyMinute.format(until * 1000);
+  const when = long ? `de ${from} a ${to}, ${length}` : `a las ${from}`;
+  const hours = localTime(since, historyMinute.format) + (long ? ` – ${localTime(until, historyMinute.format)} · ${length}` : "");
+  const where = [];
+  if (base) where.push((base.own ? "En su base, " : "En la base de ") +
+    (provisionalGroupName(base.name) || !base.name ? "un grupo sin nombre" : base.name));
+  if (previous != null) where.push("Vuelve a la " + previous);
+  const labels = tags.map(tag => historyTags[tag]).filter(t => typeof t === "string");
+  const death = tags.includes("death");
+  const causes = death ? step.indices.map(i => events[i]).filter(e => e.category === "death" && e.role === "self") : [];
+  const cause = causes.find(e => e.kind !== "died") || causes[0];
+  const kill = kills === 1 && step.indices.map(i => events[i]).find(e => e.role === "killer");
+  const details = [cause?.text, kill?.text].filter(Boolean);
+  step.label = [`Parada ${n}`, when, ...where, ...labels, ...actions, ...details].join(", ");
+  step.death = death;
+  const number = `<b class="step-number">${Number(n)}</b>`;
+  const summary = [...where, ...labels].map(esc).join(" · ");
+  return `${number} <span class="step-body"><span class="step-time">${hours}</span>
+    ${summary ? `<strong>${summary}</strong>` : ""}${actions.length ? `<span>${actions.join(" · ")}</span>` : ""}
+    ${details.map(t => `<span class="step-detail">${esc(t)}</span>`).join("")}</span>${chevron}`;
+}
+function indexHistorySteps(h) {
+  const { steps, events } = h.data;
+  h.played = 0;
+  h.stepByEvent = [];
+  let i = 0;
+  for (const [index, step] of steps.entries()) {
+    step.index = index;
+    step.offset = h.played;
+    if (step.kind !== "away") h.played += Math.max(0, step.until - step.since);
+    step.indices = [];
+    while (i < events.length && (!steps[index + 1] || events[i].t < steps[index + 1].since)) {
+      h.stepByEvent[i] = step;
+      step.indices.push(i++);
+    }
+  }
+}
+function renderHistorySteps(h) {
+  const { steps, events } = h.data, places = new Map(), rows = [];
+  let day;
+  for (const step of steps) {
+    const date = eventDay.format(step.since * 1000);
+    if (day && date !== day) rows.push(`<li class="history-date">${localTime(step.since, eventDay.format)}</li>`);
+    day = date;
+    step.previous = places.get(step.place);
+    const body = describeHistoryStep(step, events, step.previous);
+    if (step.place != null && !places.has(step.place)) places.set(step.place, Number(step.n));
+    rows.push(`<li data-step="${step.index}" class="step-${esc(step.kind)}${step.death || step.kills ? " fatal" : ""}">
+      <button type="button" class="history-step" aria-expanded="false" aria-label="${esc(step.label)}" data-focus="step:${step.since}">${body}</button></li>`);
+  }
+  const list = $("#history-steps"), html = rows.join("");
+  if (list.renderedHTML !== html && list.contains($("#history-events"))) $("#map-history").append($("#history-events"));
+  put(list, html);
+  const buttons = $$(".history-step", list);
+  for (const step of steps) step.button = buttons[step.index];
+}
+function historyMatches(e, filter) {
+  if (filter === "important") return e.important;
+  if (filter === "combat") return e.category === "death" || e.category === "hit" || e.role === "killer" || e.kind === "unconscious";
+  return true;
+}
+function filterHistorySteps(h) {
+  const filter = $("#history-filter").value;
+  h.timeline = [];
+  let matches = 0;
+  for (const step of h.data.steps) {
+    step.visible = step.indices.filter(i => historyMatches(h.data.events[i], filter));
+    for (const i of step.visible) h.timeline.push(i);
+    const { counts, kills } = step;
+    const known = h.data.truncated && (kills || counts.death || (filter === "combat" ? counts.hit :
+      counts.connection || counts.disconnection || counts.group || counts.incident));
+    const empty = filter !== "all" && !step.visible.length && !known;
+    if (!empty) matches++;
+    step.button.parentNode.toggleAttribute("data-empty", empty);
+  }
+  $("#history-step-count").textContent = (filter === "all" ? "" : matches + " de ") + historyAmount(h.data.steps.length, "paso");
+  h.tickWidth = 0;
+}
+function parkHistoryEvents() {
+  const list = $("#history-events");
+  if (list.hidden && list.parentNode === $("#map-history")) return;
+  list.hidden = true;
+  $("#map-history").append(list);
+  put(list, "");
+}
+function setHistoryStep(h, step, open, selected = null, page = 0) {
+  if (h.detail && (!open || step !== h.step)) {
+    h.detail.abort();
+    h.detail = null;
+  }
+  if (h.step) {
+    h.step.button.removeAttribute("aria-current");
+    if (h.open) h.step.button.setAttribute("aria-expanded", "false");
+  }
+  const before = h.step;
+  const redraw = h.open || open || !before || !h.route;
+  h.step = step;
+  h.atTime = false;
+  if (before !== step) {
+    if (before?.stop) labelHistoryStop(before.stop, step);
+    if (step?.stop && step.stop !== before?.stop) labelHistoryStop(step.stop, step);
+    if (before?.stop?.steps.length > 1 || step?.stop?.steps.length > 1) {
+      // Al elegir dentro de un grupo puede cambiar el solapamiento con el de al lado.
+      if (open || h.open) h.stopScale = null;
+      h.route = null;
+      scheduleMap();
+    }
+  }
+  h.open = open;
+  h.selected = selected;
+  h.visible = open ? step.visible : [];
+  if (redraw) {
+    h.marks = h.visible.filter(i => h.data.events[i].pos);
+    h.buttons = null;
+    h.scale = null;
+  }
+  if (step) {
+    step.button.setAttribute("aria-current", "true");
+    if (open) step.button.setAttribute("aria-expanded", "true");
+  }
+  if (open) {
+    const list = $("#history-events");
+    if (list.parentNode !== step.button.parentNode) step.button.after(list);
+    list.hidden = false;
+    if (h.data.truncated && step.events > step.indices.length && !step.fetched && !h.detail && !step.error) loadStepEvents(h, step);
+    renderHistoryEvents(selected == null ? Math.min(page, Math.max(0, Math.ceil(h.visible.length / historyPageSize) - 1)) :
+      Math.floor(h.visible.indexOf(selected) / historyPageSize));
+  } else if (redraw) parkHistoryEvents();
+  if (redraw) {
+    showHistorySelection(h);
+    // Con miles de muestras, dejamos que el navegador coloque la lista antes de trazar el mapa.
+    if (!step && !h.view && h.pointCount > 1500) requestAnimationFrame(() => {
+      if (h === playerHistory && h.data) scheduleMap();
+    });
+    else scheduleMap();
+  }
+}
+function historyOffset(step, t) {
+  return step.offset + (step.kind === "away" ? 0 : clamp(t - step.since, 0, step.until - step.since));
+}
+function pauseHistory(h) {
+  if (!h.playing) return;
+  cancelAnimationFrame(h.playing);
+  h.playing = 0;
+  $("#history-play").textContent = "Reproducir";
+}
+function historySliderValue(h, range) {
+  // El navegador redondea el valor del control. El extremo debe incluir también una muerte sin duración.
+  const value = range.valueAsNumber;
+  return h.played - value < 1e-6 ? h.played : value;
+}
+function seekOverview(h, offset, settle) {
+  const steps = h.playable;
+  if (!steps.length) return;
+  let lo = 0, hi = steps.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (steps[mid].offset + (steps[mid].until - steps[mid].since) < offset) lo = mid + 1;
+    else hi = mid;
+  }
+  const step = offset >= h.played ? steps.at(-1) : steps[lo];
+  const t = clamp(step.since + (offset - step.offset), step.since, step.until);
+  const changed = step !== h.step;
+  // Medir cuando el navegador ya ha colocado la fila, antes de pintar el paso siguiente.
+  if (changed && !settle) requestAnimationFrame(() => {
+    if (playerHistory === h && h.step === step && !h.open) revealHistoryStep(step, true);
+  });
+  if (settle) {
+    const last = step.visible.findLast(i => h.data.events[i].t <= t);
+    setHistoryStep(h, step, true, last ?? null);
+    h.atTime = true;
+  } else if (changed || h.open) setHistoryStep(h, step, false);
+  setHistoryTime(t);
+  if (settle) revealHistoryStep(step);
+}
+function revealHistoryStep(step, moving = false) {
+  const event = !moving && $("#history-events .history-event[aria-current]");
+  const node = event || (moving ? step.button.parentNode : step.button);
+  const mobile = mobileScreen.matches, list = $("#history-steps");
+  function reveal() {
+    const r = node.getBoundingClientRect();
+    const frame = (mobile ? $(".map-card") : list).getBoundingClientRect();
+    const top = mobile ? (frame.right < r.left ? frame.top : frame.bottom) + 3 : frame.top;
+    const bottom = mobile ? $("#mobile-nav").getBoundingClientRect().top - 3 : frame.bottom;
+    const delta = r.top < top || (!event && r.bottom > bottom - 44) ? r.top - top : Math.max(0, r.bottom - bottom);
+    if (Math.abs(delta) < 1) return;
+    if (mobile) window.scrollBy(0, delta);
+    else list.scrollTop += delta;
+  }
+  reveal();
+  // Las filas con content-visibility cambian de altura después del primer fotograma visible.
+  if (event) requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (node.isConnected && node.hasAttribute("aria-current")) reveal();
+  }));
+}
+function toggleHistoryPlay() {
+  const h = playerHistory, range = $("#history-time");
+  if (h.playing) {
+    pauseHistory(h);
+    seekOverview(h, historySliderValue(h, range), true);
+    return;
+  }
+  const offset = historySliderValue(h, range);
+  const initial = offset === h.played ? 0 : offset;
+  const start = performance.now();
+  function frame() {
+    const offset = Math.min(h.played, initial + h.played * (performance.now() - start) / 60000);
+    const end = offset >= h.played;
+    if (end) pauseHistory(h);
+    range.value = offset;
+    seekOverview(h, offset, end);
+    if (!end) h.playing = requestAnimationFrame(frame);
+  }
+  $("#history-play").textContent = "Pausar";
+  frame();
+}
+function toggleHistoryMinute() {
+  const h = playerHistory;
+  if (h.playing) toggleHistoryPlay();
+  h.minute = !h.minute;
+  $("#history-minute").setAttribute("aria-expanded", h.minute);
+  $("#history-clock").hidden = !h.minute;
+  if (!h.minute) $("#history-cursor").hidden = true;
+  if (mobileScreen.matches && h.step) revealHistoryStep(h.step);
+  scheduleMap();
+}
+function prepareHistoryClock(h) {
+  h.playable = h.data.steps.filter(s => s.kind !== "away");
+  const range = $("#history-time");
+  range.disabled = false;
+  range.min = 0;
+  range.max = h.played;
+  $("#history-minute").hidden = !h.playable.length;
+  $("#history-clock").hidden = !h.minute || !h.playable.length;
+  $("#history-play").hidden = false;
+  $("#history-play").disabled = !h.played;
+  $("#history-play").textContent = "Reproducir";
+}
+
+function chooseHistoryStep(step) {
+  const h = playerHistory;
+  pauseHistory(h);
+  if (h.open && h.step === step) step = null;
+  setHistoryStep(h, step, !!step);
+  $("#history-time").value = step?.offset ?? 0;
+  setHistoryTime(step?.since ?? h.playable[0]?.since ?? h.data.since, null, false);
+  if (step) {
+    revealHistoryStep(step);
+    const bounds = overviewBounds(h, step);
+    h.fit = false;
+    if (bounds) frameHistory(bounds, 8);
+  } else fitHistory();
+}
+function clearHistoryOverview(h) {
+  pauseHistory(h);
+  $("#history-steps").scrollTop = 0;
+  h.detail?.abort();
+  h.detail = null;
+  parkHistoryEvents();
+  put($("#history-steps"), "");
+  $("#history-stops").replaceChildren();
+  $("#history-minute").hidden = $("#history-stops").hidden = $("#history-steps").hidden = true;
+  h.step = null;
+  h.open = false;
+}
+function matchHistoryEvent(events, event) {
+  if (!event) return null;
+  const i = events.findIndex(e => e.t === event.t && e.kind === event.kind && e.role === event.role && e.text === event.text);
+  return i < 0 ? null : i;
+}
+function mergeStepEvents(data, step, events) {
+  // Se conservan el orden y los eventos de los demás pasos, incluso si este venía vacío.
+  const before = data.events.findIndex(e => e.t >= step.since);
+  const after = data.events.findIndex(e => e.t > step.until);
+  data.events = data.events.slice(0, before < 0 ? data.events.length : before).concat(events, after < 0 ? [] : data.events.slice(after));
+  step.fetched = true;
+}
+async function loadStepEvents(h, step) {
+  if (!canSeeHistory(h.players[0].steam)) return;
+  const controller = h.detail = new AbortController();
+  const [{ data }] = await fetchHistories(h, { since: step.since, until: step.until, tz: h.zone }, controller.signal);
+  if (h !== playerHistory || controller !== h.detail || !h.open || h.step !== step) return;
+  h.detail = null;
+  if (!data) {
+    step.error = true;
+    renderHistoryEvents(h.page, true);
+    return;
+  }
+  const chosen = h.data.events[h.selected];
+  mergeStepEvents(h.data, step, data.events);
+  indexHistorySteps(h);
+  if (step.kind === "place") {
+    put(step.button, describeHistoryStep(step, h.data.events, step.previous));
+    step.button.setAttribute("aria-label", step.label);
+  }
+  filterHistorySteps(h);
+  const selected = h.atTime ? step.visible.findLast(i => h.data.events[i].t <= h.time) ?? null : matchHistoryEvent(h.data.events, chosen);
+  setHistoryStep(h, step, true, selected, h.page);
+  setHistoryTime(h.time, null, false);
+  if (selected != null) revealHistoryStep(step);
+}
+function restoreHistoryStep(h, old, chosen, time, focus, scroll) {
+  const { events, steps } = h.data;
+  const selected = matchHistoryEvent(events, chosen);
+  const step = h.stepByEvent[selected] || (old && (steps.find(s => s.since === old.since && s.kind === old.kind) ||
+    steps.findLast(s => s.since <= time)));
+  setHistoryStep(h, step, !!step && h.open, selected, h.page);
+  const t = old ? time : h.playable[0]?.since ?? h.data.since;
+  $("#history-time").value = step ? historyOffset(step, t) : 0;
+  setHistoryTime(t, null, false);
+  if (scroll) $("#history-steps").scrollTop = scroll;
+  if (focus?.matches(".history-event")) {
+    const row = $(`#history-events [data-event="${selected ?? Number(focus.dataset.event)}"]`);
+    (row || step?.button)?.focus({ preventScroll: true });
+  } else recoverFocus(focus);
+  if (selected != null) revealHistoryStep(step);
+}
+
+function historyWindow(row) {
+  return row.open ? { since: row.since } : { since: row.since, until: row.until };
+}
+async function loadHistoryPeriod(period, span, keep = false) {
+  const h = playerHistory;
+  if (!h || !canSeeHistory(h.players[0].steam)) return;
+  if (keep) h.controller?.abort();
+  else {
+    clearHistoryWindow();
+    h.period = period;
+    h.span = span;
+    $("#history-spans").open = false;
+    historyPeriods(h);
+    historyStatus("Cargando historia…");
+  }
+  const controller = h.controller = new AbortController();
+  const query = span ? historyWindow(span) : { last: period === "days" ? "day" : "run" };
+  let [{ data }] = await fetchHistories(h, { ...query, tz: h.zone }, controller.signal);
+  if (h !== playerHistory || controller !== h.controller) return;
+  // El intervalo abierto puede haber terminado entre consultas e incluir ya el siguiente.
+  const row = span?.open && Array.isArray(data?.[period]) && data[period].find(r => r.since === span.since);
+  if (row && !row.open) {
+    if (!canSeeHistory(h.players[0].steam)) return;
+    [{ data }] = await fetchHistories(h, { ...historyWindow(row), tz: h.zone }, controller.signal);
+  }
+  if (h !== playerHistory || controller !== h.controller) return;
+  function failed() {
+    if (!keep) $("#history-older").disabled = $("#history-newer").disabled = true;
+    historyStatus((keep ? "No se pudo actualizar la historia. Se mantienen los datos anteriores." : "No se pudo cargar la historia.") +
+      ' <button type="button" class="button" id="history-retry">Reintentar</button>');
+  }
+  if (!data || !Array.isArray(data.steps) || !Array.isArray(data[period])) return failed();
+  // Conservamos la vista anterior hasta tener también la página del paso abierto.
+  if (keep && h.open && data.truncated && data[period].some(r => r.since === span.since)) {
+    const step = data.steps.find(s => s.since === h.step.since && s.kind === h.step.kind) ||
+      data.steps.findLast(s => s.since <= h.time);
+    if (step && step.events > data.events.filter(e => step.since <= e.t && e.t <= step.until).length) {
+      if (!canSeeHistory(h.players[0].steam)) return;
+      const [{ data: detail }] = await fetchHistories(h, { since: step.since, until: step.until, tz: h.zone }, controller.signal);
+      if (h !== playerHistory || controller !== h.controller) return;
+      if (!detail) return failed();
+      mergeStepEvents(data, step, detail.events);
+    }
+  }
+  if (data.steps.length > 100) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (h !== playerHistory || controller !== h.controller) return;
+  }
+  const scroll = keep && !mobileScreen.matches ? $("#history-steps").scrollTop : 0;
+  const [player] = h.players;
+  player.name = data.name || player.name;
+  historyHeading(h);
+  h.periods = { days: data.days, runs: data.runs };
+  h.span = h.saved[period] = span ? data[period].find(r => r.since === span.since) : data[period][0];
+  historyPeriods(h);
+  if (!h.span) {
+    clearHistoryWindow();
+    historyStatus(span ? `Ya no está guardad${period === "days" ? "o ese día. Elige otro." : "a esa run. Elige otra."}` :
+      `No hay actividad en los últimos ${esc(data.retention_days)} días.`);
+    return;
+  }
+  const focused = $("#map-history").contains(document.activeElement) ? document.activeElement : null;
+  const old = h.step, chosen = h.data?.events[h.selected], time = h.time;
+  if (keep) {
+    pauseHistory(h);
+    h.detail?.abort();
+    h.detail = null;
+    for (const [i, step] of data.steps.entries()) step.marker = h.data.steps[i]?.marker;
+  }
+  h.data = player.data = data;
+  h.fit = !keep;
+  h.route = null;
+  indexHistorySteps(h);
+  renderHistorySteps(h);
+  filterHistorySteps(h);
+  prepareOverviewRoute(h);
+  prepareHistoryClock(h);
+  $("#history-stops").hidden = false;
+  $("#history-steps").hidden = $("#history-filters").hidden = false;
+  $("#history-route").hidden = $("#history-active").hidden = $("#history-key").hidden = !h.pointCount;
+  $("#history-marks").hidden = false;
+  historyStatus(!h.bounds ? "No hay posiciones para dibujar la ruta." : "");
+  restoreHistoryStep(h, old, chosen, time, focused, scroll);
+}
+function setupHistoryOverview() {
+  mobileScreen.addEventListener("change", layoutHistoryOverview);
+  // Al girar, el navegador puede desplazar la página antes de avisar del cambio de ancho.
+  window.addEventListener("scroll", () => {
+    const h = playerHistory;
+    if (h?.period && h.mobile === mobileScreen.matches) h.pageY = window.scrollY;
+  });
+  $("#history-minute").onclick = toggleHistoryMinute;
+  $("#history-play").onclick = toggleHistoryPlay;
+  $("#history-time").onchange = ({ target }) => {
+    const h = playerHistory;
+    if (h?.period && h.data) seekOverview(h, historySliderValue(h, target), true);
+  };
+  bindTabs($$("#history-tabs button"), tab => {
+    const h = playerHistory, period = tab.dataset.period;
+    if (period === h.period) return;
+    const saved = h.saved[period];
+    const current = saved && h.periods[period]?.find(row => row.since === saved.since);
+    loadHistoryPeriod(period, current || saved);
+  });
+  function go(index) {
+    const h = playerHistory, rows = h.periods[h.period];
+    if (rows[index]) loadHistoryPeriod(h.period, rows[index]);
+  }
+  for (const [id, dir] of [["older", 1], ["newer", -1]]) $("#history-" + id).onclick = () => {
+    const h = playerHistory;
+    go(h.periods[h.period].findIndex(r => r.since === h.span?.since) + dir);
+  };
+  $("#history-spans").onclick = ({ target }) => {
+    const row = target.closest("[data-span]");
+    if (!row) return;
+    $("#history-spans summary").focus({ preventScroll: true });
+    go(Number(row.dataset.span));
+  };
+  $("#history-stops").addEventListener("focusin", ({ target }) => {
+    if (!target.matches(":focus-visible")) return;
+    const pos = playerHistory.data.steps[target.dataset.step].pos;
+    const view = mapView(), p = project(view, ...pos);
+    if (p.x < 14 || p.y < 14 || p.x > view.w - 14 || p.y > view.h - 14) {
+      [camera.x, camera.z] = pos;
+      scheduleMap();
+    }
+  });
+  $("#history-stops").onclick = ({ target }) => {
+    const node = target.closest(".history-stop");
+    if (!node) return;
+    const steps = node.steps;
+    chooseHistoryStep(steps[(steps.indexOf(playerHistory.step) + 1) % steps.length]);
+  };
+  $("#history-steps").onclick = ({ target }) => {
+    const button = target.closest(".history-step");
+    if (button) chooseHistoryStep(playerHistory.data.steps[button.parentNode.dataset.step]);
+  };
 }
 
 function historyGlyph(event) {
@@ -5712,15 +6293,14 @@ function historyLinks(event, i) {
   return links.length ? '<div class="history-links">' + links.join(" · ") + '</div>' : "";
 }
 const historyPageSize = 100;
-function filterHistoryEvents(h, keep = false) {
+function filterComparisonEvents(h, keep = false) {
   const filter = $("#history-filter").value;
   h.visible = [];
   h.marks = [];
   h.scale = null;
   h.tickWidth = 0;
   h.data.events.forEach((e, i) => {
-    if (filter === "important" && !e.important) return;
-    if (filter === "combat" && e.category !== "death" && e.category !== "hit" && e.role !== "killer" && e.kind !== "unconscious") return;
+    if (!historyMatches(e, filter)) return;
     h.visible.push(i);
     if (e.important && e.pos) h.marks.push(i);
   });
@@ -5729,8 +6309,8 @@ function filterHistoryEvents(h, keep = false) {
   const last = Math.max(0, Math.ceil(h.visible.length / historyPageSize) - 1);
   renderHistoryEvents(selected >= 0 ? Math.floor(selected / historyPageSize) : keep ? Math.min(h.page, last) : 0, keep);
 }
-function historySteps(h, t) {
-  const { visible, selected, data } = h;
+function setAdjacentEvents(h, t) {
+  const { selected, data } = h, visible = h.timeline || h.visible;
   let lo = 0, hi = visible.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -5747,18 +6327,31 @@ function renderHistoryEvents(page = 0, keep = false) {
   h.page = page;
   const start = page * historyPageSize, total = h.visible.length, end = Math.min(start + historyPageSize, total);
   $("#history-count").textContent = total > historyPageSize ? `${start + 1} a ${end} de ${total}` : total;
+  const clock = h.period && eventDay.format(h.step.since * 1000) === eventDay.format(h.step.until * 1000) ? eventClock.format : undefined;
   const rows = h.visible.slice(start, end).map((i) => {
     const event = events[i], glyph = historyGlyph(event);
     const owner = event.who ? ` data-player="${event.who.length === 2 ? "both" : event.who[0]}"` : "";
     return `<li><button type="button" class="history-event symbol-${glyph}" data-event="${i}"${owner}${i === h.selected ? ' aria-current="true"' : ""}>
-      ${icon(glyph)}<span>${localTime(event.t)}${event.pos ? "" : " · Sin posición"}</span>
+      ${icon(glyph)}<span>${localTime(event.t, clock)}${event.pos ? "" : " · Sin posición"}</span>
       <span>${historyByline(h, event)}${esc(event.text)}</span></button>${historyLinks(event, i)}</li>`;
   });
   const pager = (n, text) => `<li><button type="button" class="button" data-page="${n}">${text}</button></li>`;
   if (page) rows.unshift(pager(page - 1, "Eventos anteriores"));
   if (start + historyPageSize < h.visible.length) rows.push(pager(page + 1, "Eventos siguientes"));
-  if (!keep && list.firstChild) list.scrollTop = 0;
-  put(list, rows.join("") || '<li class="card-note">No hay eventos con este filtro en este intervalo.</li>');
+  if (h.period && total > historyPageSize) rows.unshift('<li class="history-page">' + $("#history-count").textContent + '</li>');
+  const partial = h.period && h.data.truncated && h.step.indices.length < h.step.events;
+  if (!rows.length) {
+    const filtered = $("#history-filter").value !== "all";
+    const where = partial ? "entre los que se ven" : "en este intervalo";
+    rows.push(`<li class="card-note">No hay eventos${filtered ? " con este filtro" : ""} ${where}.</li>`);
+  }
+  if (partial) {
+    const extra = h.step.error ? ' No se pudo cargar el resto. <button type="button" class="button" data-retry-step>Reintentar</button>' :
+      h.detail ? " Cargando el resto…" : "";
+    rows.unshift(`<li class="history-page" role="status">Se ven ${h.step.indices.length} de ${Number(h.step.events)}.${extra}</li>`);
+  }
+  if (!h.period && !keep && list.firstChild) list.scrollTop = 0;
+  put(list, rows.join(""));
 }
 function clearHistoryNear(h) {
   h.near = null;
@@ -5835,16 +6428,25 @@ function showHistorySelection(h) {
   const selection = $("#history-selection"), event = h.data.events[h.selected];
   selection.hidden = !event;
   if (!event) return;
-  put(selection, icon(historyGlyph(event)) + "<span>" + historyByline(h, event) + esc(event.text) + (event.pos ? "" : " · Sin posición registrada") +
+  const time = h.period ? localTime(event.t, eventClock.format) + " · " : "";
+  const coords = event.pos ? h.period ? ` · <span class="nowrap">${historyCoords(event.pos)}</span>` : "" : " · Sin posición registrada";
+  put(selection, icon(historyGlyph(event)) + "<span>" + time + historyByline(h, event) + esc(event.text) + coords +
     '</span><button type="button" class="button" id="history-copy">' + icon("copy") + 'Copiar</button>');
 }
 function chooseHistoryEvent(i, fromMap) {
   const h = playerHistory;
-  if (!h?.data || !h.visible.includes(i)) return;
+  if (!h?.data) return;
+  if (h.period) {
+    pauseHistory(h);
+    if (h.timeline.includes(i) && !h.visible.includes(i)) setHistoryStep(h, h.stepByEvent[i], true, i);
+  }
+  if (!h.visible.includes(i)) return;
   const event = h.data.events[i];
   h.exploring = true;
   for (const id of ["marks", "events"]) $("#history-" + id + ' [aria-current="true"]')?.removeAttribute("aria-current");
+  if (h.period) h.atTime = false;
   h.selected = i;
+  $("#history-events").renderedHTML = null;
   const page = Math.floor(h.visible.indexOf(i) / historyPageSize);
   if (page !== h.page) renderHistoryEvents(page);
   const row = $('#history-events [data-event="' + i + '"]');
@@ -5854,13 +6456,14 @@ function chooseHistoryEvent(i, fromMap) {
     labelHistoryMark(h, mark, i);
     if (mark.events.length > 1) h.scale = null;
   }
-  if (fromMap) {
+  if (fromMap && !h.period) {
     const list = $("#history-events");
     list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
   }
-  $("#history-time").value = event.t;
+  $("#history-time").value = h.period ? historyOffset(h.step, event.t) : event.t;
   setHistoryTime(event.t, event.pos, !event.pos);
   showHistorySelection(h);
+  if (h.period) revealHistoryStep(h.step);
   if (h.players[0].position && h.players[1]?.position) {
     frameHistoryPair(h, event.pos);
   } else if (event.pos) {
@@ -5869,7 +6472,7 @@ function chooseHistoryEvent(i, fromMap) {
     camera.zoom = Math.max(4, camera.zoom);
     scheduleMap();
   }
-  if (mobileScreen.matches && !fromMap) $("#history-clock").scrollIntoView({ block: "end" });
+  if (!h.period && mobileScreen.matches && !fromMap) $("#history-clock").scrollIntoView({ block: "end" });
 }
 function frameHistoryPair(h, position) {
   const [a, b] = h.players, [x, z] = position ?? a.position;
@@ -5901,11 +6504,13 @@ function setHistoryTime(t, position, follow = true) {
     time.firstElementChild.firstChild.data = label.split(" ")[0];
     time.lastElementChild.firstChild.data = label.split(" ")[1];
   }
-  historySteps(h, t);
+  setAdjacentEvents(h, t);
   h.time = t;
   selectHistoryNear(h, t);
   const coords = $("#history-position");
   const event = h.data.events[h.selected];
+  // Al pausar se selecciona el último evento, que puede ser anterior a la hora del cursor.
+  if (h.period) position = event?.t === t ? event.pos : null;
   const owner = event?.who?.[0] ?? h.players[0].steam;
   const text = h.players.map(p => {
     const where = historyPosition(p, t, p.steam === owner ? position : event?.killerPos);
@@ -5920,6 +6525,9 @@ function setHistoryTime(t, position, follow = true) {
 }
 function historyPosition(player, t, position) {
   const { track, sessions } = player.data;
+  const away = !player.letter && playerHistory.step?.kind === "away";
+  if (away) position = null;
+  const positionOverride = position;
   let lo = 0, hi = track.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -5930,19 +6538,25 @@ function historyPosition(player, t, position) {
   const b = track[lo], session = sessions.find(s => s.start <= t);
   // La primera muestra llega unos segundos después de conectarse. No adelantar otra sesión.
   const started = !player.letter || (session && (session.end == null || b?.[0] <= session.end));
-  if (started && b && b[0] - t <= 30 && (!a || a[0] < session?.start)) a = b;
+  if (!away && started && b && b[0] - t <= 30 && (!a || a[0] < session?.start)) a = b;
   player.trackIndex = lo - 1;
-  const gap = !position && a && t > a[0] && (!b || player.breaks[lo]);
+  const gap = !position && a && (away || (t > a[0] && (!b || player.breaks[lo])));
   player.hasPosition = !!position || (!!a && a[0] <= t && !gap);
   if (!position && a) {
     const to = gap || !b ? a : b, f = to === a ? 0 : (t - a[0]) / (b[0] - a[0]);
     position = [a[1] + f * (to[1] - a[1]), a[2] + f * (to[2] - a[2])];
   }
   player.position = position;
+  const estimated = !positionOverride && a && t > a[0] && !gap && player.guesses?.[lo];
+  player.cursor.classList.toggle("is-guess", !!estimated);
   player.cursor.classList.toggle("is-gap", !!gap);
-  return !position ? "Sin posición" : (gap ? `Última conocida hace ${age(t - a[0])}\n` : "") + historyCoords(position);
+  if (!position) return "Sin posición";
+  const coords = historyCoords(position);
+  return (gap ? `Última conocida hace ${age(t - a[0])}\n` : estimated ? "Estimado · " : "") +
+    (player.letter ? coords : coords.replaceAll(" ", "\u00a0"));
 }
 function moveHistoryCursor(view, follow = false) {
+  if ($("#history-clock").hidden) return;
   const { players } = playerHistory;
   let nearest, distance = Infinity, visible = false;
   const [first, second] = players;
@@ -5953,6 +6567,11 @@ function moveHistoryCursor(view, follow = false) {
     if (cursor.hidden !== !position) cursor.hidden = !position;
     if (!position) continue;
     const p = project(view, ...position);
+    if (!second) {
+      const over = playerHistory.stopGroups?.some(g =>
+        Math.abs(p.x - view.left - g.x) <= g.width / 2 + 8 && Math.abs(p.y - view.top - g.y) <= g.height / 2 + 8);
+      cursor.classList.toggle("at-stop", !!over);
+    }
     if (follow && !visible) {
       const margin = second ? 0 : 12;
       visible = p.x >= margin && p.x <= view.w - margin && p.y >= margin && p.y <= view.h - margin;
@@ -5969,7 +6588,274 @@ function moveHistoryCursor(view, follow = false) {
     scheduleMap();
   }
 }
-function prepareHistoryRoute(h) {
+function prepareOverviewRoute(h) {
+  const { track, steps, cuts, guesses } = h.data, player = h.players[0];
+  player.breaks = new Uint8Array(track.length);
+  player.guesses = new Uint8Array(track.length);
+  for (const i of cuts) player.breaks[i] = 1;
+  for (const i of guesses) player.guesses[i] = 1;
+  h.stops = steps.filter(s => s.kind === "place" && s.pos);
+  h.pointCount = track.length + h.stops.length;
+  h.stopScale = null;
+  h.stopGroups = [];
+  let next = 0;
+  for (const step of steps) {
+    while (next < track.length && track[next][0] < step.since) next++;
+    step.first = next;
+    while (next < track.length && track[next][0] <= step.until) next++;
+    step.last = next - 1;
+    // Un camino entre dos sitios puede no tener ninguna muestra propia.
+    if (step.kind === "move") {
+      if (step.first && !player.breaks[step.first]) step.first--;
+      if (next < track.length && !player.breaks[next]) step.last++;
+    }
+  }
+  h.bounds = overviewBounds(h);
+}
+function overviewBounds(h, step) {
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+  function include(x, z) {
+    minX = Math.min(minX, x);
+    minZ = Math.min(minZ, z);
+    maxX = Math.max(maxX, x);
+    maxZ = Math.max(maxZ, z);
+  }
+  const { track, events } = h.data;
+  for (let i = step?.first ?? 0; i <= (step?.last ?? track.length - 1); i++) include(track[i][1], track[i][2]);
+  if (step) {
+    if (step.pos) include(...step.pos);
+    for (const i of step.indices) if (events[i].pos) include(...events[i].pos);
+  } else for (const s of h.stops) include(...s.pos);
+  return minX === Infinity ? null : { minX, minZ, maxX, maxZ };
+}
+function drawOverviewRoute(h, view, ctx, foreground, stroke, pad) {
+  const { track } = h.data, { breaks, guesses } = h.players[0], route = h.route;
+  const point = i => project(view, track[i][1], track[i][2]);
+  const cyan = "#6ae7ff", gold = "#ffca62";
+  const boxes = h.stopGroups.map(({ x, y, width, height }) => ({
+    x: x + view.left, y: y + view.top, w: width / 2 + 3, h: height / 2 + 3,
+  })).filter(b => b.x + b.w >= -pad && b.x - b.w <= view.w + pad && b.y + b.h >= -pad && b.y - b.h <= view.h + pad);
+  function trace(layer, first, last, ink, active) {
+    if (first > last) return;
+    const solid = new Path2D(), estimated = new Path2D(), arrows = new Path2D();
+    let a = point(first), current;
+    // Medimos sobre la polilínea, incluso si hay decenas de muestras entre dos flechas.
+    const segments = [], hidden = [];
+    let length = 0;
+    function direction() {
+      let i = 0;
+      function at(distance) {
+        while (i < segments.length - 1 && segments[i].end < distance) i++;
+        const { x, y, ux, uy, end } = segments[i];
+        return { x: x + ux * (distance - end), y: y + uy * (distance - end) };
+      }
+      const count = length < 40 ? 0 : Math.ceil(length / 140);
+      for (let j = 0; j < count; j++) {
+        const d = (j + .5) * length / count;
+        const back = at(d - 7), { x, y } = at(d), front = at(d + 7);
+        const dx = front.x - back.x, dy = front.y - back.y, size = Math.hypot(dx, dy);
+        if (!size) continue;
+        const ux = dx / size, uy = dy / size;
+        arrows.moveTo(x + ux * 9, y + uy * 9);
+        arrows.lineTo(x - ux * 6 + uy * 5.5, y - uy * 6 - ux * 5.5);
+        arrows.lineTo(x - ux * 3, y - uy * 3);
+        arrows.lineTo(x - ux * 6 - uy * 5.5, y - uy * 6 + ux * 5.5);
+        arrows.closePath();
+      }
+      length = segments.length = 0;
+    }
+    function visibleParts(b, dx, dy) {
+      const distance = Math.hypot(dx, dy), ux = dx / distance, uy = dy / distance;
+      const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x), top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
+      // Recortamos solo las flechas. La línea sigue entera por debajo de las paradas.
+      hidden.length = 0;
+      for (const box of boxes) {
+        if (box.x + box.w < left || box.x - box.w > right || box.y + box.h < top || box.y - box.h > bottom) continue;
+        if (box.x - box.w <= left && box.x + box.w >= right && box.y - box.h <= top && box.y + box.h >= bottom) {
+          if (length) direction();
+          return;
+        }
+        const x = (box.x - a.x) / dx, y = (box.y - a.y) / dy;
+        const w = box.w / Math.abs(dx), h = box.h / Math.abs(dy);
+        const start = Math.max(0, dx ? x - w : 0, dy ? y - h : 0);
+        const end = Math.min(1, dx ? x + w : 1, dy ? y + h : 1);
+        if (start < end) hidden.push({ start, end });
+      }
+      let from = 0;
+      if (hidden.length > 1) hidden.sort((a, b) => a.start - b.start);
+      for (const { start, end } of hidden) {
+        if (start > from) {
+          length += (start - from) * distance;
+          segments.push({ x: a.x + start * dx, y: a.y + start * dy, ux, uy, end: length });
+        }
+        direction();
+        from = Math.max(from, end);
+      }
+      if (from < 1) {
+        length += (1 - from) * distance;
+        segments.push({ x: b.x, y: b.y, ux, uy, end: length });
+      }
+    }
+    for (let i = first + 1; i <= last; i++) {
+      const b = point(i);
+      if (breaks[i] || (a.x < -pad - 12 && b.x < -pad - 12) || (a.x > view.w + pad + 12 && b.x > view.w + pad + 12) ||
+          (a.y < -pad - 12 && b.y < -pad - 12) || (a.y > view.h + pad + 12 && b.y > view.h + pad + 12)) {
+        direction();
+        current = null;
+        a = b;
+        continue;
+      }
+      const dx = b.x - a.x, dy = b.y - a.y;
+      if (!dx && !dy) continue;
+      const path = guesses[i] ? estimated : solid;
+      if (current !== path) path.moveTo(a.x, a.y);
+      current = path;
+      path.lineTo(b.x, b.y);
+      visibleParts(b, dx, dy);
+      a = b;
+    }
+    direction();
+    const line = path => stroke(layer, ink, active ? 8 : 5, active ? 5 : 2.8, path);
+    line(solid);
+    layer.setLineDash([9, 7]);
+    line(estimated);
+    layer.setLineDash([]);
+    layer.lineWidth = 3;
+    layer.strokeStyle = "#071421";
+    layer.stroke(arrows);
+    layer.fillStyle = ink;
+    layer.fill(arrows);
+  }
+  trace(ctx, 0, track.length - 1, cyan, false);
+  let highlighted;
+  route.highlight = () => {
+    if (highlighted === h.step) return;
+    highlighted = h.step;
+    foreground.clearRect(-pad, -pad, view.w + 2 * pad, view.h + 2 * pad);
+    if (!highlighted) return;
+    const { first, last, pos } = highlighted;
+    trace(foreground, first, last, gold, true);
+    if (pos || first === last) {
+      const p = pos ? project(view, ...pos) : point(first);
+      foreground.beginPath();
+      foreground.arc(p.x, p.y, 6, 0, 2 * Math.PI);
+      foreground.fillStyle = gold;
+      foreground.fill();
+      stroke(foreground, gold, 6, 3);
+    }
+  };
+  route.highlight();
+}
+function stopNumbers(steps) {
+  const ranges = [];
+  for (let i = 0; i < steps.length;) {
+    if (ranges.length === 2) {
+      ranges.push("+" + (steps.length - i));
+      break;
+    }
+    const start = Number(steps[i++].n);
+    let end = start;
+    while (i < steps.length && Number(steps[i].n) === end + 1) {
+      end++;
+      i++;
+    }
+    ranges.push(start === end ? start : start + "–" + end);
+  }
+  return ranges.join(" · ");
+}
+function positionStopGroup(group, current) {
+  const count = group.steps.length, active = group.steps.includes(current);
+  const text = active && count > 1 ? Number(current.n) + " · +" + (count - 1) : group.text;
+  group.x = active ? current.point.x : group.cx;
+  group.y = active ? current.point.y : group.cy;
+  group.width = count === 1 ? group.height : Math.max(group.height, text.length * 8 + 14);
+  return text;
+}
+function labelHistoryStop(node, current) {
+  const { steps, group } = node, count = steps.length, active = steps.includes(current);
+  const step = active ? current : steps[0];
+  const text = positionStopGroup(group, current);
+  node.style.transform = `translate(${group.x}px, ${group.y}px) translate(-50%, -50%)`;
+  node.style.width = group.width + "px";
+  node.style.height = group.height + "px";
+  if (node.dataset.step !== String(step.index)) node.dataset.step = step.index;
+  if (active) node.setAttribute("aria-current", "true");
+  else node.removeAttribute("aria-current");
+  // El número cambia al recorrer un grupo, aunque conserve sus símbolos.
+  if (group.glyphs !== node.glyphs && (group.glyphs || node.glyphs)) put(node, text + group.glyphs);
+  else if (!node.firstChild) node.textContent = text;
+  else if (node.firstChild.data !== text) node.firstChild.data = text;
+  node.glyphs = group.glyphs;
+  const ends = (node.classList.contains("is-first") ? ", primera parada" : "") + (node.classList.contains("is-last") ? ", última parada" : "");
+  const title = step.label + ends + (count > 1 ? `. ${count} paradas. Pulsa para ver la siguiente.` : "");
+  if (node.title !== title) {
+    node.title = title;
+    node.setAttribute("aria-label", title);
+  }
+}
+function placeHistoryStops(h, view) {
+  const layer = $("#history-stops"), local = { ...view, left: 0, top: 0 };
+  const focused = layer.contains(document.activeElement) ? Number(document.activeElement.dataset.step) : null;
+  const groups = [], min = mobileScreen.matches ? 40 : 0;
+  for (const step of h.stops) {
+    const { x, y } = step.point = project(local, ...step.pos);
+    const size = Math.max(step.n >= 100 ? 33 : 26, Math.round(26 + 18 * Math.min(1, Math.sqrt((step.until - step.since) / 5400))));
+    const group = { cx: x, cy: y, x, y, steps: [step], width: size, height: size, text: String(Number(step.n)) };
+    // Al añadir números cambian tanto el centro como los bordes de la etiqueta.
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const other = groups[i];
+      const dx = Math.abs(other.x - group.x), dy = Math.abs(other.y - group.y);
+      const width = Math.max(min, (group.width + other.width) / 2 + 5);
+      const height = Math.max(min, (group.height + other.height) / 2 + 5);
+      if (dx > width || dy > height || Math.max(0, dx - width + height) ** 2 + dy ** 2 > height ** 2) continue;
+      groups.splice(i, 1);
+      const weight = other.steps.length / (other.steps.length + group.steps.length);
+      group.cx += (other.cx - group.cx) * weight;
+      group.cy += (other.cy - group.cy) * weight;
+      group.steps.push(...other.steps);
+      group.steps.sort((a, b) => a.index - b.index);
+      group.height = Math.max(group.height, other.height);
+      group.text = stopNumbers(group.steps);
+      positionStopGroup(group, h.step);
+      i = groups.length;
+    }
+    groups.push(group);
+  }
+  h.stopGroups = groups;
+  const buttons = [];
+  for (const group of groups) {
+    const steps = group.steps;
+    // El último paso fija el orden del grupo, incluso al unirse o separarse las paradas.
+    const node = steps.at(-1).marker ??= document.createElement("button");
+    if (!node.steps) {
+      node.type = "button";
+      node.className = "history-stop";
+    }
+    node.steps = steps;
+    node.group = group;
+    for (const step of steps) step.stop = node;
+    if (steps.length === 1) node.removeAttribute("data-cluster");
+    else if (node.dataset.cluster !== String(steps.length)) node.dataset.cluster = steps.length;
+    node.classList.toggle("is-first", steps.includes(h.stops[0]));
+    node.classList.toggle("is-last", steps.includes(h.stops.at(-1)));
+    group.glyphs = (steps.some(s => s.kills) ? `<span class="stop-symbol" role="img" aria-label="Baja">${icon("kill")}</span>` : "") +
+      (steps.some(s => s.death) ? `<span class="stop-symbol" role="img" aria-label="Muerte">${icon("death")}</span>` : "");
+    labelHistoryStop(node, h.step);
+    buttons.push(node);
+  }
+  syncHistoryButtons(layer, buttons);
+  if (focused != null) h.data.steps[focused]?.stop?.focus({ preventScroll: true });
+}
+function syncHistoryButtons(layer, buttons) {
+  if (!layer.childElementCount) layer.append(...buttons);
+  else {
+    const keep = new Set(buttons);
+    for (const node of Array.from(layer.children)) if (!keep.has(node)) node.remove();
+    for (const [i, node] of buttons.entries()) if (node !== layer.children[i]) layer.insertBefore(node, layer.children[i] || null);
+  }
+}
+
+function prepareComparisonRoute(h) {
   let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
   function include(x, z) {
     minX = Math.min(minX, x);
@@ -5997,7 +6883,7 @@ function prepareHistoryRoute(h) {
       if (!i || previous !== session || dt > 600 || deaths[death]?.t < t ||
           (x - last[1]) ** 2 + (z - last[2]) ** 2 > (100 * dt) ** 2) {
         player.breaks[i] = 1;
-        player.segments.push({ start: i, session });
+        player.segments.push({ start: i });
       }
       player.segments.at(-1).end = i;
     }
@@ -6008,17 +6894,18 @@ function prepareHistoryRoute(h) {
 function fitHistory() {
   const h = playerHistory;
   if (!mapReady() || !h?.bounds) return fitMap();
-  frameHistory(h.bounds, h.pointCount > 1 ? 32 : 6);
+  frameHistory(h.bounds, h.period ? 8 : h.pointCount > 1 ? 32 : 6, !!h.period);
 }
-function frameHistory({ minX, minZ, maxX, maxZ }, maxZoom) {
+function frameHistory({ minX, minZ, maxX, maxZ }, maxZoom, overview = false) {
   const { w, h: height, scale } = mapView();
   // En horizontal se reserva más espacio por encima del punto para el icono y su contador.
   const short = height < 240;
-  const target = Math.min((w - 112) / Math.max(1, maxX - minX), (height - (short ? 76 : 96)) / Math.max(1, maxZ - minZ));
+  const vertical = overview && mobileScreen.matches ? 54 : short ? 76 : 96;
+  const target = Math.min((w - 112) / Math.max(1, maxX - minX), (height - vertical) / Math.max(1, maxZ - minZ));
   camera.zoom = clamp(camera.zoom * target / scale, 1, maxZoom);
   camera.x = (minX + maxX) / 2;
   camera.z = (minZ + maxZ) / 2;
-  if (short) camera.z = clamp(camera.z + 12 / mapView().scale, 0, camera.size);
+  if (short && !overview) camera.z = clamp(camera.z + 12 / mapView().scale, 0, camera.size);
 }
 function drawHistoryRoute(h, view, dpi) {
   const canvas = $("#history-route"), active = $("#history-active");
@@ -6035,33 +6922,39 @@ function drawHistoryRoute(h, view, dpi) {
   h.route = { ...view, dpi };
   const w = view.w + pad * 2, height = view.h + pad * 2;
   function prepare(layer) {
-    layer.width = Math.round(w * dpi);
-    layer.height = Math.round(height * dpi);
+    const pixels = Math.round(w * dpi), rows = Math.round(height * dpi);
+    if (layer.width !== pixels || layer.height !== rows) {
+      layer.width = pixels;
+      layer.height = rows;
+    }
     layer.style.width = w + "px";
     layer.style.height = height + "px";
     layer.style.transform = `translate3d(${-pad}px,${-pad}px,0)`;
     const ctx = layer.getContext("2d");
     ctx.setTransform(dpi, 0, 0, dpi, dpi * pad, dpi * pad);
+    ctx.clearRect(-pad, -pad, w, height);
+    ctx.globalCompositeOperation = "source-over";
     ctx.lineJoin = "round";
     return ctx;
   }
   const ctx = prepare(canvas), foreground = prepare(active);
-  active.hidden = false;
+  if (active.hidden) active.hidden = false;
   const route = h.route;
-  const colors = ["#6ae7ff", "#ffcb6b", "#d4b8ff", "#86f5b2"];
-  function stroke(layer, ink, width, core) {
+  const colors = ["#6ae7ff", "#ffcb6b"];
+  function stroke(layer, ink, width, core, path) {
     // El contorno oscuro y el centro claro siguen siendo legibles sobre una imagen de terreno.
     layer.lineWidth = width;
     layer.strokeStyle = "#071421";
-    layer.stroke();
+    if (path) layer.stroke(path); else layer.stroke();
     layer.lineWidth = core;
     layer.strokeStyle = ink;
-    layer.stroke();
+    if (path) layer.stroke(path); else layer.stroke();
   }
-  function drawSegment(layer, player, { start, end, session }, past) {
+  if (h.period) return drawOverviewRoute(h, view, ctx, foreground, stroke, pad);
+  function drawSegment(layer, player, { start, end }, past) {
     const track = player.data.track, many = player.segments.length > 12;
     const point = i => project(view, track[i][1], track[i][2]);
-    const ink = player.letter ? colors[player.letter === "A" ? 0 : 1] : colors[session % colors.length];
+    const ink = colors[player.letter === "A" ? 0 : 1];
     const first = point(start);
     let a = first, distance = 0;
     const arrows = [];
@@ -6126,15 +7019,13 @@ function drawHistoryRoute(h, view, dpi) {
   const lines = h.players.map(player => ({ player, segment: 0, drawn: -1 }));
   // Una celda por letra evita comparar cada inicio con todos los anteriores en «Todas».
   const labels = [], occupied = new Set();
-  if (h.players.length === 2) {
-    for (const i of h.marks) {
-      const e = h.data.events[i], p = project(view, ...e.pos);
-      const above = e.kind === "connected" || e.t === h.data.since || i === h.selected;
-      const y = p.y - (above ? 27 : 0);
-      if (p.x < -pad - 37 || p.x > view.w + pad + 37 || y < -pad - 23 || y > view.h + pad + 23) continue;
-      for (let col = Math.ceil((p.x - 37) / 20); col <= (p.x + 37) / 20; col++) {
-        for (let row = Math.ceil((y - 23) / 20); row <= (y + 23) / 20; row++) occupied.add(col + "," + row);
-      }
+  for (const i of h.marks) {
+    const e = h.data.events[i], p = project(view, ...e.pos);
+    const above = e.kind === "connected" || e.t === h.data.since || i === h.selected;
+    const y = p.y - (above ? 27 : 0);
+    if (p.x < -pad - 37 || p.x > view.w + pad + 37 || y < -pad - 23 || y > view.h + pad + 23) continue;
+    for (let col = Math.ceil((p.x - 37) / 20); col <= (p.x + 37) / 20; col++) {
+      for (let row = Math.ceil((y - 23) / 20); row <= (y + 23) / 20; row++) occupied.add(col + "," + row);
     }
   }
   function labelStart(player, { start, end }) {
@@ -6163,7 +7054,7 @@ function drawHistoryRoute(h, view, dpi) {
       while (line.segment < segments.length && segments[line.segment].start < limit) {
         const part = segments[line.segment++];
         drawSegment(ctx, player, part, false);
-        if (player.letter) labelStart(player, part);
+        labelStart(player, part);
       }
       if (line.segment < segments.length) more = true;
     }
@@ -6198,7 +7089,7 @@ function drawHistoryRoute(h, view, dpi) {
       for (const part of player.segments) {
         if (part.start > limit) break;
         if (part.end < drawn || part.start === part.end) continue;
-        drawSegment(foreground, player, { start: Math.max(part.start, drawn), end: Math.min(part.end, limit), session: part.session }, true);
+        drawSegment(foreground, player, { start: Math.max(part.start, drawn), end: Math.min(part.end, limit) }, true);
       }
       line.drawn = limit;
       if (limit < player.trackIndex) more = true;
@@ -6213,31 +7104,53 @@ function drawHistoryRoute(h, view, dpi) {
   route.highlight();
 }
 
-function labelHistoryMark(h, node, i) {
-  const event = h.data.events[i], glyph = historyGlyph(event), count = node.events.length;
-  node.className = "history-mark symbol-" + glyph;
+function labelHistoryMark(h, node, i, same = false) {
+  const event = h.data.events[i], count = node.events.length;
+  const above = event.kind === "connected" || event.t === h.data.since || (h.step?.pos && event.pos &&
+    Math.hypot(event.pos[0] - h.step.pos[0], event.pos[1] - h.step.pos[1]) * h.view.scale < 32);
+  if (same && node.dataset.event === String(i) && node.hasAttribute("aria-current") === (h.selected === i)) {
+    node.classList.toggle("mark-above", !!above);
+    return;
+  }
+  const glyph = historyGlyph(event);
+  node.className = "history-mark symbol-" + glyph + (above ? " mark-above" : "");
   node.dataset.event = i;
   const label = eventDate(event.t) + " · " + (event.who ? historyNames(h, event) + " · " : "") + event.text;
   node.setAttribute("aria-label", label);
   node.title = label;
   const owners = event.who && h.players.filter(p => node.events.some(j => h.data.events[j].who.includes(p.steam)));
   const letters = owners ? '<span class="mark-owners">' + owners.map(historyLetter).join("") + "</span>" : "";
-  put(node, icon(glyph) + letters);
-  if (event.kind === "connected" || event.t === h.data.since) node.classList.add("mark-above");
+  put(node, (h.period ? '<span class="mark-stem"></span>' : "") + icon(glyph) + letters);
   if (h.selected === i) node.setAttribute("aria-current", "true");
+  else node.removeAttribute("aria-current");
   if (count > 1) {
     node.dataset.cluster = count;
     const hint = `${node.events.indexOf(i) + 1} de ${count} eventos en esta zona. Pulsa para ver el siguiente.`;
     node.title += " · " + hint;
     node.setAttribute("aria-description", hint);
+  } else {
+    node.removeAttribute("data-cluster");
+    node.removeAttribute("aria-description");
   }
 }
 function placeHistoryMarks(h, view, marks) {
   const local = { ...view, left: 0, top: 0 };
-  const size = h.marks.length > 60 ? 46 : 30, cells = new Map(), buttons = [];
-  h.buttons = new Map();
+  const size = h.period ? 26 : h.marks.length > 60 ? 46 : 30, cells = new Map(), buttons = [];
+  // En una parada con muchos eventos próximos suele bastar con mover la misma marca al acercar.
+  if (h.period && h.buttons && h.marks.length > 60 && marks.childElementCount === 1) {
+    const { events } = h.data, [x, z] = events[h.marks[0]].pos, distance = size / view.scale;
+    if (h.marks.every(i => Math.abs(events[i].pos[0] - x) < distance && Math.abs(events[i].pos[1] - z) < distance)) {
+      const button = marks.firstElementChild, p = project(local, ...events[button.dataset.event].pos);
+      button.style.left = p.x + "px";
+      button.style.top = p.y + "px";
+      return;
+    }
+  }
+  const focused = marks.contains(document.activeElement) && document.activeElement.dataset.event;
+  const previous = new Map(Array.from(marks.children, node => [node.events[0], node]));
+  const { events } = h.data, byEvent = new Map();
   for (const i of h.marks) {
-    const { x, y } = project(local, ...h.data.events[i].pos);
+    const { x, y } = project(local, ...events[i].pos);
     const col = Math.floor(x / size), row = Math.floor(y / size);
     let near;
     for (let a = col - 1; a <= col + 1 && !near; a++) {
@@ -6247,43 +7160,51 @@ function placeHistoryMarks(h, view, marks) {
       }
     }
     if (!near) {
-      const node = document.createElement("button");
-      node.type = "button";
-      node.events = [];
-      node.style.left = x + "px";
-      node.style.top = y + "px";
-      near = { node, x, y };
+      near = { x, y, indices: [] };
       cells.set(col + "," + row, near);
-      buttons.push(node);
     }
-    near.node.events.push(i);
-    h.buttons.set(i, near.node);
+    near.indices.push(i);
   }
-  for (const node of buttons) {
-    const selected = node.events.includes(h.selected);
+  // El primer evento fija el orden de tabulación. La marca visible puede ser otro del grupo.
+  for (const { x, y, indices } of cells.values()) {
+    const node = previous.get(indices[0]) || document.createElement("button");
+    if (!node.events) node.type = "button";
+    const same = h.buttons && node.events?.length === indices.length && indices.every((i, j) => node.events[j] === i);
+    node.events = indices;
+    for (const i of indices) byEvent.set(i, node);
+    const selected = indices.includes(h.selected);
     // Una muerte no queda tapada por lo que pasó al lado justo antes o después.
-    const { events } = h.data, deaths = node.events.filter((i) => events[i].category === "death");
-    const primary = selected ? h.selected : deaths.find(i => events[i].role === "self") ?? deaths[0] ?? node.events[0];
-    labelHistoryMark(h, node, primary);
-    if (selected || events[primary].who?.length === 2) {
-      const { x, y } = project(local, ...events[primary].pos);
-      node.style.left = x + "px";
-      node.style.top = y + "px";
-    }
+    const deaths = indices.filter(i => events[i].category === "death");
+    const primary = selected ? h.selected : deaths.find(i => events[i].role === "self") ?? deaths[0] ?? indices[0];
+    labelHistoryMark(h, node, primary, same);
+    const p = h.period || selected || events[primary].who?.length === 2 ? project(local, ...events[primary].pos) : { x, y };
+    node.style.left = p.x + "px";
+    node.style.top = p.y + "px";
+    buttons.push(node);
   }
-  const focused = marks.contains(document.activeElement) && document.activeElement.dataset.event;
-  marks.replaceChildren(...buttons);
+  h.buttons = byEvent;
+  syncHistoryButtons(marks, buttons);
   if (focused) h.buttons.get(Number(focused))?.focus({ preventScroll: true });
 }
 function drawHistory(view, dpi) {
   const h = playerHistory;
   if (!h.data || h.fit) return;
+  const initial = h.period && h.pointCount > 1500 && h.scale == null && h.stopScale !== view.scale;
   h.view = view;
   const ticks = $("#history-ticks");
   const width = Math.round(ticks.clientWidth * dpi);
-  drawHistoryRoute(h, view, dpi);
   const marks = $("#history-marks");
   marks.style.transform = `translate3d(${view.left}px,${view.top}px,0)`;
+  if (h.period) {
+    $("#history-stops").style.transform = marks.style.transform;
+    if (h.stopScale !== view.scale) {
+      h.stopScale = view.scale;
+      placeHistoryStops(h, view);
+    }
+  }
+  // En rutas largas dejamos que se coloquen la lista y las paradas antes de trazar miles de puntos.
+  if (initial) scheduleMap();
+  else drawHistoryRoute(h, view, dpi);
   if (view.scale !== h.scale) {
     h.scale = view.scale;
     if (h.marks.length > 60) requestAnimationFrame(() => {
@@ -6313,10 +7234,11 @@ function drawHistory(view, dpi) {
     ctx.fillStyle = color;
     ctx.fillRect(x, y, 2 * dpi, height);
   }
-  for (const i of h.visible) {
+  for (const i of h.timeline || h.visible) {
     const e = events[i];
     if (!e.important) continue;
-    const x = Math.round((width - 2 * dpi) * (e.t - since) / (until - since || 1));
+    const fraction = h.period ? historyOffset(h.stepByEvent[i], e.t) / (h.played || 1) : (e.t - since) / (until - since || 1);
+    const x = Math.round((width - 2 * dpi) * fraction);
     if (e.who) {
       if (e.who.includes(h.players[0].steam)) tick(x, 0, half, "#6ae7ff");
       if (e.who.includes(h.players[1].steam)) tick(x, half, ticks.height - half, "#ffcb6b");
@@ -6324,14 +7246,19 @@ function drawHistory(view, dpi) {
   }
 }
 function setupPlayerHistory() {
+  setupHistoryOverview();
   const dialog = $("#detail"), menu = $("#player-menu");
   document.addEventListener("pointerdown", (event) => {
     if (menuMarker && !dialog.contains(event.target)) closePlayerMenu();
+    if (playerHistory?.period && !event.target.closest("#history-spans")) $("#history-spans").open = false;
   });
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.key !== "Escape") return;
     if (menuMarker) closePlayerMenu(true);
-    else if (playerHistory && !$("dialog[open]")) exitHistory();
+    else if (playerHistory?.period && $("#history-spans").open && !$("dialog[open]")) {
+      $("#history-spans").open = false;
+      $("#history-spans summary").focus({ preventScroll: true });
+    } else if (playerHistory && !$("dialog[open]")) exitHistory();
     else if (compareFirst && state.tab === "map" && !$("dialog[open]")) $("#compare-cancel").click();
     else return;
     event.preventDefault();
@@ -6382,19 +7309,28 @@ function setupPlayerHistory() {
   $("#history-sessions").onclick = ({ target }) => {
     const button = target.closest("button");
     if (!button) return;
-    loadHistory(button.dataset.session);
+    loadComparison(button.dataset.session);
     if (mobileScreen.matches) $(".map-layout").scrollIntoView({ block: "start" });
   };
   $("#history-status").onclick = ({ target }) => {
     if (!target.closest("#history-retry")) return;
     const h = playerHistory;
     $("#history-exit").focus({ preventScroll: true });
-    if (h.retryDiscovery) loadHistory();
-    else loadHistory(h.sessions.length ? h.key : undefined, !!h.data);
+    if (h.period) {
+      if (h.data) historyStatus("Actualizando historia…");
+      loadHistoryPeriod(h.period, h.span, !!h.data);
+    } else if (h.retryDiscovery) loadComparison();
+    else loadComparison(h.sessions.length ? h.key : undefined, !!h.data);
   };
   $("#history-filter").onchange = () => {
     const h = playerHistory;
-    filterHistoryEvents(h);
+    if (h.period) {
+      pauseHistory(h);
+      filterHistorySteps(h);
+      const selected = h.step?.visible.includes(h.selected) ? h.selected : null;
+      setHistoryStep(h, h.step, h.open, selected);
+      if (selected != null) revealHistoryStep(h.step);
+    } else filterComparisonEvents(h);
     showHistorySelection(h);
     setHistoryTime(h.time, h.data.events[h.selected]?.pos, false);
     scheduleMap();
@@ -6426,10 +7362,20 @@ function setupPlayerHistory() {
   };
   $("#history-events").onclick = ({ target }) => {
     const button = target.closest("button");
+    if (button?.hasAttribute("data-retry-step")) {
+      const h = playerHistory;
+      h.step.error = false;
+      h.step.button.focus({ preventScroll: true });
+      loadStepEvents(h, h.step);
+      renderHistoryEvents(h.page, true);
+    }
     if (button?.hasAttribute("data-event")) chooseHistoryEvent(Number(button.dataset.event), false);
     if (button?.hasAttribute("data-page")) {
+      if (playerHistory.period) playerHistory.atTime = false;
       renderHistoryEvents(Number(button.dataset.page));
-      $("#history-events .history-event").focus({ preventScroll: true });
+      const first = $("#history-events .history-event");
+      first.focus({ preventScroll: true });
+      if (playerHistory.period) first.scrollIntoView({ block: "nearest" });
     }
     if (button?.hasAttribute("data-match-incident")) openMatchIncident(button);
   };
@@ -6455,9 +7401,14 @@ function setupPlayerHistory() {
     event.preventDefault();
     event.target.valueAsNumber += direction * (playerHistory.key === "all" ? 300 : 30);
     event.target.dispatchEvent(new Event("input", { bubbles: true }));
+    if (playerHistory.period) event.target.dispatchEvent(new Event("change"));
   };
   $("#history-time").oninput = ({ target }) => {
-    if (playerHistory?.data) seekHistory(target.valueAsNumber);
+    const h = playerHistory;
+    if (!h?.data) return;
+    if (!h.period) return seekHistory(target.valueAsNumber);
+    pauseHistory(h);
+    seekOverview(h, historySliderValue(h, target), false);
   };
 }
 
@@ -6502,12 +7453,16 @@ function fitMap() {
   camera.x = camera.z = camera.size / 2;
   scheduleMap();
 }
+function renderMapZoom() {
+  const zoom = $("#zoom-level").firstChild, text = Math.round(camera.zoom * 100) + " %";
+  if (zoom.data !== text) zoom.data = text;
+}
 function zoomMap(factor, point) {
   if (!mapReady()) return;
   const view = mapView();
   const pivot = point || { x: view.w / 2, y: view.h / 2 };
   placeMap(view, worldAt(view, pivot.x, pivot.y), pivot, camera.zoom * factor);
-  $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
+  renderMapZoom();
 }
 function placeMap(view, anchor, pivot, zoom) {
   const next = clamp(zoom, 1, 32);
@@ -6907,7 +7862,7 @@ function drawMap() {
   $("#zoom-in").disabled = !ready || camera.zoom >= 32;
   $("#fit-map").disabled = !ready;
   $("#map-coordinate-input").disabled = $("#map-coordinate-go").disabled = !state.map;
-  $("#zoom-level").value = Math.round(camera.zoom * 100) + " %";
+  renderMapZoom();
   renderMapCoordinates(view);
 }
 function stagePoint(event) {
@@ -6921,7 +7876,7 @@ function nearestMapButton(stage, event) {
   // Medimos solo al soltar, también cuando se han separado dos marcas superpuestas.
   for (const button of $$("button", stage)) {
     // Cuenta el icono que se ve: en la historia va por encima de su punto.
-    const box = (button.querySelector(".icon") || button).getBoundingClientRect();
+    const box = (button.matches(".history-stop") ? button : button.querySelector(".icon") || button).getBoundingClientRect();
     if (!box.width || !box.height) continue;
     const distance = Math.hypot(box.left + box.width / 2 - x, box.top + box.height / 2 - y);
     if (distance < radius || (distance === radius && (!best || button === hit))) {
@@ -9403,7 +10358,8 @@ function setup() {
     form.elements.minutes.disabled = !custom;
   });
   $("#refresh").addEventListener("click", () => {
-    if (playerHistory) loadHistory(playerHistory.sessions.length ? playerHistory.key : undefined, !!playerHistory.data);
+    if (playerHistory?.period) loadHistoryPeriod(playerHistory.period, playerHistory.span, !!playerHistory.data);
+    else if (playerHistory) loadComparison(playerHistory.sessions.length ? playerHistory.key : undefined, !!playerHistory.data);
     for (const node of $$(".profile-cftools")) if (node.profile) node.profile.nextRead = 0;
     if (chatSession?.open) loadChat(chatSession);
     taskBoard.checkTaskMentions();

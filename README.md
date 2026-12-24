@@ -137,6 +137,15 @@ El central guarda lo que le pasa a cada grupo: cuándo se creó, quién entra y 
 
 Para que salga también el autor, el motivo y la hora exacta hacen falta dos cosas: `m_EventsEnabled = true` en la config del mod y una versión de SimpleGroup que escriba los eventos de grupo (`docs/SPEC-V2.md` §3). En el panel no hay que configurar nada: basta con que el agente y el central lleven esta versión. Con un mod anterior, el historial sigue como siempre.
 
+## La historia de un jugador
+
+En el mapa, «Ver historia» enseña la ruta de un jugador por días o por runs, de que nace a que muere: por dónde fue, dónde paró y qué hizo en cada sitio. En el panel no hay que configurar nada. Las posiciones salen de dos sitios:
+
+- **El registro del servidor (`.ADM`).** Casi cada línea dice dónde estaba el jugador. Con `adminLogPlayerList = 1` en `serverDZ.cfg`, el servidor apunta además dónde está cada uno cada 5 minutos: sin eso, de quien solo anda no se sabe nada.
+- **StorageLogger**, si escribe `players.json` (`docs/STORAGELOGGER-PLAYERS.md`): un punto cada 30 segundos mientras se mueve.
+
+Donde pasan más de 2 minutos sin datos, la línea sale discontinua: es lo más corto entre dos posiciones, no por dónde fue. Sin `players.json`, casi toda la ruta sale así.
+
 ## Mapa
 
 El repositorio **no** incluye ninguna textura del juego (son de Bohemia Interactive). La imagen del terreno puede llegar por dos vías:

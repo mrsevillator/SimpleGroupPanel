@@ -73,7 +73,7 @@ token_sha256 = "<sha256 del token del agente>"
 servers = ["nexo-1"]
 ```
 
-`events_retention_days` es también lo que se guarda el recorrido de cada jugador para verlo en el mapa. Un millón de puntos ocupa unos 34 MB: con 60
+`events_retention_days` es también lo que se guarda la historia de cada jugador para verla en el mapa. Un millón de puntos ocupa unos 34 MB: con 60
 jugadores siempre en movimiento, unos 180 MB en 30 días. Si tu `panel.toml` ya trae otro número, manda el tuyo.
 
 ### Actualizar el central

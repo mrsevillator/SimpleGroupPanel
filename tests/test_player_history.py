@@ -3,17 +3,16 @@
 `GET /api/servers/{server_id}/players/{steam64}/history`. Todas las horas de la
 respuesta son epoch en segundos.
 
-- El **recorrido** (`track`) sale de la posición en vivo de cada foto y se guarda
+- El **recorrido** (`track`) sale de las líneas del registro que traen posición y,
+  donde no hay ninguna cerca, de la posición en vivo de cada foto, que se guarda
   30 días, igual que los eventos: un punto cada 30 s si se mueve, uno cada 5 min
-  si está quieto.
+  si está quieto. Cómo se cuenta (días, runs y pasos), en `test_player_route.py`.
 - Las **sesiones** se deducen de las líneas de conexión y desconexión y, cuando
   faltan, de cualquier otra huella (un evento o un punto del recorrido).
 """
 
 from __future__ import annotations
 
-import datetime as dt
-import itertools
 from pathlib import Path
 from typing import Any
 
@@ -25,126 +24,28 @@ from sgpanel.sources import serverlog
 
 from .central_helpers import central_client, iso, make_central_config, principal
 from .chatty_helpers import Clock
-from .groups_helpers import GROUP, TEMP, SnapshotBench, group_row, member, steam
-
-ANA, BERTO, EVA = steam(1), steam(2), steam(3)
-NAMES = {ANA: "Ana", BERTO: "Berto", EVA: "Eva"}
-STEAM_BY_UID = {steam64_to_uid(item): item for item in NAMES}
-_cursor = itertools.count(1)
-
-
-# -- datos -----------------------------------------------------------------
-
-
-def who(steam64: str, x: float = 4500.0, z: float = 8200.0, *, name: str = "", dead: bool = False) -> str:
-    """`Player "Ana" (id=… pos=<x, z, altura>)`, como lo escribe el registro."""
-    label = name or NAMES[steam64]
-    mark = " (DEAD)" if dead else ""
-    return f'Player "{label}"{mark} (id={steam64_to_uid(steam64)} pos=<{x}, {z}, 300.0>)'
-
-
-def log(t: float, text: str, *, linked: bool = True) -> dict[str, Any]:
-    """Evento tal como lo publica el agente, a partir de una línea del registro.
-
-    `linked=False`: jugador sin grupo, a quien el agente no le sabe la cuenta.
-    """
-    event = serverlog.parse_line(dt.date(2026, 12, 3), "12:00:00 | " + text)
-    assert event is not None and event.kind != "other", text
-    item = dict(event.as_dict())
-    item.update(t=t, cursor=f"boot:{next(_cursor)}")
-    if linked and not item["steam64"]:
-        item["steam64"] = STEAM_BY_UID.get(str(item["uid"]), "")
-    return item
-
-
-def connected(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
-    return log(t, f"{who(steam64)} is connected", **kwargs)
-
-
-def disconnected(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
-    return log(t, f"{who(steam64)} has been disconnected", **kwargs)
-
-
-def emote(t: float, steam64: str = ANA, **kwargs: Any) -> dict[str, Any]:
-    return log(t, f"{who(steam64)} performed EmoteThroat", **kwargs)
-
-
-def killed(t: float, victim: str, killer: str, **kwargs: Any) -> dict[str, Any]:
-    return log(
-        t,
-        f"{who(victim, 5000.0, 6000.0, dead=True)} killed by {who(killer, 5040.0, 6020.0)} "
-        "with AKM from 45.2 meters",
-        **kwargs,
-    )
-
-
-def here(
-    steam64: str, x: float, z: float, *, online: bool = True, last: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Fila de `state.players` con la posición del mod, `[x, altura, z]`."""
-    return {
-        "uid": steam64_to_uid(steam64),
-        "steam64": steam64,
-        "name": NAMES[steam64],
-        "dayz_name": NAMES[steam64],
-        "group_id": "",
-        "group_name": "",
-        "role": "",
-        "join_uptime_ms": None,
-        "alive": 1,
-        "in_players_db": True,
-        "online": online,
-        "online_since": None,
-        "position": [x, 300.0, z],
-        "last_event": last,
-        "dead": False,
-    }
-
-
-class Bench(SnapshotBench):
-    def photo(self, *players: dict[str, Any], events=(), groups=(), **kwargs: Any) -> None:
-        items = list(events)
-        batch = {"after": None, "items": items, "cursor": items[-1]["cursor"] if items else None}
-        self.snapshot(*groups, players=list(players), events=batch, **kwargs)
-
-    def walk(self, minutes: float, *, step: float = 6.0, speed: float = 3.0, x: float = 1000.0) -> float:
-        """Fotos cada `step` s con Ana andando a `speed` m/s. Devuelve la hora de la última."""
-        elapsed = 0.0
-        while True:
-            self.photo(here(ANA, x + speed * elapsed, 2000.0))
-            if elapsed >= minutes * 60:
-                return self.clock()
-            elapsed += step
-            self.clock.advance(step)
-
-    def get(self, steam64: str = ANA, *, server_id: str = "nexo-1", **params: Any):
-        return self.client.get(
-            f"/api/servers/{server_id}/players/{steam64}/history", params=params
-        )
-
-    def history(self, steam64: str = ANA, **params: Any) -> dict[str, Any]:
-        response = self.get(steam64, **params)
-        assert response.status_code == 200, response.text
-        return response.json()
-
-
-def kinds(body: dict[str, Any]) -> list[str]:
-    return [event["kind"] for event in body["events"]]
+from .groups_helpers import GROUP, TEMP, group_row, member
+from .history_helpers import (  # noqa: F401 - `bench` es una fixture
+    ANA,
+    BERTO,
+    EVA,
+    Bench,
+    bench,
+    connected,
+    disconnected,
+    emote,
+    here,
+    killed,
+    kinds,
+    log,
+    who,
+)
 
 
 def spans(body: dict[str, Any]) -> list[tuple[Any, Any, bool, bool]]:
     return [
         (row["start"], row["end"], row["start_known"], row["end_known"]) for row in body["sessions"]
     ]
-
-
-@pytest.fixture
-def bench(tmp_path: Path):
-    clock = Clock()
-    cfg = make_central_config(tmp_path)
-    who_ = principal("players.view", "map.view", "incidents.view")
-    with central_client(cfg, who_, clock=clock) as client:
-        yield Bench(client, cfg, clock)
 
 
 # -- recorrido -------------------------------------------------------------
@@ -168,8 +69,9 @@ def test_a_still_player_leaves_a_point_every_5_minutes(bench: Bench) -> None:
     assert [point[0] for point in track] == [start + 300 * n for n in range(5)]
 
 
-def test_only_live_positions_make_the_route(bench: Bench) -> None:
-    """La del registro puede tener minutos: no dice dónde estaba al llegar la foto."""
+def test_a_photo_only_gives_a_point_with_a_live_position(bench: Bench) -> None:
+    """La que la foto copia del registro puede tener minutos: no dice dónde estaba al llegar."""
+    start = bench.clock()
     from_log = here(ANA, 900.0, 240.0, last={"kind": "hit", "at": "2026-12-21T10:00:00"})
     from_log["position"] = [900.0, 1900.0, 240.0]
     from_log["last_event"]["position"] = [900.0, 1900.0, 240.0]
@@ -181,7 +83,8 @@ def test_only_live_positions_make_the_route(bench: Bench) -> None:
     bench.clock.advance(60)
     bench.photo(here(ANA, 99999.0, 2000.0))
     body = bench.history()
-    assert body["track"] == [] and body["track_since"] is None
+    # Solo queda el de la línea de conexión, con su hora.
+    assert body["track"] == [[start, 4500, 8200]] and body["track_since"] == start
 
 
 def test_the_route_survives_a_restart(tmp_path: Path) -> None:
@@ -392,8 +295,8 @@ def test_each_server_keeps_its_own_history(bench: Bench) -> None:
     bench.photo(events=[connected(t0), disconnected(t0 + 60)])
     bench.photo(here(ANA, 1000.0, 2000.0), server_id="nexo-2")
     assert spans(bench.history()) == [(t0, t0 + 60, True, True)]
-    assert bench.history()["track"] == []
-    assert len(bench.history(server_id="nexo-2")["track"]) == 1
+    assert {(x, z) for _t, x, z in bench.history()["track"]} == {(4500, 8200)}
+    assert [(x, z) for _t, x, z in bench.history(server_id="nexo-2")["track"]] == [(1000, 2000)]
 
 
 # -- eventos ---------------------------------------------------------------
@@ -860,4 +763,5 @@ def test_broken_rows_do_not_break_the_history(bench: Bench) -> None:
         events=[connected(t0)],
     )
     body = bench.history()
-    assert body["track"] == [[t0, 1000, 2000]] and kinds(body) == ["connected"]
+    # A la misma hora manda la línea del registro, que es exacta.
+    assert body["track"] == [[t0, 4500, 8200]] and kinds(body) == ["connected"]

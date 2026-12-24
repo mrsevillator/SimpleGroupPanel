@@ -4,7 +4,8 @@ La posición en vivo de cada foto (el mod, `live_position`) se guarda en
 `player_positions` con la retención de `events_retention_days`: un punto cada
 30 s si se mueve 5 m o más y uno cada 5 min aunque esté quieto. Las sesiones y
 los eventos de `GET /api/servers/{id}/players/{steam64}/history` se deducen de
-esas huellas y de los eventos del servidor (`server_events`).
+esas huellas y de los eventos del servidor (`server_events`). La ruta, los días,
+las runs y los pasos los cuenta `player_route` con esas mismas huellas.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from ..config import STEAM64_RE
 from ..identity import steam64_to_uid
 from ..sources import mapdata, serverlog
 from ..sources.groups import NAMELESS, visible_name
+from . import player_route
 from .config import CentralSpec
 
 SCHEMA = """
@@ -44,7 +46,6 @@ STILL_SECONDS = 300.0
 #: Hueco de recorrido que parte una sesión y margen para colgar una huella.
 HOLE_SECONDS = 15.0 * 60.0
 TRACE_MARGIN = 60.0
-DEATH_PAIR_SECONDS = 10.0
 MAX_EVENTS = 2000
 
 #: Cambios de grupo que salen en la historia del jugador.
@@ -220,6 +221,8 @@ class PlayerHistory:
         since: float | None,
         until: float | None,
         include_incidents: bool,
+        last: str | None = None,
+        tz: str | None = None,
     ) -> dict[str, Any]:
         """Cuerpo JSON de la ruta de historia (ver `player_history_routes`)."""
         now = float(self._clock())
@@ -229,16 +232,6 @@ class PlayerHistory:
         steam_int = int(steam64)
         conn = audit.connect(self.db_path)
         try:
-            track_since_row = conn.execute(
-                "SELECT MIN(at) AS first FROM player_positions "
-                "WHERE server_id = ? AND steam64 = ? AND at >= ?",
-                (server_id, steam_int, cutoff),
-            ).fetchone()
-            track_since = (
-                None
-                if track_since_row is None or track_since_row["first"] is None
-                else int(track_since_row["first"])
-            )
             point_rows = conn.execute(
                 "SELECT at, x, z FROM player_positions "
                 "WHERE server_id = ? AND steam64 = ? AND at >= ? ORDER BY at",
@@ -263,7 +256,8 @@ class PlayerHistory:
                 (server_id, cutoff, uid),
             ).fetchall()
             own_rows, death_rows = self._without_copies(own_rows), self._without_copies(death_rows)
-            state_players = self._state_players(central, server_id)
+            photo = self._photo(central, server_id)
+            state_players = self._state_list(photo, "players")
             accounts = self._accounts_by_uid(conn, server_id, state_players)
 
             def resolve(who_uid: str) -> str:
@@ -282,15 +276,18 @@ class PlayerHistory:
                 accounts[who_uid] = value
                 return value
 
-            own = [self._own_event(row, resolve) for row in own_rows]
-            killer_events = []
-            for row in death_rows:
-                event = self._killer_event(row, uid, resolve)
-                if event is not None:
-                    killer_events.append(event)
+            # Sin saber cuánto mide el mapa, vale lo que no sea un disparate.
+            world_size = self._world_size(photo.get("map")) or 1e6
+            told = [(row, self._own_event(row, payload, resolve)) for row, payload in own_rows]
+            told += [(row, self._killer_event(row, payload, uid, resolve)) for row, payload in death_rows]
+            lines = [(event["t"], int(row["id"]), event) for row, event in told if event is not None]
+            for _t, _row, event in lines:
+                if not player_route.on_map(event["pos"], world_size):
+                    event["pos"] = None
+            own = [event for _t, _row, event in lines if event["role"] == "self"]
+            killer_events = [event for _t, _row, event in lines if event["role"] == "killer"]
             last_event_name = ""
-            for row in reversed(own_rows):
-                payload = _loads(row["payload"])
+            for _row, payload in reversed(own_rows):
                 candidate = str(payload.get("name") or "").strip()
                 if candidate:
                     last_event_name = candidate
@@ -309,30 +306,62 @@ class PlayerHistory:
         groups = self._group_events(central, server_id, steam64, cutoff)
         incidents = self._incident_events(incidents_rows) if include_incidents else []
 
-        death_units, demoted = self._pair_deaths(own)
-        for event in own:
-            if id(event) in demoted:
-                event["important"] = False
-        sessions = self._sessions(
-            central,
-            server_id,
-            steam64,
-            now,
-            own,
+        deaths = player_route.pair_deaths(own)
+        for death in deaths:
+            for event in death.lines:
+                event["important"] = event is death.cause
+
+        def presence(group_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return self._sessions(
+                central,
+                server_id,
+                steam64,
+                now,
+                own,
+                killer_events,
+                group_events,
+                point_rows,
+                [death.first for death in deaths],
+            )
+
+        sessions = presence(groups)
+        # El registro lleva la hora del servidor de juego, que puede ir algo por delante de la de aquí.
+        latest = max([now, *(t for t, _row, _event in lines), *(float(row["at"]) for row in point_rows)])
+        flags = [  # `[x, altura, z]`, o nada si no la han puesto.
+            (flag, group)
+            for group in self._state_list(photo, "groups")
+            if player_route.on_map(flag := self._pos_list((group.get("flag_position") or [])[::2]), world_size)
+        ]
+        route = player_route.Route(
+            lines,
+            [(row["at"], row["x"], row["z"]) for row in point_rows],
+            others=[*groups, *incidents],
+            deaths=deaths,
+            # Un cambio de grupo no quiere decir que estuviera conectado.
+            presence=presence([]) if groups else sessions,
+            flags=flags,
+            steam64=steam64,
+            world_size=world_size,
+            now=latest,
+        )
+        tz_name, zone = player_route.zone_of(tz)
+        days, runs = route.day_rows(zone), route.run_rows()
+        if last in ("day", "run"):
+            newest = next(iter(days if last == "day" else runs), {})
+            window_since, window_until = newest.get("since"), newest.get("until")
+        else:
+            window_since, window_until = self._window(since, until, sessions, latest)
+        # Sin nadie que lo haya visto no hay ventana: vale una en la que no cabe nada.
+        window = (math.inf, math.inf) if window_since is None else (window_since, window_until)
+        track, cuts, guesses = route.track(*window)
+        steps, stop_seconds = route.steps(*window)
+        events, truncated = self._window_events(
+            [event for event in own if not player_route.is_listed(event)],
             killer_events,
             groups,
-            point_rows,
-            death_units,
-        )
-        window_since, window_until = self._window(since, until, sessions, now)
-        track = [
-            [int(row["at"]), int(row["x"]), int(row["z"])]
-            for row in point_rows
-            if (window_since is None or int(row["at"]) >= window_since)
-            and (window_until is None or int(row["at"]) <= window_until)
-        ]
-        events, truncated = self._window_events(
-            own, killer_events, groups, incidents, window_since, window_until
+            incidents,
+            window_since,
+            window_until,
         )
         name = self._player_name(
             central, server_id, steam64, last_event_name
@@ -344,21 +373,33 @@ class PlayerHistory:
             "retention_days": retention_days if retention_days % 1 else int(retention_days),
             "since": window_since,
             "until": window_until,
-            "track_since": track_since,
+            "tz": tz_name,
+            "track_since": route.t[0] if route.t else None,
             "truncated": truncated,
             "sessions": sessions,
+            "days": days,
+            "runs": runs,
             "track": track,
+            "cuts": cuts,
+            "guesses": guesses,
+            "steps": steps,
+            "stop_seconds": stop_seconds,
             "events": events,
         }
 
-    def _state_players(self, central: Any, server_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _photo(central: Any, server_id: str) -> dict[str, Any]:
         try:
-            snap = central.store.photo(server_id) or {}
+            snap = central.store.photo(server_id)
         except Exception:  # noqa: BLE001 - la foto no es imprescindible
-            return []
-        state = snap.get("state") if isinstance(snap, dict) else None
-        players = state.get("players") if isinstance(state, dict) else None
-        return [player for player in players or [] if isinstance(player, dict)]
+            return {}
+        return snap if isinstance(snap, dict) else {}
+
+    @staticmethod
+    def _state_list(photo: dict[str, Any], what: str) -> list[dict[str, Any]]:
+        state = photo.get("state")
+        rows = state.get(what) if isinstance(state, dict) else None
+        return [row for row in rows or [] if isinstance(row, dict)]
 
     def _accounts_by_uid(
         self, conn: Any, server_id: str, state_players: list[dict[str, Any]]
@@ -442,22 +483,24 @@ class PlayerHistory:
         return None
 
     @staticmethod
-    def _without_copies(rows: list[Any]) -> list[Any]:
-        """Sin las copias que un reinicio del agente dejó en versiones anteriores."""
+    def _without_copies(rows: list[Any]) -> list[tuple[Any, dict[str, Any]]]:
+        """Cada fila con lo que lleva dentro, sin las copias que un reinicio del agente dejó en versiones anteriores."""
         seen: set[tuple[float, str]] = set()
-        out: list[Any] = []
+        out: list[tuple[Any, dict[str, Any]]] = []
         for row in rows:
-            raw = _loads(row["payload"]).get("raw")
+            payload = _loads(row["payload"])
+            raw = payload.get("raw")
             if isinstance(raw, str) and raw:
                 key = (float(row["at"]), raw)
                 if key in seen:
                     continue
                 seen.add(key)
-            out.append(row)
+            out.append((row, payload))
         return out
 
-    def _own_event(self, row: Any, resolve: Callable[[str], str]) -> dict[str, Any]:
-        payload = _loads(row["payload"])
+    def _own_event(
+        self, row: Any, payload: dict[str, Any], resolve: Callable[[str], str]
+    ) -> dict[str, Any]:
         t = _num(payload.get("t"), _num(row["at"]))
         kind = str(payload.get("kind") or "other")
         category = str(payload.get("category") or row["category"] or "other")
@@ -484,9 +527,8 @@ class PlayerHistory:
         return event
 
     def _killer_event(
-        self, row: Any, player_uid: str, resolve: Callable[[str], str]
+        self, row: Any, payload: dict[str, Any], player_uid: str, resolve: Callable[[str], str]
     ) -> dict[str, Any] | None:
-        payload = _loads(row["payload"])
         raw = payload.get("raw")
         if not isinstance(raw, str) or player_uid not in raw:
             return None
@@ -650,55 +692,6 @@ class PlayerHistory:
             )
         return out
 
-    def _pair_deaths(
-        self, own: list[dict[str, Any]]
-    ) -> tuple[list[float], set[int]]:
-        """Agrupa `suicide`/`bled_out` con su `died` dentro de 10 s."""
-        deaths = sorted(
-            (event for event in own if event["category"] == "death"),
-            key=lambda event: float(event["t"]),
-        )
-        clusters: list[dict[str, Any]] = []
-        for event in deaths:
-            t = float(event["t"])
-            generic = event["kind"] == "died"
-            target = None
-            for cluster in reversed(clusters):
-                if t - cluster["last"] > DEATH_PAIR_SECONDS:
-                    break
-                if len(cluster["items"]) >= 2:
-                    continue
-                if generic and cluster["has_cause"] and not cluster["has_died"]:
-                    target = cluster
-                    break
-                if not generic and cluster["has_died"] and not cluster["has_cause"]:
-                    target = cluster
-                    break
-            if target is not None:
-                target["items"].append(event)
-                target["has_died"] = target["has_died"] or generic
-                target["has_cause"] = target["has_cause"] or (not generic)
-                target["last"] = t
-            else:
-                clusters.append(
-                    {
-                        "items": [event],
-                        "has_died": generic,
-                        "has_cause": not generic,
-                        "first": t,
-                        "last": t,
-                    }
-                )
-        demoted: set[int] = set()
-        times: list[float] = []
-        for cluster in clusters:
-            times.append(float(cluster["first"]))
-            if len(cluster["items"]) > 1:
-                for event in cluster["items"]:
-                    if event["kind"] == "died":
-                        demoted.add(id(event))
-        return times, demoted
-
     # -- sesiones ---------------------------------------------------------
 
     @staticmethod
@@ -721,7 +714,7 @@ class PlayerHistory:
         point_rows: list[Any],
         death_units: list[float],
     ) -> list[dict[str, Any]]:
-        state_players = self._state_players(central, server_id)
+        state_players = self._state_list(self._photo(central, server_id), "players")
         online = any(
             str(player.get("steam64") or "") == steam64
             and player.get("online") is True

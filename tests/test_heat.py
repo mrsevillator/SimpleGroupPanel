@@ -372,6 +372,15 @@ def test_days_that_are_not_counted_yet_cannot_be_compared(maps: heat.HeatMaps) -
     body = told(maps, compare=True)  # Ayer hay datos, pero aún no se han contado: como si no se hubiera pedido.
     assert (body["comparable"], body["compare"], body["picture"]["before"], "changes" in body["picture"]) == (False, False, None, False)
     assert maps.step() and told(maps, compare=True)["compare"] and not told(maps, days=7)["comparable"]
+    count(maps)
+    assert told(maps, compare=True)["progress"] == {"done": 48, "of": 48} and told(maps)["progress"] == {"done": 24, "of": 24}
+
+
+@pytest.mark.parametrize(("back", "whole"), [(47, True), (46, False)])
+def test_yesterday_has_to_be_whole_to_compare(maps: heat.HeatMaps, back: int, whole: bool) -> None:
+    store(maps, *still(NOW - back * HOUR, 120, 5000, 5000))
+    count(maps)
+    assert told(maps, compare=True)["comparable"] is whole
 
 
 def test_people_by_hour_is_the_average_of_the_days_already_counted(maps: heat.HeatMaps) -> None:
@@ -383,6 +392,14 @@ def test_people_by_hour_is_the_average_of_the_days_already_counted(maps: heat.He
     hours = told(maps, days=7)["hours"]
     # A las 9 hubo 3, 1, nadie y, hoy, nadie. A las 5, uno en uno de cuatro días.
     assert (hours[9], hours[5], hours[12]) == (1.0, 0.2, 0.0) and told(maps, days=7, start=18, end=23)["hours"] == hours
+
+
+def test_people_by_hour_does_not_look_past_the_days_asked_for(maps: heat.HeatMaps) -> None:
+    maps._clock = lambda: NOW + 1800  # Son las 10 y media: de ayer entra desde las 11.
+    for start in (NOW - 24 * HOUR, NOW - 24 * HOUR + 1000, NOW - 23 * HOUR, NOW + 600):
+        store(maps, *still(start, 120, 5000, 5000, EVA if start == NOW - 24 * HOUR else ANA))
+    count(maps)
+    assert told(maps)["hours"] == [float(clock in (10, 11)) for clock in range(24)]
 
 
 def test_loot_changes_are_told_in_the_same_unit_as_the_list(maps: heat.HeatMaps) -> None:
@@ -408,13 +425,13 @@ def test_the_map_and_the_flags_are_those_of_the_last_photo(maps: heat.HeatMaps) 
     photo: dict[str, Any] = {}
     maps.store = SimpleNamespace(photo=lambda _server: photo)
     del maps.world_size
-    store(maps, *still(NOW - 600, 300, 5000, 5000))
+    store(maps, *still(NOW - 600, 300, 5000, 9000))
     count(maps)
     body = told(maps)
     assert body["world_size"] is None and body["hours"][9] and not {"summary", "picture"} & body.keys()
     photo.update(map={"world_size": WORLD}, state={"groups": []})
     assert [place["base"] for place in told(maps)["picture"]["places"]] == [None]
-    photo["state"] = {"groups": [{"id": "g1", "name": "Los Lobos", "flag_position": [5010.0, 300.0, 5010.0]}]}
+    photo["state"] = {"groups": [{"id": "g1", "name": "Los Lobos", "flag_position": [5010.0, 300.0, 9010.0]}]}
     assert told(maps)["picture"]["places"] == []
     assert told(maps, bases=True)["picture"]["places"][0]["base"] == {"id": "g1", "name": "Los Lobos"}
     assert not maps.step()
@@ -425,6 +442,7 @@ def test_the_same_question_is_not_worked_out_twice(maps: heat.HeatMaps, monkeypa
     count(maps)
     first = told(maps)
     monkeypatch.setattr(maps, "_tell", lambda *_: pytest.fail("ya estaba"))
+    maps._clock = lambda: NOW + 240
     assert told(maps) == first
 
 

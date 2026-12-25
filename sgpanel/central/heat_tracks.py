@@ -8,11 +8,12 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any
 
-from .player_route import Death, Event, Route, on_map, pair_deaths, split_sessions
+from .player_route import Death, Event, Route, Run, on_map, pair_deaths, split_sessions
 
 HOUR = 3600
 #: Lado de una celda, en metros: la de casi todo y la de los caminos.
@@ -24,8 +25,9 @@ STRIDE = 4096
 TICK = 30
 #: El registro lista a los jugadores cada 5 minutos: con ese hueco, se le supone andando de una posición a la otra.
 GAP_SECONDS = 330.0
-#: Si reaparece así de cerca, estuvo por allí todo el rato, dure lo que dure.
+#: Si reaparece así de cerca, estuvo por allí todo el rato, salvo que sea tanto que lo normal es que se hubiera ido sin que conste.
 NEAR_METERS = 150.0
+NEAR_SECONDS = 3600.0
 #: Con un hueco largo y lejos, de cada posición solo se sabe que estuvo un rato cerca.
 EDGE_SECONDS = 150.0
 #: «Al aparecer» son los primeros minutos de un personaje.
@@ -74,16 +76,18 @@ class Track:
                     spot["pos"] = None
         self.own = [event for _t, _row, event in rows]
         self.deaths = pair_deaths(self.own)
+        self.now = now
+        last = max([now, *(t for t, _row, _event in rows), *(t for t, _x, _z in live)])  # `Route` no admite nada posterior a su `now`.
         self.route = Route(
             rows,
             live,
             others=[],
             deaths=self.deaths,
-            presence=split_sessions(self.own, [], [t for t, _x, _z in live], kills=[], deaths=[], still_in=False, now=now),
+            presence=split_sessions(self.own, [], [t for t, _x, _z in live], kills=[], deaths=[], still_in=False, now=last),
             flags=[],
             steam64="",
             world_size=world_size,
-            now=now,
+            now=last,
         )
 
     def marks(self, first: int, last: int) -> dict[int, Mark]:
@@ -121,29 +125,35 @@ class Track:
             cells.extend([where] * len(span) if isinstance(where, int) else map(where, span))
 
         lives = [run.start for run in r.runs]
-        for row in r.presence:
+
+        def life(i: int) -> Run:
+            return r.runs[bisect_right(lives, r.t[i]) - 1]
+
+        def linger(i: int, limit: float) -> None:
+            """Tras una huella sin otra a la que ir: un rato ahí, mientras siga vivo. Lo de después puede no estar entre lo leído."""
+            run = life(i)
+            fill(r.t[i], min(r.t[i] + EDGE_SECONDS, limit, run.end if run.death else math.inf), cell_of(r.x[i], r.z[i]))
+
+        for row, after in zip_longest(r.presence, r.presence[1:]):
             if row["end"] < since or row["start"] >= until:
                 continue
             lo, hi = bisect_left(r.t, row["start"]), bisect_right(r.t, row["end"])
             if lo == hi:
                 continue
-            fill(max(row["start"], r.t[lo] - EDGE_SECONDS), r.t[lo], cell_of(r.x[lo], r.z[lo]))
+            fill(max(row["start"], life(lo).start, r.t[lo] - EDGE_SECONDS), r.t[lo], cell_of(r.x[lo], r.z[lo]))
             for i in range(max(lo + 1, bisect_left(r.t, since)), min(hi, bisect_left(r.t, until) + 1)):
                 a, b, here, there = r.t[i - 1], r.t[i], cell_of(r.x[i - 1], r.z[i - 1]), cell_of(r.x[i], r.z[i])
-                if r.cut[i]:
+                if b - a > (GAP_SECONDS if r.cut[i] or r.leg[i] > NEAR_METERS else NEAR_SECONDS):
+                    linger(i - 1, b)
+                    if not r.cut[i]:
+                        fill(b - EDGE_SECONDS, b, there)
+                elif r.cut[i]:
                     continue
-                if b - a > GAP_SECONDS and r.leg[i] > NEAR_METERS:
-                    fill(a, a + EDGE_SECONDS, here)
-                    fill(b - EDGE_SECONDS, b, there)
                 elif here == there:
                     fill(a, b, here)
                 else:
                     fill(a, b, self._walk(i))
-            end = min(row["end"], r.t[hi - 1] + EDGE_SECONDS)
-            run = r.runs[bisect_right(lives, r.t[hi - 1]) - 1]
-            if run.death and run.end is not None:
-                end = min(end, run.end)  # Lo que sigue es un cadáver.
-            fill(r.t[hi - 1], end, cell_of(r.x[hi - 1], r.z[hi - 1]))
+            linger(hi - 1, row["end"] if row["end_known"] else after["start"] if after else self.now)
         return ticks, cells
 
     def _time(self, marks: defaultdict[int, Mark], ticks: list[int], cells: list[int], since: float) -> None:
@@ -152,11 +162,7 @@ class Track:
         ticks, cells = ticks[start:], cells[start:]
         for hour, lo, hi in _groups(ticks, HOUR // TICK):
             marks[hour].time.update(cells[lo:hi])
-        r = self.route
-        for run in r.runs:
-            if not run.born:
-                continue
-            end = min(run.start + YOUNG_SECONDS, math.inf if run.end is None else run.end)
+        for run, end, _limit in self._young():
             a, b = bisect_left(ticks, run.start / TICK), bisect_left(ticks, end / TICK)
             for hour, lo, hi in _groups(ticks[a:b], HOUR // TICK):
                 marks[hour].young.update(cells[a + lo : a + hi])
@@ -169,6 +175,16 @@ class Track:
         dx, dz = (r.x[i] - x) / dt, (r.z[i] - z) / dt
         return lambda tick: cell_of(x + dx * (tick * TICK - t), z + dz * (tick * TICK - t))
 
+    def _young(self) -> Iterator[tuple[Run, float, float]]:
+        """Quien aparece, hasta cuándo son sus primeros minutos y cuándo empieza el siguiente.
+
+        Si no consta que muriera, acaba donde empieza el siguiente. Su última huella no sirve: que hubo otro puede saberse días después.
+        """
+        for run, after in zip_longest(self.route.runs, self.route.runs[1:]):
+            limit = after.start if after else math.inf
+            if run.born:
+                yield run, min(run.start + YOUNG_SECONDS, run.end if run.death else limit), limit
+
     # -- los viajes --------------------------------------------------------------
 
     def _trips(self, marks: defaultdict[int, Mark], ticks: list[int], cells: list[int], since: float) -> None:
@@ -176,7 +192,7 @@ class Track:
         r = self.route
         # Al otro lado de una muerte, de un salto o de un rato fuera, ya no es el mismo viaje.
         breaks = sorted({t for t, cut in zip(r.t, r.cut, strict=True) if cut} | {chapter.since for chapter in r.chapters})
-        left: tuple[int, float, float] | None = None
+        left: tuple[int, float, float, int] | None = None  # Cuándo, dónde y tras cuántos cortes.
         for window, lo, hi in _groups(ticks, HALT):
             if hi - lo < HALT - 1:
                 continue
@@ -190,10 +206,10 @@ class Track:
                 and t >= since
                 and t - left[0] <= TRIP_SECONDS
                 and math.hypot(x - left[1], z - left[2]) >= TRIP_METERS
-                and bisect_right(breaks, left[0]) == bisect_right(breaks, t + HALT * TICK)
+                and left[3] == bisect_right(breaks, t + HALT * TICK)
             ):
-                marks[t // HOUR].trips.append((left[0] + HALT * TICK, t, *_metres(left[1:]), *_metres((x, z))))
-            left = (t, x, z)
+                marks[t // HOUR].trips.append((left[0] + HALT * TICK, t, *_metres(left[1:3]), *_metres((x, z))))
+            left = (t, x, z, bisect_right(breaks, ticks[lo] * TICK))
 
     # -- los caminos -------------------------------------------------------------
 
@@ -216,15 +232,13 @@ class Track:
     def _births(self, marks: defaultdict[int, Mark], since: float, until: float) -> None:
         """Dónde aparece y adónde llega. Se apunta al acabar sus primeros minutos, que es cuando se sabe."""
         r = self.route
-        for run in r.runs:
-            if not run.born:
-                continue
-            died = run.death is not None and run.end is not None and run.end <= run.start + YOUNG_SECONDS
-            end = run.end if died and run.end is not None else run.start + YOUNG_SECONDS
-            lo, hi = bisect_left(r.t, run.start), bisect_right(r.t, end)
+        for run, end, limit in self._young():
+            died = run.death is not None and end == run.end
+            lo, hi = bisect_left(r.t, run.start), min(bisect_right(r.t, end), bisect_left(r.t, limit))
             if since <= end < until and hi - lo > 1:
                 a, b = (r.x[lo], r.z[lo]), (r.x[hi - 1], r.z[hi - 1])
-                marks[int(end // HOUR)].births.append((round(run.start), *_metres(a), *_metres(b), round(r.t[hi - 1] - run.start), int(died)))
+                birth = (round(run.start), *_metres(a), *_metres(b), round(r.t[hi - 1] - run.start), int(died))
+                marks[int(end // HOUR)].births.append(birth)
 
 
 def _metres(spot: Any) -> tuple[int, int]:

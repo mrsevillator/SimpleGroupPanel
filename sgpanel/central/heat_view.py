@@ -138,8 +138,10 @@ class Picture:
             rows = _slide(rows)
         return rows
 
-    def peaks(self, rows: list[list[float]], count: int, floor: float = 0.0) -> list[tuple[float, float]]:
-        """El centro de las manchas más vivas, separadas entre sí."""
+    def peaks(
+        self, rows: list[list[float]], count: int, floor: float = 0.0, taken: Iterable[tuple[float, float]] = ()
+    ) -> list[tuple[float, float]]:
+        """El centro de las manchas más vivas, separadas entre sí y de los sitios ya cogidos."""
         heap = [(-n, r, c) for r, row in enumerate(rows) for c, n in enumerate(row) if n > 0]
         heapify(heap)
         least = heap[0][0] * floor if heap else 0.0
@@ -147,7 +149,7 @@ class Picture:
         while heap and len(out) < count and heap[0][0] <= least:
             _n, r, c = heappop(heap)
             x, z = (c + 0.5) * CELL, (r + 0.5) * CELL
-            if all(math.hypot(x - a, z - b) >= APART_METERS for a, b in out):
+            if all(math.hypot(x - a, z - b) >= APART_METERS for a, b in (*taken, *out)):
                 out.append((x, z))
         return out
 
@@ -157,21 +159,33 @@ class Picture:
             return None
         return {"id": near.id, "name": near.name}
 
-    def places(self, grid: Grid, layer: str, value: str) -> list[dict[str, Any]]:
-        """Los sitios más vivos de la rejilla, por `value`: cuánto suman, cuánta gente distinta y cuántas veces fue alguien."""
-        spots = self.peaks(self.soft(grid), PLACES)
+    def near(self, spots: list[tuple[float, float]], layer: str, hours: list[int]) -> tuple[list[set[int]], list[int], list[int]]:
+        """De cada sitio: qué gente distinta, cuántas veces fue alguien (una por jugador y hora) y cuánto suman."""
         discs = [self.disc(x, z) - (frozenset() if self.ask.bases else self.based) for x, z in spots]
         people: list[set[int]] = [set() for _ in spots]
         visits, amounts = [0] * len(spots), [0] * len(spots)
-        for ids, sizes, cells, counts in self.read(layer, self.wanted):
+        for ids, sizes, cells, counts in self.read(layer, hours):
             for who, lo, hi in _chunks(ids, sizes):
                 for k, disc in enumerate(discs):
                     if not disc.isdisjoint(cells[lo:hi]):
                         people[k].add(who)
                         visits[k] += 1
                         amounts[k] += sum(counts[i] for i in range(lo, hi) if cells[i] in disc)
+        return people, visits, amounts
+
+    def places(self, grid: Grid, layer: str, value: str) -> list[dict[str, Any]]:
+        """Los sitios más vivos de la rejilla, por `value`."""
+        spots = self.peaks(self.soft(grid), PLACES)
+        people, visits, amounts = self.near(spots, layer, self.wanted)
         places = [
-            {"x": round(x), "z": round(z), value: amounts[k] * self.unit, "visits": visits[k], "players": _people(people[k]), "base": self.base_at(x, z)}
+            {
+                "x": round(x),
+                "z": round(z),
+                value: amounts[k] * self.unit,
+                "visits": visits[k],
+                "players": _people(people[k]),
+                "base": self.base_at(x, z),
+            }
             for k, (x, z) in enumerate(spots)
         ]
         order = "visits" if value == "objects" else value
@@ -279,9 +293,9 @@ class Picture:
         kills = self.kills()
         dead, played = self.dead(kills), self.count("time", self.wanted)
         spots = self.peaks(self.soft(dead), PLACES)
-        spots += [spot for spot in self.peaks(self.soft(grid), PLACES) if all(math.dist(spot, other) >= APART_METERS for other in spots)]
+        spots += self.peaks(self.soft(grid), PLACES - len(spots), taken=tuple(spots))
         places = []
-        for x, z in spots[:PLACES]:
+        for x, z in spots:
             disc = self.disc(x, z)
             fallen = sum(dead[cell] for cell in disc)
             places.append(
@@ -297,19 +311,27 @@ class Picture:
             )
         return {
             "places": sorted(places, key=lambda place: (-place["kills"], -place["hits"])),
-            "kills": [{"t": t, "x": x, "z": z, "from": None if kx is None else [kx, kz], "meters": far} for _who, t, x, z, kx, kz, _by, far in kills],
+            "kills": [
+                {"t": t, "x": x, "z": z, "from": None if kx is None else [kx, kz], "meters": far}
+                for _who, t, x, z, kx, kz, _by, far in kills
+            ],
         }
 
     def changes(self, now: Grid, before: Grid) -> list[dict[str, Any]]:
         """Donde más ha subido o bajado respecto al periodo de antes."""
         moved = Counter({cell: now[cell] - before[cell] for cell in now.keys() | before.keys()})
         rows = [[abs(n) for n in row] for row in self.soft(moved)]
-        out = []
-        for x, z in self.peaks(rows, PLACES, floor=0.04):
-            disc = self.disc(x, z)
-            a, b = (sum(grid[cell] for cell in disc) * self.unit for grid in (now, before))
-            if a != b:
-                out.append({"x": round(x), "z": round(z), "now": a, "before": b, "base": self.base_at(x, z)})
+        spots = self.peaks(rows, PLACES, floor=0.04)
+        if self.ask.view == "loot":  # Veces, como en la lista: sumar celdas contaría muchas a quien registra un pueblo.
+            sums = [self.near(spots, "loot", hours)[1] for hours in (self.wanted, self.ask.hours(self.now, back=1))]
+        else:
+            discs = [self.disc(x, z) for x, z in spots]
+            sums = [[sum(grid[cell] for cell in disc) * self.unit for disc in discs] for grid in (now, before)]
+        out = [
+            {"x": round(x), "z": round(z), "now": a, "before": b, "base": self.base_at(x, z)}
+            for (x, z), a, b in zip(spots, *sums, strict=True)
+            if a != b
+        ]
         return sorted(out, key=lambda place: -abs(place["now"] - place["before"]))
 
     # -- los números de siempre ----------------------------------------------------------
@@ -328,6 +350,7 @@ class Picture:
             fine.update(cells)
         walked.update({cell // STRIDE // 2 * STRIDE + cell % STRIDE // 2 for cell in fine})
         deaths = list(self.items("deaths"))
+        who.update(row[0] for row in deaths)
         far = [row[7] for row in deaths if row[6] and row[7] is not None]
         return {
             "players": _people(who),

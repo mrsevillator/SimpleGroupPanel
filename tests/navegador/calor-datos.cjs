@@ -154,14 +154,20 @@ const respond = (change) => ({ url, n }) => {
 // ---- la imagen del mapa ------------------------------------------------------------------------
 // El sur es mar hasta 1500 m. Hay un lago que no toca el borde: cuenta como tierra.
 const sea = (x, z) => z < 1500, LAKE = { x: 12500, z: 3500, r: 700 };
-function image(side = 256) {
-  const rows = [], noise = (x, y) => (Math.imul(x * 374761393 + y * 668265263 | 0, 1274126177) >>> 24);
+const wet = (x, z) => sea(x, z) || Math.hypot(x - LAKE.x, z - LAKE.z) < LAKE.r, noise = (x, y) => (Math.imul(x * 374761393 + y * 668265263 | 0, 1274126177) >>> 24);
+const image = () => png(256, (x, z, grain) => wet(x, z) ? [86 + grain % 2, 132, 160] : [70 + grain % 60, 90 + (grain >> 1) % 60, 50 + (grain >> 2) % 60]);
+// La misma tierra como en la foto de satélite del juego: muy oscura, con el agua lisa y, en la esquina noroeste, un bosque casi del color del agua que se distingue de ella por la textura.
+const FOREST = { x: 4200, z: 11000 }, forest = (x, z) => x < FOREST.x && z > FOREST.z;
+const satellite = () => png(960, (x, z, grain) => {
+  if (wet(x, z)) return [24 + grain % 2, 30 + grain % 2, 18];
+  const field = forest(x, z) ? 0 : 6 + noise(Math.floor(x / 640) + 999, Math.floor(z / 640)) % 30;
+  return [22 + field + grain % 15, 24 + field + (grain >> 1) % 15, 10 + (field >> 1) + (grain >> 2) % 15];
+});
+function png(side, colour) {
+  const rows = [];
   for (let y = 0; y < side; y++) {
     const row = Buffer.alloc(1 + side * 3);
-    for (let x = 0; x < side; x++) {
-      const wx = (x + .5) * W / side, wz = W - (y + .5) * W / side, wet = sea(wx, wz) || Math.hypot(wx - LAKE.x, wz - LAKE.z) < LAKE.r, grain = noise(x, y);
-      row.set(wet ? [86 + grain % 2, 132, 160] : [70 + grain % 60, 90 + (grain >> 1) % 60, 50 + (grain >> 2) % 60], 1 + x * 3);
-    }
+    for (let x = 0; x < side; x++) row.set(colour((x + .5) * W / side, W - (y + .5) * W / side, noise(x, y)), 1 + x * 3);
     rows.push(row);
   }
   const chunk = (type, data) => { const out = Buffer.alloc(12 + data.length); out.writeUInt32BE(data.length); out.write(type, 4, "latin1"); data.copy(out, 8); out.writeUInt32BE(zlib.crc32(out.subarray(4, 8 + data.length)), 8 + data.length); return out; };
@@ -178,12 +184,12 @@ function untouched(body) {
 const walkedBut = (holes) => ({ size: SIZE, cols: W / SIZE, cells: encodeRuns(Array.from({ length: (W / SIZE) ** 2 }, (_, i) => i).filter((i) => holes.every((h) => Math.hypot((i % (W / SIZE) + .5) * SIZE - h.x, (Math.floor(i / (W / SIZE)) + .5) * SIZE - h.z) > h.r))) });
 
 // ---- en la pantalla ----------------------------------------------------------------------------
-const panelMap = (withImage) => ({ recorded }) => ({ ...recorded, world_size: W, has_image: withImage, players: [
+const panelMap = (withImage) => ({ recorded }) => ({ ...recorded, world_size: W, has_image: !!withImage, players: [
   { ...recorded.players[0], steam64: ANA, name: "Ana", x: 5200, z: 6400 }, { uid: "u-berto", steam64: BERTO, name: "Berto", x: 8800, z: 5200, event: "disconnected", age_seconds: 100, online: null, group_id: null }] });
-// Abre el mapa con su imagen (`image: false`, sin ella) y pasa al calor (`terrain: true`, se queda en el terreno). Lo demás va a `open`.
+// Abre el mapa con su imagen (`image: false`, sin ella; `image: "satellite"`, la oscura) y pasa al calor (`terrain: true`, se queda en el terreno). Lo demás va a `open`.
 async function openHeat(open, { change, heat = respond(change), image: withImage = true, terrain = false, answers, ...more } = {}) {
   const p = await open({ ...more, answers: { ["GET " + MAP]: panelMap(withImage), ["GET " + HEAT]: heat, ...answers } });
-  await p.page.route("**/map/image", (route) => route.fulfill({ contentType: "image/png", body: image() }));
+  await p.page.route("**/map/image", (route) => route.fulfill({ contentType: "image/png", body: withImage === "satellite" ? satellite() : image() }));
   await p.tab("map");
   await p.page.waitForSelector("#markers .player", { state: "attached" });
   p.heatCalls = () => p.calls.filter((c) => c.path === HEAT);
@@ -209,4 +215,4 @@ const ink = (p, points) => p.page.evaluate((list) => {
   });
 }, points);
 
-module.exports = { W, HOUR, SIZE, FINE, NOW, VIEWS, MAP, HEAT, WOLVES, NAMELESS, SITES, PEOPLE, STINTS, LAKE, sea, cellAt, encode, encodeRuns, decode, decodeRuns, answer, frames, asked, respond, image, untouched, walkedBut, panelMap, openHeat, settled, spot, ink };
+module.exports = { W, HOUR, SIZE, FINE, NOW, VIEWS, MAP, HEAT, WOLVES, NAMELESS, SITES, PEOPLE, STINTS, LAKE, FOREST, sea, forest, cellAt, encode, encodeRuns, decode, decodeRuns, answer, frames, asked, respond, image, satellite, untouched, walkedBut, panelMap, openHeat, settled, spot, ink };

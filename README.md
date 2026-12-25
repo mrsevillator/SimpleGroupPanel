@@ -150,7 +150,7 @@ Donde pasan más de 2 minutos sin datos, la línea sale discontinua: es lo más 
 
 **Mapa → Mapa de calor** enseña qué hace la gente en el mapa a lo largo de los días: qué zonas se pisan más y cuáles no pisa nadie, por dónde van los caminos y qué viajes se repiten, dónde se pelea, dónde se cogen más cosas y adónde va quien acaba de aparecer. Se elige el periodo (24 horas, 7 días o 30) y las horas del día, se puede reproducir el día entero y comparar con los días de antes.
 
-No hay que configurar nada, y el agente no cambia. El central lo cuenta en segundo plano con lo que ya guarda, empezando por lo más nuevo: la primera vez tarda unos minutos en ponerse al día y mientras se ve lo que lleva contado.
+No hay que configurar nada, y el agente no cambia. El central lo cuenta en segundo plano con lo que ya guarda, empezando por lo más nuevo: la primera vez tarda unos minutos en ponerse al día y mientras se ve lo que lleva contado. Si un servidor cambia de mapa, lo contado en el anterior sigue saliendo hasta que pasan los días elegidos.
 
 Las posiciones son las mismas que las de la historia de un jugador. Sin posición en vivo y sin `adminLogPlayerList = 1`, solo se sabe dónde está quien hace algo que el registro apunta, y las zonas y los caminos salen incompletos. Las muertes, los combates y lo que se coge del suelo no dependen de eso.
 

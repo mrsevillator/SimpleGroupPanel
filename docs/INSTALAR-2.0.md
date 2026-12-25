@@ -76,6 +76,10 @@ servers = ["nexo-1"]
 `events_retention_days` es también lo que se guarda la historia de cada jugador para verla en el mapa. Un millón de puntos ocupa unos 34 MB: con 60
 jugadores siempre en movimiento, unos 180 MB en 30 días. Si tu `panel.toml` ya trae otro número, manda el tuyo.
 
+El mapa de calor guarda aparte una cuenta por hora: cuánto se ha estado, pasado, peleado o cogido en cada trozo del mapa, y los viajes y las muertes con su sitio.
+Son unos pocos MB por servidor. Se guarda 61 días, para poder comparar un mes con el anterior, pero sin saber de quién es cada cosa una vez pasados los
+`events_retention_days`.
+
 ### Actualizar el central
 
 1. Detenlo y guarda una copia de su carpeta de datos entera (`[server] data_dir`).

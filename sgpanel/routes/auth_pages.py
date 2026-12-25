@@ -222,6 +222,16 @@ def social_js():
     return static_response("social.js", "application/javascript")
 
 
+@router.get("/static/heat.css", dependencies=[Depends(require_session)])
+def heat_css():
+    return static_response("heat.css", "text/css")
+
+
+@router.get("/static/heat.js", dependencies=[Depends(require_session)])
+def heat_js():
+    return static_response("heat.js", "application/javascript")
+
+
 # B3 §7 (PLAN §4): los dos ficheros del visor del inventario de `players.db`,
 # con sesión, igual que `app.css` y `app.js`. La CSP es `default-src 'self'`:
 # sin estas rutas el front no puede cargarlos.

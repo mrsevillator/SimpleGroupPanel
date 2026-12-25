@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +45,13 @@ THIS_HOUR = int(NOW // HOUR)
 
 def dump(maps: heat.HeatMaps) -> dict[tuple[Any, ...], tuple[Any, ...]]:
     return {row[:3]: row[3:] for row in rows(maps, "SELECT server_id, layer, hour, n, who, data FROM heat_hours")}
+
+
+def forget_events(maps: heat.HeatMaps) -> None:
+    conn = audit.connect(maps.db_path)
+    conn.execute("DELETE FROM server_events")
+    conn.commit()
+    conn.close()
 
 
 # -- contar por tandas ----------------------------------------------------------------------
@@ -124,6 +132,19 @@ def test_a_late_line_counts_again_every_hour_that_reads_it(maps: heat.HeatMaps) 
     assert told(maps, "paths")["picture"]["trips"] == 1
 
 
+@pytest.mark.parametrize("back", [2, 9])
+def test_a_late_line_also_changes_the_hour_before(maps: heat.HeatMaps, back: int) -> None:
+    """Dice dónde estaba el rato de antes, que cae en otra hora. Con dos horas, esa ya está cerrada y la suya no."""
+    start = NOW - back * HOUR
+    store(maps, {**connected(start - 120), "pos": None})
+    count(maps)
+    assert told(maps)["summary"]["seconds"] == 0
+    store(maps, listed(start, 5000, 5000), disconnected(start + 60, x=5000, z=5000))
+    maps._clock = lambda: NOW + 300
+    count(maps)
+    assert told(maps)["summary"]["seconds"] == 180
+
+
 def test_the_list_of_a_corpse_does_not_hide_that_he_died(maps: heat.HeatMaps, monkeypatch: pytest.MonkeyPatch) -> None:
     """Muere, se queda media hora mirando y se va. Al volver nace otro, se cuente en una tanda o en muchas."""
     dead = NOW - 20 * HOUR
@@ -151,6 +172,19 @@ def test_the_log_and_the_live_positions_are_of_the_same_person(maps: heat.HeatMa
     count(maps)
     body = told(maps)
     assert body["summary"]["players"] == 3 and [place["players"] for place in body["picture"]["places"]] == [1, 1, 1]
+
+
+def test_two_servers_with_the_same_people_do_not_mix(maps: heat.HeatMaps) -> None:
+    for server, x, seconds in (("nexo-1", 5000, 300), ("nexo-2", 9000, 600)):
+        store(maps, *stint(NOW - 1000, seconds, x, 5000), pickup(NOW - 990, x, 5000), server=server)
+        store_live(maps, (NOW - 970, x, 5000), server=server)
+    store(maps, died(NOW - 100, 9000, 5000), server="nexo-2")
+    count(maps)
+    for server, x, seconds, deaths in (("nexo-1", 5000, 300, 0), ("nexo-2", 9000, 600, 1)):
+        body = told(maps, server=server)
+        assert (body["summary"]["seconds"] // 60, body["summary"]["deaths"]) == (seconds // 60, deaths)
+        assert [abs(place["x"] - x) < 300 for place in body["picture"]["places"]] == [True]
+        assert len(told(maps, "loot", server=server)["picture"]["places"]) == 1
 
 
 def test_the_same_line_twice_counts_once(maps: heat.HeatMaps) -> None:
@@ -227,10 +261,7 @@ def test_new_rules_do_not_mix_with_the_old_ones(maps: heat.HeatMaps, monkeypatch
     store(maps, *still(NOW - 9 * DAY, 600, 5000, 5000))
     count(maps)
     assert told(maps, days=30)["summary"]["seconds"]
-    conn = audit.connect(maps.db_path)
-    conn.execute("DELETE FROM server_events")
-    conn.commit()
-    conn.close()
+    forget_events(maps)
     monkeypatch.setattr(heat, "RULES", heat.RULES + 1)
     again = heat.HeatMaps(maps.db_path, maps.spec, maps.store, clock=lambda: NOW)
     again.world_size = maps.world_size
@@ -246,9 +277,11 @@ def test_past_the_retention_it_is_known_how_much_but_not_who(tmp_path: Path) -> 
     nameless = {(hour < THIS_HOUR - 7 * 24, who is None) for hour, who in rows(maps, "SELECT hour, who FROM heat_hours")}
     assert nameless == {(True, True), (False, False)}  # Ni se llega a guardar al contar una hora ya vieja.
     assert told(maps, days=7)["summary"]["players"] == 1 and told(maps, days=30)["summary"]["players"] is None
+    forget_events(maps)  # Como hace el panel al cabo de esos días.
     now[0] += 8 * DAY
     count(maps)
-    assert told(maps, days=30)["summary"]["seconds"] == 900 and told(maps, days=30)["summary"]["players"] is None
+    body = told(maps, days=30)
+    assert (body["summary"]["seconds"], body["summary"]["players"], body["first"]) == (900, None, NOW - 8 * DAY)
     # A los 61 días no queda nada, tampoco de un servidor que ya no está en el panel.
     maps.spec = SimpleNamespace(servers=(), events_retention_days=7)
     now[0] += 62 * DAY
@@ -265,6 +298,18 @@ def test_an_older_database_gets_its_tables(tmp_path: Path) -> None:
     store(again, *still(NOW - 600, 300, 5000, 5000))
     count(again)
     assert dump(again)
+
+
+def test_the_panel_counts_on_its_own_while_it_runs(tmp_path: Path) -> None:
+    cfg = make_central_config(tmp_path)
+    store(create_app(cfg).state.central.heat, *still(time.time() - 600, 300, 5000, 5000))
+    with central_client(cfg, principal("map.view")) as client:
+        maps = client.app.state.central.heat
+        thread, end = maps._thread, time.monotonic() + 10
+        while not rows(maps, "SELECT hour FROM heat_hours") and time.monotonic() < end:
+            time.sleep(0.02)
+        assert dump(maps) and thread.is_alive()
+    assert not thread.is_alive()
 
 
 def test_the_thread_goes_on_after_a_failure(maps: heat.HeatMaps, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -294,6 +339,17 @@ def test_progress_goes_from_the_first_hour_with_data(maps: heat.HeatMaps) -> Non
     assert maps.step() and told(maps, days=7)["progress"] == {"done": 24, "of": 31}
     count(maps)
     assert told(maps, days=7)["progress"] == {"done": 31, "of": 31} and told(maps)["first"] == NOW - 30 * HOUR
+
+
+def test_the_hour_that_has_just_started_is_not_missing(maps: heat.HeatMaps) -> None:
+    """Si no, en cada hora en punto el panel diría unos minutos que aún está contando."""
+    store(maps, *still(NOW - 30 * HOUR, 300, 5000, 5000))
+    count(maps)
+    assert told(maps)["progress"] == {"done": 24, "of": 24}
+    maps._clock = lambda: NOW + HOUR + 10
+    assert told(maps)["progress"] == {"done": 23, "of": 23}
+    count(maps)
+    assert told(maps)["progress"] == {"done": 24, "of": 24}
 
 
 def test_the_first_hour_is_the_first_with_data(maps: heat.HeatMaps) -> None:

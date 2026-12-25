@@ -484,12 +484,12 @@ El central cuenta en segundo plano, de lo más nuevo a lo más viejo. Recién ac
 
 - **K1. Dos pestañas.** En la cabecera de la tarjeta del mapa, `#map-tabs` (`role="tablist"`, con las flechas del teclado) tiene `#map-tab-terrain` «Terreno del servidor» y `#map-tab-heat` «Mapa de calor». De entrada, el terreno, igual
   que hasta ahora. En el panel local no hay pestañas: queda el título de siempre.
-- **K2. Pasar de una a otra.** Con el calor no se ven los marcadores, ni los laterales de eventos y jugadores, ni «Capas y leyenda»; en su sitio va `aside#heat-side`. La cámara no se mueve. Al volver al terreno está todo como estaba:
-  capas, filtros, pestaña del lateral y selección. «Ver en el mapa», «Ver historia» o un evento desde otra parte del panel llevan al terreno. La historia de un jugador se ve como hasta ahora, sin las pestañas, y en el móvil
+- **K2. Pasar de una a otra.** Con el calor no se ven los marcadores, ni los laterales de eventos y jugadores, ni «Capas y leyenda»; en su sitio va `aside#heat-side`. La cámara no se mueve: mismo centro y mismo
+  acercamiento, aunque la caja del mapa cambie de tamaño por los mandos. Al volver al terreno está todo como estaba: capas, filtros, pestaña del lateral y selección. «Ver en el mapa», «Ver historia» o un evento desde otra parte del panel llevan al terreno. La historia de un jugador se ve como hasta ahora, sin las pestañas, y en el móvil
   tampoco salen al comparar dos; en el escritorio, comparando dos, pulsar «Mapa de calor» sale de ahí como «Salir». Mover, acercar, «Encuadrar todo», «Ir a coordenadas» y copiar coordenadas funcionan igual en las dos.
 - **K3. Cinco vistas.** `#heat-views` (`role="group"`) tiene un `button[data-heat-view]` por vista, con `aria-pressed`: «Zonas» (`zones`, de entrada), «Rutas» (`paths`), «Combates» (`fights`), «Saqueo» (`loot`) y «Al aparecer» (`spawns`).
   Cada una tiene su color, en el botón, en el mapa y en la lista. Tres tienen además dos maneras de verse, en `#heat-modes` con `button[data-heat-mode="0"]` y `"1"`: Zonas, «Más pisadas» y «Sin pisar»; Rutas, «Caminos» y «Viajes»;
-  Combates, «Dónde se pelea» y «Quién mata a quién». En las otras dos no se ve. Cambiar de manera no pide nada al central.
+  Combates, «Dónde se pelea» y «Quién mata a quién». En las otras dos no se ve. Cambiar de manera no pide nada al central, y al cambiar de vista se empieza por la primera.
 - **K4. Periodo y bases.** `#heat-days` tiene `button[data-heat-days="1"]` «24 h», `"7"` «7 días» (de entrada) y `"30"` «30 días». `#heat-bases` (casilla, «Contar las bases», sin marcar) solo sale en Zonas, Saqueo y Al aparecer. Periodo, horas y
   bases se conservan al cambiar de vista, y todo lo elegido, al ir al terreno o a otro servidor y volver.
 - **K5. Una petición por imagen.** Cada cambio de vista, periodo, horas, comparar o bases pide una respuesta, siempre con `tz`, la zona del navegador, y manda la última pedida, conteste cuando conteste; la anterior se cancela. Mientras

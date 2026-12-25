@@ -451,7 +451,7 @@ En la tarjeta grande del mapa, una segunda pestaña enseña qué hace la gente e
 - `view`: `zones`, `paths`, `fights`, `loot` o `spawns`. `days`: 1, 7 o 30. `start` y `end`: horas del reloj en la zona `tz`, de 0 a 24; `start=18&end=23` son las 18, 19, 20, 21 y 22, y `start=22&end=4` pasa por medianoche.
 - `compare=1` añade los `days` días de antes (en `paths` no hace nada). Si no están enteros y ya contados, contesta como sin él, con `compare` a `false`. `bases=1` cuenta también las bases en `zones`, `loot` y `spawns`: sin él, lo que está a menos de 100 m de una bandera no sale.
 - `frames=1` contesta `{"frames": [24 respuestas]}`, cada una igual que sin `frames`: la primera de 0 a 2, la segunda de 1 a 3… y la última de 23 a 1.
-- 400 con `{ok: false, error}` si algún valor no vale; 404 si no existe el servidor.
+- 400 con `{ok: false, error}` si algún valor no vale (si no es ni un número, el 422 de FastAPI); 404 si no existe el servidor.
 
 ```
 { server_id, view, days, from, to, compare, bases,

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from sgpanel import audit, incidents
+from sgpanel.central import player_history
 from sgpanel.identity import steam64_to_uid
 from sgpanel.sources import serverlog
 
@@ -32,12 +33,14 @@ from .history_helpers import (  # noqa: F401 - `bench` es una fixture
     Bench,
     bench,
     connected,
+    died,
     disconnected,
     emote,
     here,
     killed,
     kinds,
     log,
+    spawned,
     who,
 )
 
@@ -704,6 +707,98 @@ def test_the_central_fills_in_the_account_of_an_event(bench: Bench) -> None:
     assert body["matched"] == 1 and body["events"][0]["steam64"] == ANA
     everyone = bench.client.get("/api/servers/nexo-1/server-events").json()
     assert [event["steam64"] for event in everyone["events"]] == ["", ANA]
+
+
+# -- lo ya calculado ---------------------------------------------------------
+
+
+@pytest.fixture
+def counted(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """De quién se calcula la historia entera, cada vez que se hace. Aquí se guarda la de cualquiera."""
+    monkeypatch.setattr(player_history, "KEEP_FROM", 1)
+    seen: list[str] = []
+    real = bench.central.player_history._tell
+
+    def tell(central: Any, server_id: str, steam64: str, include_incidents: bool) -> Any:
+        seen.append(steam64)
+        return real(central, server_id, steam64, include_incidents)
+
+    monkeypatch.setattr(bench.central.player_history, "_tell", tell)
+    return seen
+
+
+def test_a_kept_history_says_the_same_as_a_new_one(bench: Bench, counted: list[str]) -> None:
+    t0 = bench.clock()
+    group = group_row([member(1, "Ana"), member(2)], leader=2)
+    bench.photo(here(ANA, 1000.0, 2000.0), events=[connected(t0), spawned(t0 + 1, 1000.0, 2000.0)])
+    bench.walk(20)
+    bench.photo(here(ANA, 4600.0, 2000.0), groups=[group], events=[killed(bench.clock(), BERTO, ANA), emote(bench.clock())])
+    bench.walk(10, x=5000.0)
+    bench.photo(events=[died(bench.clock(), 6800.0, 2000.0), disconnected(bench.clock() + 5)])
+    bench.clock.advance(26 * 3600)
+    bench.photo(here(ANA, 3000.0, 3000.0), events=[connected(bench.clock()), spawned(bench.clock() + 1, 3000.0, 3000.0)])
+    bench.walk(15, x=3000.0)
+    counted.clear()
+
+    whole = bench.history()
+    windows: list[dict[str, Any]] = [{}, {"last": "day"}, {"last": "run"}, {"last": "session"}, {"since": 0}, {"until": t0 + 700}]
+    windows += [{"since": row["since"], "until": row["until"]} for row in whole["days"] + whole["runs"]]
+    windows += [{"since": row["start"], "until": row["end"] or bench.clock()} for row in whole["sessions"]]
+    windows += [{**window, "tz": "Pacific/Auckland"} for window in windows]
+    assert len(whole["days"]) == 2 and len(whole["runs"]) >= 2 and len(whole["sessions"]) == 2
+    kept = [bench.history(**window) for window in windows]
+    assert counted == [ANA], "la historia guardada no se ha reutilizado"
+    assert kept == [bench.history(**window, fresh=1) for window in windows]
+    assert len(counted) == 1 + len(windows)
+
+
+def test_what_is_happening_now_is_kept_for_a_moment(bench: Bench, counted: list[str]) -> None:
+    bench.photo(events=[connected(bench.clock())])
+    assert kinds(bench.history()) == ["connected"]
+    bench.clock.advance(5)
+    bench.photo(events=[emote(bench.clock())])
+    assert kinds(bench.history()) == ["connected"]
+    assert kinds(bench.history(fresh=1)) == ["connected", "emote"]
+    bench.clock.advance(player_history.LIVE_SECONDS + 1)
+    bench.photo(events=[disconnected(bench.clock())])
+    assert kinds(bench.history()) == ["connected", "emote", "disconnected"]
+
+
+def test_a_finished_window_is_kept_for_longer(bench: Bench, counted: list[str]) -> None:
+    t0 = bench.clock()
+    bench.photo(events=[connected(t0), disconnected(t0 + 60)])
+    window = {"since": t0, "until": t0 + 60}
+    # Recién acabado, aún puede llegar una línea suya: vale lo mismo que lo de ahora.
+    bench.clock.advance(60 + player_history.LATE_SECONDS - 1)
+    bench.history(**window)
+    bench.clock.advance(player_history.LIVE_SECONDS + 1)
+    bench.history(**window)
+    assert len(counted) == 2
+    bench.clock.advance(player_history.KEEP_SECONDS)
+    bench.history(**window)
+    assert len(counted) == 2, "un tramo acabado no cambia: no hacía falta calcularlo otra vez"
+    bench.history()
+    assert len(counted) == 3, "para lo de ahora no vale lo de hace diez minutos"
+    bench.clock.advance(player_history.KEEP_SECONDS + 1)
+    bench.history(**window)
+    assert len(counted) == 4
+
+
+def test_kept_histories_have_a_limit(bench: Bench, counted: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    now = bench.clock()
+    bench.photo(events=[emote(now + n, who_) for who_ in (ANA, BERTO, EVA) for n in range(10)])
+    monkeypatch.setattr(player_history, "KEEP_ROWS", 20)
+    for steam64 in (ANA, BERTO, ANA, EVA, ANA, BERTO):
+        bench.history(steam64)
+    # Al llegar Eva sobra la de Ana, la más antigua; al volver Ana, la de Berto.
+    assert counted == [ANA, BERTO, EVA, ANA, BERTO]
+    monkeypatch.setattr(player_history, "KEEP_FROM", 11)
+    bench.history(EVA, fresh=1)
+    bench.history(EVA)
+    assert counted[5:] == [EVA, EVA], "una historia corta no se guarda"
+    bench.clock.advance(player_history.KEEP_SECONDS + 1)
+    bench.central.evaluate_incidents()
+    assert not bench.central.player_history._told, "el ciclo de reglas suelta las que ya no valen"
 
 
 # -- caducidad -------------------------------------------------------------

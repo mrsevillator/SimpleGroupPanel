@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from ..config import STEAM64_RE
 from ..deps import Principal, require_perm
+from ..turns import compute_in_turn
 from .routes import _server_or_404
 
 router = APIRouter()
@@ -41,9 +40,10 @@ async def api_player_history(
     until: str | None = None,
     last: str | None = None,
     tz: str | None = None,
+    fresh: bool = False,
     principal: Principal = Depends(require_perm("map.view")),
-) -> JSONResponse:
-    """Sesiones, recorrido y eventos de un jugador (horas en epoch, segundos)."""
+) -> Response:
+    """Sesiones, recorrido y eventos de un jugador (horas en epoch, segundos). `fresh`: sin reutilizar lo ya calculado."""
     server = _server_or_404(request, server_id)
     if not STEAM64_RE.fullmatch(steam64):
         return _invalid("Steam64 inválido")
@@ -61,15 +61,21 @@ async def api_player_history(
     if since_value is not None and until_value is not None and since_value > until_value:
         return _invalid("since no puede ser mayor que until")
     central = request.app.state.central
-    body: dict[str, Any] = await asyncio.to_thread(
-        central.player_history.history,
-        central,
-        server.id,
-        steam64,
-        since=since_value,
-        until=until_value,
-        include_incidents=principal.has("incidents.view"),
-        last=last_value,
-        tz=tz,
-    )
-    return JSONResponse(body)
+
+    def tell() -> JSONResponse:
+        # También el JSON se escribe aquí: con un día entero no es poco.
+        return JSONResponse(
+            central.player_history.history(
+                central,
+                server.id,
+                steam64,
+                since=since_value,
+                until=until_value,
+                include_incidents=principal.has("incidents.view"),
+                last=last_value,
+                tz=tz,
+                fresh=fresh,
+            )
+        )
+
+    return await compute_in_turn(request, tell) or Response(status_code=499)

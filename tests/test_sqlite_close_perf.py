@@ -176,7 +176,9 @@ def _assert_no_real_closes(closes: list[float], label: str) -> None:
     )
 
 
-def test_lectura_de_eventos_durante_la_purga_de_server_events(tmp_path: Path, timed_connect, capsys):
+def test_lectura_de_eventos_durante_la_purga_de_server_events(tmp_path: Path, timed_connect, capsys, monkeypatch):
+    # Trozos diez veces mayores que los de verdad: aquí interesa el escritor más pesado.
+    monkeypatch.setattr("sgpanel.central.store.PURGE_ROWS", 20_000)
     store, _cfg = _store(tmp_path)
     _fill_server_events(store.db_path, ROWS, received_at=T0 - 40 * 86400)
     before = len(timed_connect)

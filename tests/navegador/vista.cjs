@@ -1397,6 +1397,8 @@ bench("LA HISTORIA, DE UN VISTAZO (V1 a V20)", async ({ open, part }) => {
       const row = await chosenRow(p), li = norm(await text(p, '#history-steps li[data-step="6"]'));
       check(/cogió Caja 110/.test(row.text), "al actualizar con un paso recortado abierto sigue elegido el mismo evento; se vio: " + (row.text || "ninguno"));
       check(/101 a 120 de 120/.test(li), "y en la misma página; se vio: " + li.slice(0, 80));
+      const fresh = routeCalls(p).map((c) => new URLSearchParams(c.search).get("fresh"));
+      check(fresh.every((value, i) => value === (i === n ? "1" : null)), "«Actualizar» pide la historia calculada de nuevo (fresh=1), y nada más lo pide; se vio: " + JSON.stringify(fresh));
     } finally { await p.close(); }
   });
 

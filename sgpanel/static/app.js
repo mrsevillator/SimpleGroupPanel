@@ -5605,7 +5605,8 @@ async function loadComparison(key, keep = false) {
   let results, sessions;
   // El final de un tramo cerrado no da la hora actual de las sesiones abiertas.
   if (!session || keep || all || session.end == null) {
-    results = await fetchHistories(h, null, controller.signal);
+    // El central guarda un rato lo ya calculado: al actualizar se le pide de nuevo.
+    results = await fetchHistories(h, keep ? { fresh: 1 } : null, controller.signal);
     if (!current()) return;
     if (results.some(r => r.data)) h.latest = 0;
     sessions = collectHistorySessions(h, results);
@@ -6153,6 +6154,7 @@ async function loadHistoryPeriod(period, span, keep = false) {
   }
   const controller = h.controller = new AbortController();
   const query = span ? historyWindow(span) : { last: period === "days" ? "day" : "run" };
+  if (keep) query.fresh = 1;
   let [{ data }] = await fetchHistories(h, { ...query, tz: h.zone }, controller.signal);
   if (h !== playerHistory || controller !== h.controller) return;
   // El intervalo abierto puede haber terminado entre consultas e incluir ya el siguiente.

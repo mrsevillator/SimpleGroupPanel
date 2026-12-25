@@ -53,18 +53,21 @@ def pytest_collection_modifyitems(config, items):
 
 
 _WRITES = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|BEGIN\s+IMMEDIATE)\b", re.IGNORECASE)
+#: Crecen con cada línea del registro: con un millón de filas, leerlas son segundos.
+_HUGE = re.compile(r"\b(FROM|JOIN)\s+(server_events|player_positions)\b", re.IGNORECASE)
 
 
 @pytest.fixture(autouse=True)
 def writes_on_the_loop(monkeypatch):
-    """Ninguna ruta escribe en la base desde el bucle de eventos: con el disco parado, pararía el panel entero.
+    """Ninguna ruta escribe en la base, ni lee las tablas enormes, desde el bucle de eventos: pararía el panel entero.
 
-    Si una prueba acaba en error por esto, la ruta que nombra tiene que escribir por turnos (`sgpanel/turns.py`).
+    Si una prueba acaba en error por esto, la ruta que nombra tiene que hacerlo en otro hilo: lo que escribe, por
+    turnos (`sgpanel/turns.py`); lo que solo lee, con `def` en vez de `async def`.
     """
     seen: list[str] = []
 
     def note(sql: str) -> None:
-        if not _WRITES.match(sql):
+        if not (_WRITES.match(sql) or _HUGE.search(sql)):
             return
         try:
             asyncio.get_running_loop()
@@ -89,7 +92,7 @@ def writes_on_the_loop(monkeypatch):
 
     monkeypatch.setattr(sqlite3, "connect", traced)
     yield seen
-    assert not seen, "escrito desde el bucle de eventos:\n" + "\n".join(sorted(set(seen)))
+    assert not seen, "desde el bucle de eventos:\n" + "\n".join(sorted(set(seen)))
 
 
 @pytest.fixture(autouse=True)

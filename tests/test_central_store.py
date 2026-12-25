@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from sgpanel import audit, users
@@ -149,8 +150,54 @@ def test_events_retention_deletes_old_rows(tmp_path: Path):
     assert store.server_events_count("nexo-1") == 1
 
     now[0] = T0 + 2 * 86400.0
+    # Guardar una foto no espera a la purga: la pasa el ciclo de reglas del central.
     store.apply_snapshot(snapshot_payload("nexo-1", sent_at=now[0]))
+    assert store.server_events_count("nexo-1") == 1
+    store.purge_events(now[0])
     assert store.server_events_count("nexo-1") == 0
+
+
+def test_the_purge_spares_what_is_not_old_yet(tmp_path: Path, monkeypatch):
+    """Borra a trozos, por número de fila: si el reloj del equipo ha ido hacia atrás, entre dos viejas hay una nueva."""
+    monkeypatch.setattr("sgpanel.central.store.PURGE_ROWS", 2)
+    cfg = make_central_config(tmp_path, central={"events_retention_days": 1})
+    now = [T0]
+    store = Store(cfg.db_path, central_config.load(cfg), clock=lambda: now[0])
+    for number, day in enumerate((0, 5, 0, 0, 5, 0, 0)):
+        now[0] = T0 + day * 86400.0
+        body = snapshot_payload("nexo-1", sent_at=T0)
+        line = {"t": T0 + number, "category": "item", "raw": f"{number}: día {day}", "cursor": f"e{number}"}
+        body["events"] = {"after": None, "items": [line], "cursor": None}
+        store.apply_snapshot(body)
+    store.purge_events(T0 + 5 * 86400.0)
+    assert [event["raw"] for event in store.events("nexo-1")["events"]] == ["4: día 5", "1: día 5"]
+
+
+def test_others_can_write_while_the_purge_rests(tmp_path: Path, monkeypatch):
+    """Borrar lo de un día son segundos. Entre trozo y trozo suelta la base el rato que SQLite tarda en volver a mirar."""
+    monkeypatch.setattr("sgpanel.central.store.PURGE_ROWS", 4)
+    cfg = make_central_config(tmp_path, central={"events_retention_days": 1})
+    store = Store(cfg.db_path, central_config.load(cfg), clock=lambda: T0)
+    body = snapshot_payload("nexo-1", sent_at=T0)
+    lines = [{"t": T0 + n, "category": "item", "raw": f"línea {n}", "cursor": f"e{n}"} for n in range(10)]
+    body["events"] = {"after": None, "items": lines, "cursor": None}
+    store.apply_snapshot(body)
+    left: list[int] = []
+
+    def rest(seconds: float) -> None:
+        assert seconds >= 0.1
+        other = sqlite3.connect(cfg.db_path, timeout=0)
+        try:
+            other.execute("CREATE TABLE IF NOT EXISTS notes (x)")
+            other.execute("INSERT INTO notes VALUES (1)")
+            other.commit()
+        finally:
+            other.close()
+        left.append(store.server_events_count("nexo-1"))
+
+    monkeypatch.setattr("sgpanel.central.store.time.sleep", rest)
+    store.purge_events(T0 + 2 * 86400.0)
+    assert left == [6, 2, 0]
 
 
 def test_old_agent_disconnections_get_their_own_category(tmp_path: Path):

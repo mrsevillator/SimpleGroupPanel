@@ -538,7 +538,10 @@ body:has(dialog[open]) { overflow: hidden; }
   .group-story .nowrap { white-space: normal; }
   .group-online li { padding-block: 0; }
 }
-#groups-tools { display: flex; flex: 1 1 440px; flex-wrap: wrap; align-items: center; gap: var(--s2); max-width: 520px; }
+#groups-tools { display: flex; flex: 1 1 440px; flex-wrap: wrap; align-items: center; gap: var(--s2); max-width: 700px; }
+.groups-online { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.groups-online input { width: 16px; height: 16px; accent-color: var(--accent); }
+.groups-online:has(:disabled) { color: var(--dim); cursor: default; }
 #groups-tools .search { flex: 1 1 200px; min-width: 0; }
 #groups-tier { min-height: 31px; padding: 4px 8px; border: 1px solid var(--edge); background: var(--inset); color: var(--text); }
 .num .storage-missing { display: inline-block; max-width: 12ch; white-space: normal; line-height: 1.35; }

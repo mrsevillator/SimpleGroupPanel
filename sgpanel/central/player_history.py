@@ -6,6 +6,10 @@ La posición en vivo de cada foto (el mod, `live_position`) se guarda en
 los eventos de `GET /api/servers/{id}/players/{steam64}/history` se deducen de
 esas huellas y de los eventos del servidor (`server_events`). La ruta, los días,
 las runs y los pasos los cuenta `player_route` con esas mismas huellas.
+
+Contar los 30 días de alguien que juega mucho son segundos de CPU, y lo único que cambia
+entre un día y otro, o entre las dos lecturas de una comparación, es el tramo: lo calculado
+se guarda un rato (`Told`).
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import math
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,6 +52,15 @@ STILL_SECONDS = 300.0
 HOLE_SECONDS = 15.0 * 60.0
 TRACE_MARGIN = 60.0
 MAX_EVENTS = 2000
+
+#: Con menos filas que estas, calcularlo otra vez no se nota. De las demás se guardan unas pocas historias.
+KEEP_FROM = 5_000
+KEEP_ROWS = 150_000
+#: Cuánto vale lo guardado para lo que aún está pasando y para un tramo que ya había acabado.
+LIVE_SECONDS = 20.0
+KEEP_SECONDS = 600.0
+#: Lo que puede tardar en llegar una línea del registro.
+LATE_SECONDS = 120.0
 
 #: Cambios de grupo que salen en la historia del jugador.
 GROUP_KINDS = ("joined", "left", "created", "dissolved", "leader")
@@ -87,6 +101,22 @@ def _parse_iso(value: Any) -> float | None:
     return moment.timestamp()
 
 
+@dataclass(slots=True)
+class Told:
+    """La historia de un jugador antes de recortarla al tramo que se pida."""
+
+    now: float
+    latest: float
+    rows: int
+    name: str
+    own: list[dict[str, Any]]
+    killer_events: list[dict[str, Any]]
+    groups: list[dict[str, Any]]
+    incidents: list[dict[str, Any]]
+    sessions: list[dict[str, Any]]
+    route: player_route.Route
+
+
 class PlayerHistory:
     """Recorrido de los jugadores y consulta de su historia."""
 
@@ -102,6 +132,8 @@ class PlayerHistory:
         self._lock = threading.Lock()
         self._last: dict[tuple[str, int], tuple[int, int, int]] = {}
         self._last_purge_day = ""
+        self._told: dict[tuple[str, str, bool], Told] = {}
+        self._told_lock = threading.Lock()
         conn = audit.connect(self.db_path)
         try:
             conn.executescript(SCHEMA)
@@ -195,7 +227,8 @@ class PlayerHistory:
             self._last.update(pending)
 
     def purge(self, now: float) -> None:
-        """Caduca los puntos igual que los eventos: una pasada por día UTC."""
+        """Caduca los puntos igual que los eventos, una pasada por día UTC, y suelta las historias guardadas de hace rato."""
+        self._drop_old(float(now))
         day = str(int(float(now) // 86400.0))
         with self._lock:
             if day == self._last_purge_day:
@@ -223,11 +256,84 @@ class PlayerHistory:
         include_incidents: bool,
         last: str | None = None,
         tz: str | None = None,
+        fresh: bool = False,
     ) -> dict[str, Any]:
         """Cuerpo JSON de la ruta de historia (ver `player_history_routes`)."""
-        now = float(self._clock())
+        key = (server_id, steam64, include_incidents)
+        told = None if fresh else self._recall(key, until)
+        if told is None:
+            told = self._tell(central, *key)
+            self._keep(key, told)
+        route = told.route
+        tz_name, zone = player_route.zone_of(tz)
+        days, runs = route.day_rows(zone), route.run_rows()
+        if last in ("day", "run"):
+            newest = next(iter(days if last == "day" else runs), {})
+            window_since, window_until = newest.get("since"), newest.get("until")
+        else:
+            window_since, window_until = self._window(since, until, told.sessions, told.latest)
+        # Sin nadie que lo haya visto no hay ventana: vale una en la que no cabe nada.
+        window = (math.inf, math.inf) if window_since is None else (window_since, window_until)
+        track, cuts, guesses = route.track(*window)
+        steps, stop_seconds = route.steps(*window)
+        events, truncated = self._window_events(
+            [event for event in told.own if not player_route.is_listed(event)],
+            told.killer_events,
+            told.groups,
+            told.incidents,
+            window_since,
+            window_until,
+        )
         retention_days = float(self.spec.events_retention_days)
-        cutoff = now - retention_days * 86400.0
+        return {
+            "server_id": server_id,
+            "steam64": steam64,
+            "name": told.name,
+            "retention_days": retention_days if retention_days % 1 else int(retention_days),
+            "since": window_since,
+            "until": window_until,
+            "tz": tz_name,
+            "track_since": route.t[0] if route.t else None,
+            "truncated": truncated,
+            "sessions": told.sessions,
+            "days": days,
+            "runs": runs,
+            "track": track,
+            "cuts": cuts,
+            "guesses": guesses,
+            "steps": steps,
+            "stop_seconds": stop_seconds,
+            "events": events,
+        }
+
+    def _recall(self, key: tuple[str, str, bool], until: float | None) -> Told | None:
+        """Lo guardado, si aún vale: es de hace nada o el tramo ya había acabado cuando se calculó."""
+        with self._told_lock:
+            told = self._told.get(key)
+        if told is None:
+            return None
+        ended = until is not None and until <= told.now - LATE_SECONDS
+        return told if abs(self._clock() - told.now) <= (KEEP_SECONDS if ended else LIVE_SECONDS) else None
+
+    def _keep(self, key: tuple[str, str, bool], told: Told) -> None:
+        """Guarda lo que costó calcular. Si no cabe todo, sobra lo más antiguo."""
+        with self._told_lock:
+            self._told.pop(key, None)
+            if told.rows < KEEP_FROM:
+                return
+            self._told[key] = told
+            while len(self._told) > 1 and sum(kept.rows for kept in self._told.values()) > KEEP_ROWS:
+                del self._told[next(iter(self._told))]
+
+    def _drop_old(self, now: float) -> None:
+        with self._told_lock:
+            for key in [key for key, told in self._told.items() if abs(now - told.now) > KEEP_SECONDS]:
+                del self._told[key]
+
+    def _tell(self, central: Any, server_id: str, steam64: str, include_incidents: bool) -> Told:
+        """Todo lo que no depende del tramo: sus eventos, sus sesiones y su ruta, de lo guardado entero."""
+        now = float(self._clock())
+        cutoff = now - float(self.spec.events_retention_days) * 86400.0
         uid = steam64_to_uid(steam64)
         steam_int = int(steam64)
         conn = audit.connect(self.db_path)
@@ -344,48 +450,18 @@ class PlayerHistory:
             world_size=world_size,
             now=latest,
         )
-        tz_name, zone = player_route.zone_of(tz)
-        days, runs = route.day_rows(zone), route.run_rows()
-        if last in ("day", "run"):
-            newest = next(iter(days if last == "day" else runs), {})
-            window_since, window_until = newest.get("since"), newest.get("until")
-        else:
-            window_since, window_until = self._window(since, until, sessions, latest)
-        # Sin nadie que lo haya visto no hay ventana: vale una en la que no cabe nada.
-        window = (math.inf, math.inf) if window_since is None else (window_since, window_until)
-        track, cuts, guesses = route.track(*window)
-        steps, stop_seconds = route.steps(*window)
-        events, truncated = self._window_events(
-            [event for event in own if not player_route.is_listed(event)],
-            killer_events,
-            groups,
-            incidents,
-            window_since,
-            window_until,
+        return Told(
+            now=now,
+            latest=latest,
+            rows=len(own_rows) + len(point_rows),
+            name=self._player_name(central, server_id, steam64, last_event_name),
+            own=own,
+            killer_events=killer_events,
+            groups=groups,
+            incidents=incidents,
+            sessions=sessions,
+            route=route,
         )
-        name = self._player_name(
-            central, server_id, steam64, last_event_name
-        )
-        return {
-            "server_id": server_id,
-            "steam64": steam64,
-            "name": name,
-            "retention_days": retention_days if retention_days % 1 else int(retention_days),
-            "since": window_since,
-            "until": window_until,
-            "tz": tz_name,
-            "track_since": route.t[0] if route.t else None,
-            "truncated": truncated,
-            "sessions": sessions,
-            "days": days,
-            "runs": runs,
-            "track": track,
-            "cuts": cuts,
-            "guesses": guesses,
-            "steps": steps,
-            "stop_seconds": stop_seconds,
-            "events": events,
-        }
 
     @staticmethod
     def _photo(central: Any, server_id: str) -> dict[str, Any]:

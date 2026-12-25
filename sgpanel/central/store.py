@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import audit
+from ..identity import IdentityError, steam64_to_uid
 from ..sources.serverlog import CATEGORIES
 from .config import CentralSpec
 
@@ -65,6 +66,9 @@ CREATE INDEX IF NOT EXISTS idx_server_events_uid
     );
 CREATE INDEX IF NOT EXISTS idx_server_events_deaths
     ON server_events(server_id, at) WHERE category = 'death';
+-- Cuántos hay de cada tipo y la página de un tipo, sin abrir las demás filas.
+CREATE INDEX IF NOT EXISTS idx_server_events_category
+    ON server_events(server_id, category, at);
 
 CREATE TABLE IF NOT EXISTS agent_incidents (
     server_id   TEXT NOT NULL,
@@ -115,6 +119,14 @@ MAX_EVENT_PAGE = 5000
 
 #: Campos del evento en los que busca `q` (el contrato excluye `raw` y `uid`).
 SEARCH_FIELDS: tuple[str, ...] = ("name", "steam64", "text")
+
+#: El UID de un evento, escrito como en `idx_server_events_uid`: solo así SQLite usa ese índice.
+EVENT_UID = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.uid')"
+
+#: Filas que borra de una vez la purga, y lo que descansa después: es cuando escriben los demás. SQLite mira
+#: si puede cada 100 ms como mucho; con menos hueco, quien espera podría no entrar nunca.
+PURGE_ROWS = 2000
+PURGE_PAUSE = 0.1
 
 #: Longitud máxima de `q` (más largo -> 400, contrato v2.2).
 MAX_EVENT_QUERY = 100
@@ -167,10 +179,12 @@ def init_db(db_path: str | Path) -> None:
         conn.executescript(SCHEMA)
         # Hasta 2.0.0a11 la desconexión iba en `connection`. Idempotente; el código anterior lee
         # `disconnection` como categoría desconocida y la pinta como «Otros», sin perder la fila.
+        # Con el servidor, SQLite usa el índice por tipo y no lee la tabla entera en cada arranque.
         conn.execute(
             "UPDATE server_events SET category = 'disconnection', "
             "payload = json_set(payload, '$.category', 'disconnection') "
-            "WHERE category = 'connection' AND json_valid(payload) "
+            "WHERE server_id IN (SELECT DISTINCT server_id FROM server_events) "
+            "AND category = 'connection' AND json_valid(payload) "
             "AND json_extract(payload, '$.kind') = 'disconnected'"
         )
         conn.commit()
@@ -235,6 +249,11 @@ class Store:
         init_db(self.db_path)
         self._snapshots: dict[str, dict[str, Any]] = self._load_snapshots()
         self._last_purge_day = ""
+        self._purge_lock = threading.Lock()
+        #: Por servidor, hasta qué fila se ha contado y cuántos eventos hay de cada tipo.
+        self._counts: dict[str, tuple[int, dict[str, int]]] = {}
+        self._purges = 0
+        self._counts_lock = threading.Lock()
 
     # -- carga inicial ----------------------------------------------------
     def _load_snapshots(self) -> dict[str, dict[str, Any]]:
@@ -401,7 +420,6 @@ class Store:
                 "map": copy.deepcopy(map_doc),
                 "events_cursor": stored,
             }
-            self._purge_events_locked(now)
             return stored
 
     # -- lectura ----------------------------------------------------------
@@ -491,25 +509,37 @@ class Store:
         `next_before` es el cursor de `before` del último evento de la página
         cuando quedan más, o `None`. La paginación va por `(at, id)`: estable
         con varios eventos en el mismo segundo.
+
+        Con un millón de filas, mirarlas todas son segundos: nunca desde el bucle de eventos.
         """
         size = max(0, min(int(limit), MAX_EVENT_PAGE))
+        selected = list(dict.fromkeys(str(name) for name in (categories or ()) if str(name)))
+        if category:
+            selected = [str(category)]
         clauses = ["server_id = ?"]
         params: list[Any] = [server_id]
+        # SQLite elige el índice a ojo y con tantas filas equivocarse son segundos: aquí se le dice cuál.
+        index = "idx_server_events_at"
+        if steam64:
+            # El UID solo depende de la cuenta. Se miran también las filas que no lo llevan.
+            index = "idx_server_events_uid"
+            try:
+                uid = steam64_to_uid(steam64)
+            except IdentityError:
+                uid = ""
+            clauses = [
+                f"((server_id = ? AND {EVENT_UID} IN (?, '')) OR (server_id = ? AND {EVENT_UID} IS NULL))",
+                "json_extract(payload, '$.steam64') = ?",
+            ]
+            params = [server_id, uid, server_id, str(steam64)]
+        elif selected:
+            index = "idx_server_events_category"
         if since is not None:
             clauses.append("at >= ?")
             params.append(float(since))
         if until is not None:
             clauses.append("at <= ?")
             params.append(float(until))
-        selected = [str(name) for name in (categories or ()) if str(name)]
-        if category:
-            selected = [str(category)]
-        if selected:
-            clauses.append(f"category IN ({', '.join('?' * len(selected))})")
-            params.extend(selected)
-        if steam64:
-            clauses.append("json_extract(payload, '$.steam64') = ?")
-            params.append(str(steam64))
         if q:
             # `lower` de SQLite solo pliega A-Z (sin acentos): basta para el
             # contrato y evita una función de Python por fila (100 000 filas).
@@ -517,36 +547,50 @@ class Store:
                 f"instr(lower(coalesce(json_extract(payload, '$.{field}'), '')), lower(?)) > 0"
                 for field in SEARCH_FIELDS
             )
+            if q.isprintable() and not set(q) & {'"', "\\"}:
+                # Tal cual está en la línea: descartar así las que no lo llevan ahorra abrir su JSON.
+                clauses.append("instr(lower(payload), lower(?)) > 0")
+                params.append(str(q))
             clauses.append(f"({search})")
             params.extend([str(q)] * len(SEARCH_FIELDS))
-        paged = list(clauses)
-        paged_params = list(params)
+        unfiltered = clauses == ["server_id = ?"]
+        of_type = f"category IN ({', '.join('?' * len(selected))})"
+        paged, paged_params = list(clauses), list(params)
         if before:
-            at, event_id = decode_before(before)
-            paged.append("(at < ? OR (at = ? AND id < ?))")
-            paged_params.extend([at, at, event_id])
+            paged.append("(at, id) < (?, ?)")
+            paged_params.extend(decode_before(before))
         conn = audit.connect(self.db_path)
-        try:
-            counts = {
-                str(row["category"]): int(row["total"])
-                for row in conn.execute(
-                    "SELECT category, COUNT(*) AS total FROM server_events "
-                    "WHERE server_id = ? GROUP BY category",
-                    (server_id,),
-                ).fetchall()
-            }
-            matched = int(
-                conn.execute(
-                    f"SELECT COUNT(*) AS total FROM server_events WHERE {' AND '.join(clauses)}",
-                    params,
-                ).fetchone()["total"]
-                or 0
-            )
-            rows = conn.execute(
-                "SELECT payload, at, id FROM server_events "
-                f"WHERE {' AND '.join(paged)} ORDER BY at DESC, id DESC LIMIT ?",
-                (*paged_params, size + 1),
+
+        def page(condition: str = "1", *values: str) -> list[Any]:
+            return conn.execute(
+                f"SELECT payload, at, id FROM server_events INDEXED BY {index} "
+                f"WHERE {' AND '.join(paged)} AND {condition} ORDER BY at DESC, id DESC LIMIT ?",
+                (*paged_params, *values, size + 1),
             ).fetchall()
+
+        try:
+            counts = self._category_counts(conn, server_id)
+            if unfiltered:
+                matched = sum(total for name, total in counts.items() if not selected or name in selected)
+            else:
+                matched = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS total FROM server_events INDEXED BY {index} "
+                        f"WHERE {' AND '.join(clauses)} AND {of_type if selected else '1'}",
+                        (*params, *selected),
+                    ).fetchone()["total"]
+                    or 0
+                )
+            if not matched:
+                rows = []
+            elif steam64 and selected:
+                rows = page(of_type, *selected)
+            elif selected:
+                # Cada tipo está en orden en el índice; todos juntos, no: se pide una página de cada uno.
+                rows = [row for name in selected for row in page("category = ?", name)]
+                rows = sorted(rows, key=lambda row: (row["at"], row["id"]), reverse=True)[: size + 1]
+            else:
+                rows = page()
         finally:
             conn.close()
         next_before = None
@@ -566,6 +610,41 @@ class Store:
             "next_before": next_before,
         }
 
+    def _category_counts(self, conn: Any, server_id: str) -> dict[str, int]:
+        """Cuántos eventos guardados hay de cada tipo, contando solo los que han llegado desde la última vez.
+
+        Cada mapa abierto lo pregunta cada 15 s y contarlos todos, con un millón, son segundos. Los números de
+        fila solo suben, así que nada nuevo queda por debajo de `top`; lo que se borra, lo borra la purga.
+        """
+        with self._counts_lock:
+            purges = self._purges
+            known = self._counts.get(server_id)
+        top = int(conn.execute("SELECT MAX(id) AS top FROM server_events").fetchone()["top"] or 0)
+        last, counts = known or (0, {})
+        if known is None:
+            rows = conn.execute(
+                "SELECT category, COUNT(*) AS total FROM server_events INDEXED BY idx_server_events_category "
+                "WHERE server_id = ? AND id <= ? GROUP BY category",
+                (server_id, top),
+            ).fetchall()
+        elif top > last:
+            rows = conn.execute(
+                "SELECT category, COUNT(*) AS total FROM server_events NOT INDEXED "
+                "WHERE id > ? AND id <= ? AND server_id = ? GROUP BY category",
+                (last, top, server_id),
+            ).fetchall()
+        else:
+            return counts
+        counts = dict(counts)
+        for row in rows:
+            category = str(row["category"])
+            counts[category] = counts.get(category, 0) + int(row["total"])
+        with self._counts_lock:
+            # Si entretanto ha pasado la purga, esta cuenta lleva filas que ya no están.
+            if purges == self._purges and top >= self._counts.get(server_id, (0, {}))[0]:
+                self._counts[server_id] = (top, counts)
+        return counts
+
     def server_events_count(self, server_id: str) -> int:
         conn = audit.connect(self.db_path)
         try:
@@ -576,24 +655,41 @@ class Store:
             conn.close()
         return int(row["total"] or 0)
 
-    def _purge_events_locked(self, now: float) -> None:
-        """Retención de eventos: una pasada por día UTC (como la auditoría)."""
-        day = str(int(float(now) // 86400.0))
-        if day == self._last_purge_day:
-            return
-        cutoff = float(now) - float(self.spec.events_retention_days) * 86400.0
-        conn = audit.connect(self.db_path)
-        try:
-            conn.execute("DELETE FROM server_events WHERE received_at < ?", (cutoff,))
-            conn.commit()
-        finally:
-            conn.close()
-        self._last_purge_day = day
-
     def purge_events(self, now: float) -> None:
-        """Aplica la retención de eventos (el central lo hace en cada ciclo de reglas)."""
-        with self._lock:
-            self._purge_events_locked(float(now))
+        """Retención de eventos: una pasada por día UTC, en el ciclo de reglas del central.
+
+        A trozos: borrar de golpe lo de un día tiene la base cogida segundos, y quien quiera escribir entretanto
+        falla a los cinco.
+        """
+        day = str(int(float(now) // 86400.0))
+        if day == self._last_purge_day or not self._purge_lock.acquire(blocking=False):
+            return
+        try:
+            cutoff = float(now) - float(self.spec.events_retention_days) * 86400.0
+            conn = audit.connect(self.db_path)
+            try:
+                old = [
+                    int(row["id"])
+                    for row in conn.execute(
+                        "SELECT id FROM server_events WHERE received_at < ? ORDER BY id", (cutoff,)
+                    )
+                ]
+                for start in range(0, len(old), PURGE_ROWS):
+                    part = old[start : start + PURGE_ROWS]
+                    conn.execute(
+                        "DELETE FROM server_events WHERE id BETWEEN ? AND ? AND received_at < ?",
+                        (part[0], part[-1], cutoff),
+                    )
+                    conn.commit()
+                    time.sleep(PURGE_PAUSE)
+            finally:
+                conn.close()
+                with self._counts_lock:
+                    self._purges += 1
+                    self._counts.clear()
+            self._last_purge_day = day
+        finally:
+            self._purge_lock.release()
 
     # -- incidencias ------------------------------------------------------
     def agent_incidents(self, server_id: str) -> list[dict[str, Any]]:

@@ -2061,7 +2061,7 @@ def api_server_map_loot_tier(
 
 
 @router.get("/api/servers/{server_id}/server-events")
-async def api_server_events(
+def api_server_events(
     server_id: str,
     request: Request,
     since: float | None = None,
@@ -2080,6 +2080,9 @@ async def api_server_events(
     mapa sigue leyendo la misma ruta. `q` busca sin distinguir mayúsculas en
     `name`, `steam64` y `text` (nunca en `raw` ni `uid`); `before` es el cursor
     opaco que devuelve `next_before` en la respuesta anterior.
+
+    `def` y no `async def`: buscar entre un millón de eventos son segundos, y en el bucle
+    pararía el panel para todos.
     """
 
     def invalid(message: str) -> JSONResponse:

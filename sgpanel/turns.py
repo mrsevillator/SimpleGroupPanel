@@ -1,4 +1,4 @@
-"""Lo que escribe a petición de alguien: en un hilo aparte y de uno en uno.
+"""Lo que escribe y lo que tarda en calcularse, a petición de alguien: en un hilo aparte y de uno en uno.
 
 Un handler `async def` corre en el bucle de eventos. Si escribe en la base y el disco se para, el
 panel entero deja de contestar. Aquí espera solo quien ha pedido algo que escribe.
@@ -6,6 +6,9 @@ panel entero deja de contestar. Aquí espera solo quien ha pedido algo que escri
 Hay un hilo y no varios para que las acciones sigan pasando de una en una, como cuando corrían en
 el bucle: entre lo que una comprueba y lo que escribe no se cuela otra (dos clics seguidos no son
 dos órdenes).
+
+Los cálculos largos tienen el suyo. Python solo corre un hilo a la vez: con varios calculando, tardan
+más todos ellos y también el bucle, que es lo que atiende a los demás.
 """
 
 from __future__ import annotations
@@ -17,17 +20,39 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
+from fastapi import Request
 from fastapi.routing import APIRoute
 
 T = TypeVar("T")
 
 _THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgpanel-acciones")
+_LONG = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgpanel-calculos")
 
 
 async def run_in_turn(func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
     """Corre `func` cuando le toque, sin parar el bucle. Para un handler que además espera a alguien."""
     call = functools.partial(func, *args, **kwargs)
     return await asyncio.get_running_loop().run_in_executor(_THREAD, call)
+
+
+async def compute_in_turn(request: Request, func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T | None:
+    """Corre un cálculo largo cuando le toque. Si quien lo pidió se va antes de que empiece, no se hace: None."""
+    job = _LONG.submit(func, *args, **kwargs)
+    result = asyncio.wrap_future(job)
+    leaving = asyncio.ensure_future(_leaves(request))
+    try:
+        await asyncio.wait({result, leaving}, return_when=asyncio.FIRST_COMPLETED)
+        if not result.done() and leaving.exception() is None and job.cancel():
+            return None
+        return await result
+    finally:
+        leaving.cancel()
+
+
+async def _leaves(request: Request) -> None:
+    """Acaba cuando el cliente cuelga. `request.is_disconnected()` no se entera detrás de un `BaseHTTPMiddleware`."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
 
 
 def in_turn(handler: Callable[..., T]) -> Callable[..., Awaitable[T]]:

@@ -506,6 +506,8 @@ bench("COMPARAR", async ({ open, part, recorded }) => {
     check(await p.until(() => queries(p, BERTO).length > asked && queries(p, ANA).length > asked), "«Actualizar» no vuelve a pedir a los dos");
     await page.waitForTimeout(250);
     check(await look() === before, "«Actualizar» mueve la cámara, el tiempo o el evento: " + before + " → " + await look());
+    const fresh = queries(p, BERTO).map((q) => q.get("fresh"));
+    check(fresh.every((value, i) => value === (i === asked ? "1" : null)), "«Actualizar» no pide la historia calculada de nuevo, o algo más lo pide: " + JSON.stringify(fresh));
     await p.close();
   });
 

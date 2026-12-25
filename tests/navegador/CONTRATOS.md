@@ -127,7 +127,7 @@ no dice cuándo caduca. Una persona sin nombre sale con su Steam64.
 
 ## 3. Historia de un jugador en el mapa (`historia.cjs`)
 
-Datos: `GET /api/servers/{id}/players/{steam64}/history?last=&since=&until=&tz=` (permiso `map.view`; horas en epoch, segundos):
+Datos: `GET /api/servers/{id}/players/{steam64}/history?last=&since=&until=&tz=&fresh=` (permiso `map.view`; horas en epoch, segundos):
 
 ```
 {"server_id", "steam64", "name", "retention_days", "since", "until", "track_since", "truncated", "tz", "stop_seconds",
@@ -149,6 +149,9 @@ fuera   {"kind": "away", "since", "until", "why": "offline"|"dead", "events", "c
 Sin `since` ni `until` devuelve la última sesión; con `last=day` o `last=run`, el último día o la última run. Un evento es del último paso que empieza antes o a la vez que él. `events` y `counts` de un
 paso los cuentan todos, aunque no quepan en la respuesta. `tags` dice cómo empieza y cómo acaba la estancia: las de entrada van en el primer sitio de cada rato que
 jugó (`connected` y `spawn` pueden ir juntas) y las de salida, en el último. Una muerte es siempre un sitio aparte, aunque muera donde estaba parado. Lo que significa cada campo lo fija `tests/test_player_route.py`.
+
+Contar los 30 días de quien juega mucho son segundos de CPU. El central los cuenta de uno en uno y los guarda un rato (20 s lo que aún está pasando y 10 min un tramo ya acabado), para que cambiar de día, o las dos lecturas de una comparación,
+no los cuenten otra vez. `fresh=1` los cuenta de nuevo: lo manda «Actualizar» (`#refresh`), y solo en su primera petición. Un central anterior no hace caso de `fresh`.
 
 Con un solo jugador manda la parte 11. H3, H4, H6 y H7 describen la lista de sesiones, la de eventos y la barra tal como siguen al comparar (parte 8).
 
@@ -284,7 +287,7 @@ Se monta encima del modo historia: valen las partes 3 y 6, no la 11. Va igual de
   las capas y el lateral que había antes de comparar. Al cambiar de servidor o de cuenta se olvida también a quien estuviera marcado.
 - **C11. Si falla uno.** Se ve el otro, y `#history-status` dice de quién falta la historia, con «Reintentar» (`#history-retry`). Si fallan los dos, aviso y reintentar. Quien no tiene actividad se dice por su nombre.
   Los avisos de recorrido vacío y de eventos de más (`truncated`) dicen también de quién son.
-- **C12. Actualizar.** `#refresh` vuelve a pedir a los dos sin mover la cámara, el tiempo ni el evento elegido.
+- **C12. Actualizar.** `#refresh` vuelve a pedir a los dos, con `fresh=1`, sin mover la cámara, el tiempo ni el evento elegido.
 - **C13. Permisos.** Sin `map.view` no hay nada de esto. Quien no puede abrir fichas puede comparar, sin enlaces a ellas.
 - **C14. Móvil.** A 360 y 390 px: nada se sale a lo ancho, lo que se pulsa mide 40 × 40 px, ningún texto por debajo de 12 px, y el mapa y `#history-clock` se ven a la vez.
 - **C15. La hora del servidor, al día.** Elegir una sesión abierta o «Todas» pregunta antes, sin tramo, hasta cuándo llegan los datos; nunca se pide un `until` anterior a `since` ni uno viejo. Si entretanto la sesión se
@@ -420,7 +423,7 @@ numeradas, y al lado los mismos pasos en orden. Vale con un solo jugador: al com
 - **V13. Dónde estaba.** Con `#history-clock` a la vista, `#history-cursor` marca dónde estaba a esa hora y `#history-position` da las coordenadas. Entre dos puntos seguidos, la posición intermedia; si ahí se supone, lo dice
   («estimado») y el cursor lleva `is-guess`. En un corte, y mientras estaba fuera o muerto aunque volviera al mismo sitio, se queda en la última conocida, con `is-gap` y «Última conocida hace <cuánto>». Encima de una parada
   deja ver su número. El `aria-valuetext` de `#history-time` dice la hora y dónde estaba. Sin `#history-clock` a la vista no hay cursor.
-- **V14. Actualizar.** `#refresh` vuelve a pedir lo que se ve. Mientras llega se sigue viendo lo anterior; al llegar no cambian la cámara, el paso abierto, el evento elegido, la hora ni el foco, aunque haya pasos nuevos o el
+- **V14. Actualizar.** `#refresh` vuelve a pedir lo que se ve, con `fresh=1`. Mientras llega se sigue viendo lo anterior; al llegar no cambian la cámara, el paso abierto, el evento elegido, la hora ni el foco, aunque haya pasos nuevos o el
   último dure más. Vale también para un paso recortado: el evento elegido y la página siguen ahí cuando llegan los suyos. Si falla, queda lo anterior, con aviso y «Reintentar»; mientras se reintenta, `#history-status` lo dice
   («Actualizando historia…»). Si ese día o esa run se ha cerrado entretanto, se sigue viendo solo eso, con su final: se pide con su `until`. Si ya no está guardada, lo dice y se puede elegir otra.
 - **V15. Lo que falta, se dice.** Sin días: que no hay actividad en los últimos `retention_days` días. Con pasos pero sin ninguna posición: que no hay posiciones para dibujar la ruta; los pasos salen igual. Un paso con más

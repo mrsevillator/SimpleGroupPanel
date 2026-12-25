@@ -1,7 +1,7 @@
-"""Lo que escribe a petición de alguien va en un hilo aparte y de uno en uno (`sgpanel/turns.py`).
+"""Lo que escribe a petición de alguien, y lo que tarda en calcularse, va en un hilo aparte (`sgpanel/turns.py`).
 
-Si el disco se para, espera quien ha pedido algo que escribe; a los demás se les contesta. Que ninguna
-ruta escriba desde el bucle de eventos lo vigila `writes_on_the_loop` (conftest) en todas las pruebas.
+Si el disco se para, o hay que mirar un millón de filas, espera quien lo ha pedido; a los demás se les contesta.
+Que ninguna ruta lo haga desde el bucle de eventos lo vigila `writes_on_the_loop` (conftest) en todas las pruebas.
 """
 
 from __future__ import annotations
@@ -18,9 +18,9 @@ from fastapi.routing import APIRoute
 
 from sgpanel import sessions
 from sgpanel.app import create_app
-from sgpanel.turns import run_in_turn
+from sgpanel.turns import compute_in_turn, run_in_turn
 
-from .central_helpers import TOKEN_A, bearer, central_client, make_central_config, principal, snapshot_payload
+from .central_helpers import OTHER, PLAYER, TOKEN_A, bearer, central_client, make_central_config, principal, snapshot_payload
 from .conftest import ROOT
 from .test_authcore import MEMBER, NOW, OWNER, build_app, open_steam_session, seed_user, steam_config
 from .test_session_check import CSRF, Call
@@ -65,6 +65,133 @@ def test_mientras_una_peticion_espera_al_disco_se_contesta_a_los_demas(tmp_path:
     asyncio.run(main())
 
 
+@pytest.mark.parametrize(
+    "path, owner, slow",
+    [("server-events", "store", "events"), (f"players/{PLAYER}/history", "player_history", "history")],
+)
+def test_mientras_se_miran_muchos_eventos_se_contesta_a_los_demas(tmp_path: Path, monkeypatch, path, owner, slow):
+    """Con 800.000 eventos guardados, cada mapa abierto paraba el panel 16 segundos."""
+    with central_client(make_central_config(tmp_path), principal(owner=True)) as client:
+        sent = client.post("/agent/v1/snapshot", json=snapshot_payload("nexo-1"), headers=bearer(TOKEN_A))
+        assert sent.status_code == 200
+        part = getattr(client.app.state.central, owner)
+        started, go = threading.Event(), threading.Event()
+        real = getattr(part, slow)
+
+        def with_a_million_rows(*args, **kwargs):
+            started.set()
+            go.wait(10)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(part, slow, with_a_million_rows)
+        with ThreadPoolExecutor(2) as admins:
+            held = admins.submit(client.get, f"/api/servers/nexo-1/{path}")
+            try:
+                assert started.wait(10)
+                for other in ("/api/servers", "/api/servers/nexo-1/state", "/api/servers/nexo-1/map"):
+                    assert admins.submit(client.get, other).result(10).status_code == 200, other
+                assert not held.done()
+            finally:
+                go.set()
+            assert held.result(10).status_code == 200
+
+
+class Asked:
+    """Una petición: su cliente espera la respuesta hasta que cuelga (`gone`)."""
+
+    def __init__(self, gone: bool = False) -> None:
+        self.read = False
+        self.gone = asyncio.Event()
+        if gone:
+            self.gone.set()
+
+    async def receive(self) -> dict:
+        if not self.read:
+            self.read = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await self.gone.wait()
+        return {"type": "http.disconnect"}
+
+
+class Unheard:
+    async def receive(self) -> dict:
+        raise RuntimeError("mensaje inesperado")
+
+
+def test_los_calculos_largos_van_de_uno_en_uno_y_sin_los_que_ya_nadie_espera():
+    started, go = threading.Event(), threading.Event()
+    done: list[str] = []
+
+    def first() -> str:
+        started.set()
+        go.wait(10)
+        done.append("primero")
+        return "primero"
+
+    def other(name: str) -> str:
+        done.append(name)
+        return name
+
+    async def main() -> list[str | None]:
+        asked = Asked()
+        running = asyncio.create_task(compute_in_turn(asked, first))
+        assert await asyncio.to_thread(started.wait, 10)
+        # Quien se va con el suyo a medias no lo corta: su resultado puede servirle al siguiente.
+        asked.gone.set()
+        gone = asyncio.create_task(compute_in_turn(Asked(gone=True), other, "abandonado"))
+        # Si no se puede saber si alguien sigue ahí, se le contesta.
+        unknown = asyncio.create_task(compute_in_turn(Unheard(), other, "segundo"))
+        waiting = asyncio.create_task(compute_in_turn(Asked(), other, "último"))
+        assert await asyncio.wait_for(gone, 5) is None
+        assert done == [] and not (running.done() or unknown.done() or waiting.done())
+        go.set()
+        return await asyncio.gather(running, unknown, waiting)
+
+    assert asyncio.run(main()) == ["primero", "segundo", "último"]
+    assert done == ["primero", "segundo", "último"]
+
+
+def test_una_historia_que_ya_nadie_espera_no_se_calcula(tmp_path: Path, monkeypatch):
+    """Con la aplicación entera: por sus middlewares, `request.is_disconnected()` no se entera de que han colgado."""
+    path = "/api/servers/nexo-1/players/{}/history"
+    with central_client(make_central_config(tmp_path), principal(owner=True)) as client:
+        told: list[str] = []
+        started, go = threading.Event(), threading.Event()
+
+        def history(_central, _server_id, steam64, **_window):
+            told.append(steam64)
+            started.set()
+            go.wait(10)
+            return {}
+
+        monkeypatch.setattr(client.app.state.central.player_history, "history", history)
+
+        async def ask_and_leave() -> int:
+            sent: list[dict] = []
+
+            async def send(message) -> None:
+                sent.append(message)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "https",
+                "path": path.format(OTHER), "raw_path": path.format(OTHER).encode(), "query_string": b"", "root_path": "",
+                "headers": [(b"host", b"testserver")], "client": ("10.0.0.7", 4567), "server": ("testserver", 443),
+            }
+            await client.app(scope, Asked(gone=True).receive, send)
+            return sent[0]["status"]
+
+        with ThreadPoolExecutor(1) as admin:
+            held = admin.submit(client.get, path.format(PLAYER))
+            try:
+                assert started.wait(10)
+                assert client.portal.start_task_soon(ask_and_leave).result(5) == 499
+                assert not held.done()
+            finally:
+                go.set()
+            assert held.result(10).status_code == 200
+        assert told == [PLAYER]
+
+
 def test_dos_acciones_a_la_vez_van_una_detras_de_otra():
     """Entre lo que una comprueba y lo que escribe no se cuela otra: dos clics seguidos no son dos órdenes."""
     orders: list[str] = []
@@ -107,15 +234,17 @@ def test_lo_guardado_se_lee_mientras_otro_escribe(tmp_path: Path):
                 assert reader.submit(client.get, path).result(10).status_code == 200, path
 
 
-def test_escribir_desde_el_bucle_se_ve(tmp_path: Path, writes_on_the_loop):
-    """La vigilancia de `conftest` funciona: aquí hay una ruta que escribe donde no debe."""
+@pytest.mark.parametrize("sql", ["CREATE TABLE t (x)", "SELECT COUNT(*) FROM server_events"])
+def test_lo_que_no_va_en_el_bucle_se_ve(tmp_path: Path, writes_on_the_loop, sql):
+    """La vigilancia de `conftest` funciona: aquí hay una ruta que escribe, o lee mucho, donde no debe."""
     module: dict = {}
-    source = "async def route(conn):\n    conn.execute('CREATE TABLE t (x)')\n"
+    source = f"async def route(conn):\n    conn.execute('{sql}')\n"
     exec(compile(source, str(ROOT / "sgpanel" / "bad_route.py"), "exec"), module)
     conn = sqlite3.connect(str(tmp_path / "t.db"))
     try:
+        conn.execute("CREATE TABLE server_events (x)")
         asyncio.run(module["route"](conn))
     finally:
         conn.close()
-    assert writes_on_the_loop == ["bad_route.py, route: CREATE TABLE t (x)"]
+    assert writes_on_the_loop == [f"bad_route.py, route: {sql}"]
     writes_on_the_loop.clear()

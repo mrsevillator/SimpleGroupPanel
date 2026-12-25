@@ -10,11 +10,13 @@
   <link rel="stylesheet" href="/static/chatty.css">
   <link rel="stylesheet" href="/static/tasks.css">
   <link rel="stylesheet" href="/static/social.css">
+  <link rel="stylesheet" href="/static/heat.css">
   <link rel="stylesheet" href="/static/inventory-db.css">
   <script src="/static/inventory-db.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/chatty.js" defer></script>
   <script src="/static/social.js" defer></script>
+  <script src="/static/heat.js" defer></script>
 </head>
 <body class="console">
 <a class="skip" href="#workspace">Saltar al contenido</a>
@@ -322,9 +324,29 @@
       <div id="compare-status" class="sr-only" role="status"></div>
       <div class="map-layout">
         <article class="card map-card">
-          <div class="card-bar"><h2><span data-icon="map"></span>Terreno del servidor</h2><span id="map-source" class="meta">Cargando…</span></div>
+          <div class="card-bar">
+            <h2 id="map-heading"><span data-icon="map"></span>Terreno del servidor</h2>
+            <div id="map-tabs" role="tablist" aria-label="Tipo de mapa" hidden>
+              <button id="map-tab-terrain" role="tab" aria-selected="true" aria-controls="map-stage">Terreno del servidor</button>
+              <button id="map-tab-heat" role="tab" aria-selected="false" aria-controls="map-stage" tabindex="-1">Mapa de calor</button>
+            </div>
+            <span id="map-source" class="meta">Cargando…</span>
+          </div>
+          <div id="heat-controls" hidden>
+            <div id="heat-views" role="group" aria-label="Vista"></div>
+            <div id="heat-modes" role="group" aria-label="Representación"></div>
+            <label id="heat-base-label"><input type="checkbox" id="heat-bases">Contar las bases</label>
+            <div id="heat-days" role="group" aria-label="Periodo">
+              <button data-heat-days="1">24 h</button><button data-heat-days="7">7 días</button><button data-heat-days="30">30 días</button>
+            </div>
+            <button id="heat-compare" aria-pressed="false" hidden></button>
+          </div>
           <div id="map-stage" role="region" aria-label="Mapa interactivo" aria-describedby="map-help" aria-keyshortcuts="Control+C Meta+C" tabindex="0">
             <canvas id="terrain" aria-hidden="true"></canvas>
+            <canvas id="heat-layer" aria-hidden="true" hidden></canvas>
+            <div id="heat-marks" hidden></div>
+            <div id="heat-tip" class="map-tip" role="tooltip" hidden></div>
+            <div id="heat-legend" hidden></div>
             <canvas id="history-route" aria-hidden="true" hidden></canvas>
             <canvas id="history-active" aria-hidden="true" hidden></canvas>
             <div id="history-stops" hidden></div>
@@ -336,6 +358,17 @@
             <span class="compass" aria-label="Norte arriba"><b>N</b><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1 18 21 10 16Z"/><path d="M10 1 2 21 10 16Z" fill="currentColor"/></svg></span>
             <div id="map-status" class="map-message" role="status">Cargando posiciones…</div>
             <div id="map-tip" class="map-tip" role="tooltip" hidden></div>
+          </div>
+          <div id="heat-feedback" hidden>
+            <span id="heat-status" role="status"></span>
+            <button class="button" id="heat-retry" hidden>Reintentar</button>
+            <span id="heat-progress"></span>
+          </div>
+          <div id="heat-clock" hidden>
+            <button id="heat-play" class="icon-button" aria-label="Reproducir el día"></button>
+            <div id="heat-hours" role="group" aria-label="Horas del día"></div>
+            <output id="heat-hours-text">Todo el día</output>
+            <button id="heat-all-day" class="button" aria-label="Todo el día" title="Todo el día" disabled>24 h</button>
           </div>
           <div id="history-clock" hidden>
             <div class="history-readout">
@@ -382,6 +415,17 @@
           <p id="map-help" class="card-note">Arrastra para mover y <span class="map-mouse-help">usa la rueda para acercar.</span><span class="map-touch-help">junta o separa dos dedos para cambiar el zoom.</span> Con el mapa enfocado, usa las flechas, +, − o Inicio. <span class="map-mouse-help">Pulsa Ctrl+C (⌘C en Mac) para copiar el punto bajo el cursor.</span></p>
           <p id="history-key" class="card-note" hidden><span>○ Inicio</span><span>⚑ Final</span><span>≈ hora aproximada</span>Recorrido aproximado · Muestras cada 30 s</p>
         </article>
+        <aside id="heat-side" aria-labelledby="heat-title" hidden>
+          <section class="card">
+            <div class="card-bar"><h2 id="heat-title"></h2></div>
+            <ol id="heat-list"></ol>
+            <p id="heat-note" class="card-note"></p>
+          </section>
+          <section class="card">
+            <div class="card-bar"><h2>De un vistazo</h2></div>
+            <div id="heat-glance"></div>
+          </section>
+        </aside>
         <aside id="map-history" class="card" aria-labelledby="history-title" hidden>
           <div class="card-bar" id="history-heading">
             <h2 id="history-title"><span data-icon="clock"></span><span class="history-prefix">Historia de</span> <span id="history-name"></span></h2>

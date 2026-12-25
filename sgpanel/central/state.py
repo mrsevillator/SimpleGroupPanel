@@ -31,6 +31,7 @@ from .chatty_twitch import ChattyAccounts
 from .cftools import CftoolsClient
 from .commands import CommandQueue
 from .config import CentralSpec
+from .heat import HeatMaps
 from .history import HistoryStore
 from .identities import CftoolsIdentities
 from .icons import IconStore
@@ -105,6 +106,8 @@ class Central:
         self.history = HistoryStore(cfg.db_path, clock=self.clock)
         # Recorrido de los jugadores (posiciones en vivo) y su historia.
         self.player_history = PlayerHistory(cfg.db_path, spec, clock=self.clock)
+        # Mapa de calor: su hilo tampoco arranca hasta el `lifespan`.
+        self.heat = HeatMaps(cfg.db_path, spec, self.store, clock=self.clock)
         self.commands = CommandQueue(spec, clock=self.clock)
         # BRIEF v2.1 §2: última orden de foto por jugador y límite de 30 s.
         self.inventory = RefreshOrders(clock=self.clock)

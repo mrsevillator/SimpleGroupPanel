@@ -14,7 +14,6 @@ se guarda un rato (`Told`).
 
 from __future__ import annotations
 
-import bisect
 import datetime as dt
 import json
 import math
@@ -48,9 +47,7 @@ CREATE TABLE IF NOT EXISTS player_positions (
 STEP_SECONDS = 30.0
 MOVE_METERS = 5.0
 STILL_SECONDS = 300.0
-#: Hueco de recorrido que parte una sesión y margen para colgar una huella.
-HOLE_SECONDS = 15.0 * 60.0
-TRACE_MARGIN = 60.0
+#: Los eventos que caben en una respuesta; los importantes, siempre.
 MAX_EVENTS = 2000
 
 #: Con menos filas que estas, calcularlo otra vez no se nota. De las demás se guardan unas pocas historias.
@@ -770,14 +767,6 @@ class PlayerHistory:
 
     # -- sesiones ---------------------------------------------------------
 
-    @staticmethod
-    def _trace_class(kind: str) -> str:
-        if kind == "connected":
-            return "connected"
-        if kind == "disconnected":
-            return "disconnected"
-        return "other"
-
     def _sessions(
         self,
         central: Any,
@@ -800,133 +789,15 @@ class PlayerHistory:
             fresh = bool(central.store.is_fresh(server_id, now))
         except Exception:  # noqa: BLE001 - sin tienda no se mantiene abierta
             fresh = False
-
-        point_times = [int(row["at"]) for row in point_rows]
-        traces: list[tuple[float, int, str]] = []
-        for event in own:
-            kind = event["kind"]
-            if kind == "connecting":
-                continue
-            cls = self._trace_class(kind)
-            traces.append((float(event["t"]), {"connected": 0, "other": 1, "disconnected": 2}[cls], cls))
-        for event in killer_events:
-            if event["kind"] == "connecting":
-                continue
-            traces.append((float(event["t"]), 1, "other"))
-        for event in groups:
-            traces.append((float(event["t"]), 1, "other"))
-        for row in point_rows:
-            traces.append((float(row["at"]), 1, "other"))
-        traces.sort(key=lambda item: (item[0], item[1]))
-
-        def had_recent_point(last: float) -> bool:
-            start = last - HOLE_SECONDS
-            left = bisect.bisect_left(point_times, start)
-            right = bisect.bisect_right(point_times, last)
-            return right > left
-
-        sessions: list[dict[str, Any]] = []
-        current: dict[str, Any] | None = None
-        last_closed_end: float | None = None
-
-        def close(end: float, end_known: bool) -> None:
-            nonlocal current, last_closed_end
-            assert current is not None
-            current["end"] = end
-            current["end_known"] = end_known
-            sessions.append(current)
-            last_closed_end = end
-            current = None
-
-        for t, _priority, cls in traces:
-            if cls == "connected":
-                if (
-                    current is not None
-                    and not current["start_known"]
-                    and 0 <= t - current["start"] <= TRACE_MARGIN
-                ):
-                    current["start"] = t
-                    current["start_known"] = True
-                    if t > current["_last"]:
-                        current["_last"] = t
-                    continue
-                if current is not None:
-                    close(float(current["_last"]), False)
-                current = {
-                    "start": t,
-                    "end": None,
-                    "start_known": True,
-                    "end_known": False,
-                    "_last": t,
-                }
-            elif cls == "disconnected":
-                if current is not None:
-                    close(t, True)
-                else:
-                    sessions.append(
-                        {
-                            "start": t,
-                            "end": t,
-                            "start_known": False,
-                            "end_known": True,
-                            "_last": t,
-                        }
-                    )
-                    last_closed_end = t
-            else:
-                if current is not None:
-                    last = float(current["_last"])
-                    if t - last > HOLE_SECONDS and had_recent_point(last):
-                        close(last, False)
-                if current is None:
-                    if (
-                        last_closed_end is not None
-                        and t - last_closed_end <= TRACE_MARGIN
-                    ):
-                        continue
-                    current = {
-                        "start": t,
-                        "end": None,
-                        "start_known": False,
-                        "end_known": False,
-                        "_last": t,
-                    }
-                else:
-                    if t > current["_last"]:
-                        current["_last"] = t
-        if current is not None:
-            if fresh and online:
-                current["end"] = None
-                current["end_known"] = False
-            else:
-                current["end"] = float(current["_last"])
-                current["end_known"] = False
-            sessions.append(current)
-            current = None
-
-        kill_times = sorted(float(event["t"]) for event in killer_events)
-        death_times = sorted(float(t) for t in death_units)
-        for session in sessions:
-            lo = float(session["start"])
-            hi = float(session["end"]) if session["end"] is not None else now
-            session["kills"] = (
-                bisect.bisect_right(kill_times, hi) - bisect.bisect_left(kill_times, lo)
-            )
-            session["deaths"] = (
-                bisect.bisect_right(death_times, hi) - bisect.bisect_left(death_times, lo)
-            )
-        rows = [
-            {
-                "start": session["start"],
-                "end": session["end"],
-                "start_known": session["start_known"],
-                "end_known": session["end_known"],
-                "kills": int(session["kills"]),
-                "deaths": int(session["deaths"]),
-            }
-            for session in reversed(sessions)
-        ]
-        return rows
+        return player_route.split_sessions(
+            own,
+            [*killer_events, *groups],
+            [float(row["at"]) for row in point_rows],
+            kills=[float(event["t"]) for event in killer_events],
+            deaths=death_units,
+            still_in=fresh and online,
+            now=now,
+        )
 
     @staticmethod
     def _window(

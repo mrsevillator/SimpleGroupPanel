@@ -203,6 +203,7 @@ function selectServer(id, loadTasks = true) {
   eventsError = "";
   renderEventStatus();
   updateMap(null, null, false);
+  window.HeatMap?.sync();
   renderServers();
   renderHealth();
   if (allowedView("players")) { renderPlayers(); renderGroups(); }
@@ -280,6 +281,7 @@ function configureAccount(me) {
     $("#storage-column").hidden = $("#incident-sources").hidden = true;
     $("#player-tab-inventory").hidden = true;
     setupServerViews();
+    window.HeatMap?.setup();
     setInterval(renderServerAge, 1000);
     setInterval(pollServers, SERVER_POLL_MS);
   }
@@ -4669,6 +4671,7 @@ function showMapLayer(layer) {
 }
 function showMapGroup(button) {
   if (!allowedView("map")) return;
+  window.HeatMap?.terrain();
   const id = button.dataset.mapGroup;
   for (const dialog of [$("#detail"), $("#incident-detail")]) {
     if (!dialog.open) continue;
@@ -5126,6 +5129,7 @@ function setupEventHistory() {
       copyText(fields.filter(Boolean).join(" · "));
     }
     if (button.matches(".event-point")) {
+      window.HeatMap?.terrain();
       pendingEventPin = { entry, row };
       switchTab("map");
       $("#map-stage").focus();
@@ -5249,7 +5253,7 @@ function updateHistoryShortcut() {
   action.onclick = () => enterHistory(player.steam64, player.name, action);
 }
 function mapReady() {
-  return !!state.map || (!!playerHistory && camera.size > 0);
+  return !!state.map || (camera.size > 0 && (!!playerHistory || !!window.HeatMap?.active));
 }
 function closePlayerMenu(focus = false) {
   if (!menuMarker) return;
@@ -5363,6 +5367,7 @@ function exitHistory(focus = true) {
 }
 function enterHistory(steam, name, opener, second) {
   if (!canSeeHistory(steam) || (second && (!canSeeHistory(second.steam) || second.steam === steam))) return;
+  window.HeatMap?.terrain();
   exitHistory(false);
   if (compareFirst) markForComparison(null);
   if (state.tab !== "map") switchTab("map");
@@ -7471,9 +7476,9 @@ function drawMeasurement(ctx, view) {
 function parseMapCoordinates(value) {
   const text = value.trim().replace(/^(?:pos\s*=\s*)?<\s*([^<>]+?)\s*>$/i, "$1");
   const labelled = /^x\s*[:=]?\s*([^,;·\s]+)\s*[,;·]?\s*z\s*[:=]?\s*(\S+)$/i.exec(text);
-  const parts = labelled ? labelled.slice(1) : text.trim().split(/\s*[,;]\s*|\s+/);
+  const parts = labelled ? labelled.slice(1) : text.trim().split(/\s*[,;·]\s*|\s+/);
   if ((parts.length !== 2 && parts.length !== 3) || !parts.every((part) => /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(part))) return null;
-  const coordinates = parts.map(Number);
+  const coordinates = parts.map(part => Number(part.replace(/^([+-]?\d+)\.(\d{3})$/, "$1$2")));
   // El ADM pone la altura después de X y Z.
   return coordinates.every(Number.isFinite) ? coordinates.slice(0, 2) : null;
 }
@@ -7527,6 +7532,7 @@ function imagePhase(phase) {
   scheduleMap();
 }
 function renderImageStatus() {
+  if (window.HeatMap?.active) return HeatMap.imageChanged();
   const phase = mapReady() ? background.phase : "idle";
   const labels = { idle: "Sin datos", loading: "Cargando fondo…", server: "Imagen del servidor", portable: "Imagen de DayZ", waiting: "Rejilla", missing: "Rejilla" };
   $("#map-source").textContent = playerHistory && !state.map && !background.bitmap ? "Rejilla" : labels[phase];
@@ -7605,6 +7611,10 @@ async function prepareImage(configured, retryMissing) {
 function drawGrid(ctx, view, overlays) {
   const { w, h, left, top, scale } = view;
   const size = camera.size, side = size * scale;
+  if (background.bitmap && window.HeatMap?.active) {
+    ctx.drawImage(background.bitmap, left, top, side, side);
+    return;
+  }
   const colors = getComputedStyle($("#map-stage"));
   let gridTextColor;
   const gridBackgroundColor = colors.backgroundColor;
@@ -7877,7 +7887,9 @@ function drawMapOverlays(view) {
 function drawMap() {
   const stage = $("#map-stage"), canvas = $("#terrain");
   if (!stage.clientWidth || !stage.clientHeight) return;
-  const dpi = window.devicePixelRatio || 1;
+  const heat = window.HeatMap?.active;
+  // La rejilla es pequeña y los rótulos se pintan aparte a la resolución de la pantalla.
+  const dpi = heat && mobileScreen.matches ? Math.min(window.devicePixelRatio || 1, 1.25) : window.devicePixelRatio || 1;
   const width = Math.round(stage.clientWidth * dpi), height = Math.round(stage.clientHeight * dpi);
   if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
   const ctx = canvas.getContext("2d");
@@ -7885,9 +7897,9 @@ function drawMap() {
   ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
   let enabled = 0;
   // En la historia no se pintan: sus controles están escondidos y taparían el recorrido.
-  const overlays = playerHistory ? [] : [...lootTierLayers.values()].filter((layer) => layer.bitmap);
+  const overlays = playerHistory || heat ? [] : [...lootTierLayers.values()].filter((layer) => layer.bitmap);
   const pin = $("#event-pin");
-  const hidePin = !eventPin || !state.map || !!playerHistory;
+  const hidePin = heat || !eventPin || !state.map || !!playerHistory;
   if (pin.hidden !== hidePin) pin.hidden = hidePin;
   const ready = mapReady();
   let view = null;
@@ -7898,20 +7910,22 @@ function drawMap() {
     }
     view = mapView();
     drawGrid(ctx, view, overlays);
-    if (playerHistory) drawHistory(view, dpi);
+    if (heat) HeatMap.draw(view, dpi);
+    else if (playerHistory) drawHistory(view, dpi);
     else {
       enabled = drawMapOverlays(view);
       if (measurement?.length) drawMeasurement(ctx, view);
     }
-  } else displayTip();
-  const status = mapMessage() || (!pin.hidden || overlays.length ? "" : !state.map ? "Cargando posiciones…" : playerHistory ? "" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
+  } else if (heat) HeatMap.draw(null, dpi);
+  else displayTip();
+  const status = heat ? "" : mapMessage() || (!pin.hidden || overlays.length ? "" : !state.map ? "Cargando posiciones…" : playerHistory ? "" : !markers.size ? "Sin posiciones registradas." : !enabled ? "Sin marcadores en las capas visibles." : "");
   const message = $("#map-status");
   if (message.textContent !== status || message.hidden !== !status) notice(message, status);
   $("#zoom-out").disabled = !ready || camera.zoom <= 1;
   $("#zoom-in").disabled = !ready || camera.zoom >= 32;
   $("#fit-map").disabled = !ready;
-  $("#map-measure").disabled = !ready;
-  $("#map-coordinate-input").disabled = $("#map-coordinate-go").disabled = !state.map;
+  $("#map-measure").disabled = !ready || !!playerHistory || !!heat;
+  $("#map-coordinate-input").disabled = $("#map-coordinate-go").disabled = !ready || !!playerHistory;
   renderMapZoom();
   renderMapCoordinates(view);
 }
@@ -7924,7 +7938,7 @@ function nearestMapButton(stage, event) {
   const hit = document.elementFromPoint(x, y)?.closest("button");
   let best = stage.contains(hit) ? hit : null, radius = 22;
   // Medimos solo al soltar, también cuando se han separado dos marcas superpuestas.
-  for (const button of $$("button", stage)) {
+  for (const button of $$(window.HeatMap?.active ? "button.heat-mark" : "button", stage)) {
     // Cuenta el icono que se ve: en la historia va por encima de su punto.
     const box = (button.matches(".history-stop") ? button : button.querySelector(".icon") || button).getBoundingClientRect();
     if (!box.width || !box.height) continue;
@@ -8002,7 +8016,10 @@ function setupMapGestures(stage) {
           const { x, z } = worldAt(mapView(), pt.x, pt.y);
           measurePoint(x, z);
         } else {
-          if (event.pointerType === "touch") tapTarget = nearestMapButton(stage, event);
+          if (event.pointerType === "touch") {
+            if (window.HeatMap?.active) HeatMap.inspect(stagePoint(event));
+            tapTarget = nearestMapButton(stage, event);
+          }
           if (tapTarget?.isConnected) tapTarget.click();
         }
       }
@@ -8035,12 +8052,13 @@ function setupMap() {
   coordinates.addEventListener("input", () => coordinates.setCustomValidity(""));
   $("#map-coordinate-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!state.map) return;
+    if (!mapReady() || playerHistory) return;
     const position = parseMapCoordinates(coordinates.value);
     if (!position) return invalid(coordinates, "Introduce X y Z. Por ejemplo, 1234, 5678.");
     if (!withinMap(...position)) return invalid(coordinates, `X y Z deben estar entre 0 y ${camera.size} m en este mapa.`);
     lastMapCoordinates = position.map(Math.round);
-    if (measurement) measurePoint(...position);
+    if (window.HeatMap?.active) HeatMap.locate(position);
+    else if (measurement) measurePoint(...position);
     else locateMapPoint({ entry: { pos: position }, label: "Coordenadas" });
     stage.focus({ preventScroll: true });
   });
@@ -9757,6 +9775,7 @@ function switchTab(name, load = true) {
   if (name !== "chatty") window.Chatty?.stop();
   if (name !== "social") window.Social?.stop();
   activeTip = null;
+  window.HeatMap?.sync();
   if (name === "map") scheduleMap();
   if (load && name === "players") loadServerBans();
   else if (load && !server && name === "self") loadCard(state.selected);
@@ -10420,6 +10439,7 @@ function setup() {
     form.elements.minutes.disabled = !custom;
   });
   $("#refresh").addEventListener("click", () => {
+    window.HeatMap?.refresh();
     if (playerHistory?.period) loadHistoryPeriod(playerHistory.period, playerHistory.span, !!playerHistory.data);
     else if (playerHistory) loadComparison(playerHistory.sessions.length ? playerHistory.key : undefined, !!playerHistory.data);
     for (const node of $$(".profile-cftools")) if (node.profile) node.profile.nextRead = 0;

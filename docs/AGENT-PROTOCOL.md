@@ -155,4 +155,7 @@ Both validate at start and refuse to run when anything is wrong (fail-closed):
 `events_retention_days` also limits how long the players' routes (their live positions) are kept: about 34 MB per million
 points, so 60 players always on the move take about 180 MB in 30 days.
 
+The heat map keeps its own hourly counts per map cell, plus trips and deaths with their place, for 61 days: a few MB per
+server. Who each count belongs to is dropped once `events_retention_days` have passed. The agent sends nothing new for it.
+
 `python -m sgpanel agent-token` prints a new token and its sha256.

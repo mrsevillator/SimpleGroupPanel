@@ -42,6 +42,8 @@ EXPECTED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/static/chatty.css"),
     ("GET", "/static/chatty.js"),
     ("GET", "/static/favicon.svg"),
+    ("GET", "/static/heat.css"),
+    ("GET", "/static/heat.js"),
     ("GET", "/static/inventory-db.css"),
     ("GET", "/static/inventory-db.js"),
     ("GET", "/static/login.css"),
@@ -157,6 +159,7 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/servers/{server_id}/commands/{command_id}"),
     # Historial de los grupos del mod.
     ("GET", "/api/servers/{server_id}/group-history"),
+    ("GET", "/api/servers/{server_id}/heat"),
     ("GET", "/api/servers/{server_id}/incidents"),
     ("GET", "/api/servers/{server_id}/leaderboard"),
     ("GET", "/api/servers/{server_id}/map"),
@@ -204,6 +207,8 @@ CENTRAL_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/static/chatty.css"),
     ("GET", "/static/chatty.js"),
     ("GET", "/static/favicon.svg"),
+    ("GET", "/static/heat.css"),
+    ("GET", "/static/heat.js"),
     ("GET", "/static/inventory-db.css"),
     ("GET", "/static/inventory-db.js"),
     ("GET", "/static/login.css"),
@@ -296,7 +301,7 @@ def test_app_registers_exactly_the_v2_and_v3_routes(tmp_path: Path):
 
     # Listas ordenadas, no conjuntos: una ruta repetida o una de más/de menos falla aquí.
     assert sorted(actual) == sorted(EXPECTED_ROUTES + V3_ROUTES)
-    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 37 + 21
+    assert len(actual) == len(EXPECTED_ROUTES) + len(V3_ROUTES) == 39 + 21
 
 
 def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
@@ -310,7 +315,7 @@ def test_the_central_app_registers_exactly_its_routes(tmp_path: Path):
     actual = _route_pairs(app)
 
     assert sorted(actual) == sorted(CENTRAL_ROUTES)
-    assert len(actual) == len(CENTRAL_ROUTES) == 160
+    assert len(actual) == len(CENTRAL_ROUTES) == 163
 
 
 def test_v3_routers_are_registered(tmp_path: Path, monkeypatch):

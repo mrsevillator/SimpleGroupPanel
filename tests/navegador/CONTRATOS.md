@@ -439,3 +439,97 @@ numeradas, y al lado los mismos pasos en orden. Vale con un solo jugador: al com
 - **V19. Peso.** En un día normal, pellizcar el mapa y mover la barra cuestan menos de 35 ms de un móvil por imagen. Una run con 4000 puntos, 250 pasos y 2000 eventos en uno solo se arrastra y se reproduce con ese mismo tope; abrirla, abrir ese paso, refrescar,
   acercar con el botón y mover la barra responden en menos de 150 ms. Lo mide `historia_peso.cjs`.
 - **V20. Con el resto.** Al pasar a comparar (`#history-compare`) no queda nada de esto, y al quitar a uno de los dos vuelve, en «Días». `#history-copy` sigue copiando el evento elegido, con `#history-clock` a la vista o no.
+
+## 12. Mapa de calor (K1 a K9 y K18, `calor.cjs`; K10 a K17 y K20, `calor-mas.cjs`; K19, `calor_peso.cjs`)
+
+En la tarjeta grande del mapa, una segunda pestaña enseña qué hace la gente en el mapa a lo largo de los días: por dónde anda, por dónde pasa, dónde se pelea, dónde coge cosas y adónde va al aparecer.
+
+### Lo que contesta el central
+
+`GET /api/servers/{id}/heat?view=&days=&start=&end=&tz=&compare=&bases=&frames=` (permiso `map.view`)
+
+- `view`: `zones`, `paths`, `fights`, `loot` o `spawns`. `days`: 1, 7 o 30. `start` y `end`: horas del reloj en la zona `tz`, de 0 a 24; `start=18&end=23` son las 18, 19, 20, 21 y 22, y `start=22&end=4` pasa por medianoche.
+- `compare=1` añade los `days` días de antes (en `paths` no hace nada). Si no están enteros y ya contados, contesta como sin él, con `compare` a `false`. `bases=1` cuenta también las bases en `zones`, `loot` y `spawns`: sin él, lo que está a menos de 100 m de una bandera no sale.
+- `frames=1` contesta `{"frames": [24 respuestas]}`, cada una igual que sin `frames`: la primera de 0 a 2, la segunda de 1 a 3… y la última de 23 a 1.
+- 400 con `{ok: false, error}` si algún valor no vale (si no es ni un número, el 422 de FastAPI); 404 si no existe el servidor.
+
+```
+{ server_id, view, days, from, to, compare, bases,
+  since, until,          // el periodo, en epoch
+  counted_at,            // hasta cuándo está contado; null si aún no se ha contado nada
+  first,                 // epoch de la primera hora con datos; null si no hay
+  comparable,            // si los días de antes están enteros y ya contados
+  progress: {done, of},  // horas ya contadas de las que hay que contar para esta respuesta
+  world_size,            // lado del mapa en metros; null si el agente aún no lo ha mandado, y entonces no hay ni summary ni picture
+  hours: [24 números],   // gente distinta de media en cada hora del reloj; no depende de start ni de end
+  summary: { players, seconds, deaths, killed, meters, walked },
+  picture: { grid, before, ... } }
+```
+
+- `summary`: jugadores distintos (`null` si de algún día ya no consta quién fue), segundos jugados, muertes, cuántas a manos de otro jugador y la mediana de metros de esas (`null` si no hay). `walked` son las celdas por las que ha
+  pasado alguien: `{size, cols, cells}`, donde `cells` alterna cuántas celdas se saltan y cuántas seguidas están.
+- `grid` es `{size, cols, unit, cells}`: celdas de `size` metros, `cols` por lado. `cells` alterna cuántas celdas vacías se saltan y cuánto vale la siguiente. En las dos, las celdas van por filas desde la esquina suroeste: la
+  número `i` empieza en `x = (i % cols) * size`, `z = floor(i / cols) * size`. Lo que vale una celda por `unit` da segundos en `zones` y `spawns`; en `paths` son veces que pasó alguien (una por jugador y hora, celdas de 32 m); en
+  `fights`, golpes y muertes entre jugadores; en `loot`, veces que alguien cogió algo del suelo (una por jugador y hora). `before` es otra rejilla igual, la de los días de antes, o `null`.
+- Con `compare`, `changes`: hasta 8 sitios `{x, z, now, before, base}`, los que más cambian primero, en la unidad de la lista (segundos en las de tiempo; en `loot`, veces, como `visits`).
+- `places`, en todas menos `paths`: hasta 8 sitios, el primero el que más. `{x, z, base, players}` y además `seconds` y `visits` en `zones` y `spawns`, `visits` y `objects` en `loot`, `kills`, `hits` y `seconds` en `fights` (ahí
+  `seconds` es lo que se ha jugado en el sitio, y `players`, cuántos han muerto). Un sitio son 450 m a la redonda. `base` es `{id, name}` si hay una bandera justo ahí, o `null`; `players`, `null` si ya no consta.
+- `paths` y `spawns` traen `links` y `stops`. `stops`: `{n, x, z, base}`. `links`: `{a, b, times, players, seconds, meters}`, el más repetido primero, de la parada `a` a la `b`; `seconds` es lo que se tarda de media. En `paths` son los
+  viajes entre sitios donde la gente está un rato (3 minutos o más sin salir de 200 m a la redonda; hasta 10), y `trips`, cuántos hay en total. En `spawns`, de dónde aparece la gente a dónde está a los 30 minutos (hasta 9), con `births`, cuántos aparecen, y `died`, cuántos mueren antes.
+- `fights` trae `kills`: `{t, x, z, from, meters}` por cada muerte a manos de otro jugador. `from` es `[x, z]` de quien mató; los dos pueden ser `null`.
+
+El central cuenta en segundo plano, de lo más nuevo a lo más viejo. Recién actualizado, los primeros minutos `progress` va por detrás; después, la última hora se pone al día cada 5 minutos.
+
+### La pantalla
+
+- **K1. Dos pestañas.** En la cabecera de la tarjeta del mapa, `#map-tabs` (`role="tablist"`, con las flechas del teclado) tiene `#map-tab-terrain` «Terreno del servidor» y `#map-tab-heat` «Mapa de calor». De entrada, el terreno, igual
+  que hasta ahora. En el panel local no hay pestañas: queda el título de siempre.
+- **K2. Pasar de una a otra.** Con el calor no se ven los marcadores, ni los laterales de eventos y jugadores, ni «Capas y leyenda»; en su sitio va `aside#heat-side`. La cámara no se mueve: mismo centro y mismo
+  acercamiento, aunque la caja del mapa cambie de tamaño por los mandos. Al volver al terreno está todo como estaba: capas, filtros, pestaña del lateral y selección. «Ver en el mapa», «Ver historia» o un evento desde otra parte del panel llevan al terreno. La historia de un jugador se ve como hasta ahora, sin las pestañas, y en el móvil
+  tampoco salen al comparar dos; en el escritorio, comparando dos, pulsar «Mapa de calor» sale de ahí como «Salir». Mover, acercar, «Encuadrar todo», «Ir a coordenadas» y copiar coordenadas funcionan igual en las dos.
+- **K3. Cinco vistas.** `#heat-views` (`role="group"`) tiene un `button[data-heat-view]` por vista, con `aria-pressed`: «Zonas» (`zones`, de entrada), «Rutas» (`paths`), «Combates» (`fights`), «Saqueo» (`loot`) y «Al aparecer» (`spawns`).
+  Cada una tiene su color, en el botón, en el mapa y en la lista. Tres tienen además dos maneras de verse, en `#heat-modes` con `button[data-heat-mode="0"]` y `"1"`: Zonas, «Más pisadas» y «Sin pisar»; Rutas, «Caminos» y «Viajes»;
+  Combates, «Dónde se pelea» y «Quién mata a quién». En las otras dos no se ve. Cambiar de manera no pide nada al central, y al cambiar de vista se empieza por la primera.
+- **K4. Periodo y bases.** `#heat-days` tiene `button[data-heat-days="1"]` «24 h», `"7"` «7 días» (de entrada) y `"30"` «30 días». `#heat-bases` (casilla, «Contar las bases», sin marcar) solo sale en Zonas, Saqueo y Al aparecer. Periodo, horas y
+  bases se conservan al cambiar de vista, y todo lo elegido, al ir al terreno o a otro servidor y volver.
+- **K5. Una petición por imagen.** Cada cambio de vista, periodo, horas, comparar o bases pide una respuesta, siempre con `tz`, la zona del navegador, y manda la última pedida, conteste cuando conteste; la anterior se cancela. Mientras
+  llega se sigue viendo la imagen anterior, apagada, y `#heat-status` (`role="status"`) dice «Contando…» si tarda más de 300 ms. Si falla, lo dice y queda «Reintentar» (`#heat-retry`) fuera de la zona viva; lo anterior sigue apagado si no es lo que dicen los mandos,
+  y el aviso no se va hasta que se arregla. No depende de `/map`: con el agente sin conexión, o si `/map` falla, el calor se ve igual y la cámara funciona, porque trae su `world_size`. Se vuelve a pedir sola cada 5 minutos, y
+  cada 15 segundos mientras `progress.done` sea menor que `progress.of`; nunca con la pestaña del terreno, en otra vista del panel o con la página oculta. «Actualizar» (`#refresh`) la pide de nuevo. Refrescar no mueve la cámara ni cambia lo elegido.
+- **K6. El dibujo.** `canvas#heat-layer` (2D), encima del terreno, que se ve apagado y casi gris, pero se reconoce: queda igual de claro con una foto de satélite, que ya es oscura, que con un mapa dibujado. Donde no hay nada, el dibujo es
+  transparente; lo demás va de oscuro a claro en el color de la vista, suavizado para que se vean manchas y no cuadros (los caminos, como líneas). Lo más claro es para los primeros de la lista, y un sitio que tenga la mitad que otro se ve
+  más apagado que él. Un solo sitio con muchísimo no apaga los demás: el octavo de la lista se sigue viendo bien. Se mueve y se acerca con el mapa.
+- **K7. La lista y el mapa dicen lo mismo.** `aside#heat-side` lleva `#heat-title`, `#heat-note` (una frase que dice qué se está viendo) y `ol#heat-list`, con un `button[data-heat-item="<índice>"]` por sitio: su número, dónde está, el dato y otro
+  de apoyo, y una barra que compara con el primero. En el mapa hay un `button.heat-mark[data-heat-item]` con el mismo número en el mismo sitio, y ninguno más. Pulsar uno u otro hace lo mismo: queda elegido en los dos
+  (`aria-pressed="true"`), y el mapa va allí si no se veía o estaba lejos; pulsarlo otra vez lo suelta. Dónde está: si hay `base`, «Base de Los Lobos», o «Junto a la base de Los Lobos» en las vistas que quitan las bases, mientras no se
+  cuenten; y si no, las coordenadas («4.512 · 10.344»). Sin nada que listar, lo dice.
+- **K8. Lo que dice cada sitio.** Zonas: horas jugadas («212 h») y «38 jugadores distintos». Saqueo: «96 veces» y «412 objetos · 38 jugadores». Al aparecer: horas y jugadores; y en `#heat-note`, cuántos aparecen y cuántos mueren en su primera media
+  hora. Combates: «12 muertes» y «34 golpes · 5,1 muertes por cada 100 h jugadas ahí» (sin esa parte si se ha jugado menos de una hora). Sin `players`, no se dice cuántos. Singular y plural bien: «1 jugador», «1 muerte». Un tiempo de menos de
+  una hora, en minutos; de menos de diez, con un decimal («2,4 h»).
+- **K9. Rutas.** «Caminos» enseña por dónde pasa la gente; «Viajes», una flecha curva de parada a parada, más gruesa cuantos más viajes, con los caminos apagados debajo. En las dos, la lista son los `links`: «1 → 2», la distancia («3,4 km»),
+  «48 viajes» y «21 jugadores · 14 min de media», y en el mapa los números son los de `stops` (`.heat-mark[data-heat-stop="<n>"]`, que no se pulsan). Si una parada es una base, la fila dice cuál. Elegir un viaje enseña su flecha, apaga las demás y encuadra los dos sitios.
+- **K10. Quién mata a quién.** Una línea por cada muerte de `kills` con `from`, de quien dispara a quien muere, con el final marcado; de otro color y a trazos si `meters` pasa de 300, y que se distinga sin ver bien el rojo ni el verde. Las que no tienen `from`, solo el punto. Debajo, el calor apagado.
+- **K11. Al aparecer.** Encima del calor, las flechas de `links`, de donde aparece la gente a donde está a la media hora.
+- **K12. Sin pisar.** En azul, la tierra por la que no ha pasado nadie en el periodo y las horas elegidas; más fuerte cuanto más lejos queda de la huella más cercana. La lista son los 8 huecos más grandes: «1.240 m» «sin nadie a la redonda», con su
+  círculo en el mapa. El mar no cuenta: es lo que en la imagen del mapa es liso, llega hasta el borde y ocupa al menos un 1 % del mapa. Un bosque oscuro, aunque sea del color del agua, no es mar, porque no es liso; tampoco lo es un trozo en
+  el que caigan más de una de cada diez huellas, ni una celda pisada. Sin imagen de mapa, todo es tierra.
+- **K13. Comparar.** `#heat-compare` (`aria-pressed`) dice «Comparar con ayer» o «Comparar con los 7 días de antes». Con él puesto, el mapa va en naranja donde hay más que antes y en azul donde hay menos, y la lista son los `changes`: «+38 %», «−60 %», «×4» si es
+  más del triple y «nuevo» si antes no había nada, y de apoyo «31 h antes · 212 h ahora», siempre con su unidad («12 veces antes · 34 ahora»). `#heat-note` dice cuánto ha cambiado el total,
+  para no confundir que haya menos gente con que se haya dejado un sitio: «En total, 1.240 h ahora y 1.610 h antes (−23 %)». No sale en Rutas ni en «Sin pisar» ni en «Quién mata a quién». Si `comparable` es `false`, está `disabled` y dice desde qué día se podrá (`first` más dos periodos) o, si ese día ya ha pasado, que aún se están
+  contando los días de antes. Si se deja puesto y se va a donde no sale, al volver el botón y el dibujo dicen lo mismo.
+- **K14. Horas del día.** `#heat-hours` (`role="group"`) tiene 24 `button[data-heat-hour="0"…"23"]`, con la altura de `hours` y `aria-pressed` en las elegidas. Pulsar una la elige sola; arrastrar elige un tramo; con el teclado,
+  flechas para moverse, Intro para elegir y Mayús+flechas para estirar el tramo. `#heat-hours-text` dice «Todo el día» o «18:00 a 23:00», y `#heat-all-day` vuelve al día entero: se lee lo que hace y está
+  `disabled` si ya se ve entero. Al cambiar de servidor no quedan las barras del anterior. Al arrastrar se pide una sola vez, al soltar.
+- **K15. Reproducir el día.** `#heat-play` pide `frames=1` y enseña las 24 imágenes seguidas, 650 ms cada una, con sus dos horas marcadas en `#heat-hours`, y con la lista y los números de cada una. Mientras llega se puede cancelar. Vale también
+  para pausar y seguir. Al acabar, al tocar cualquier mando o al salir, se para y vuelve lo que se estaba viendo. La escala de color es la misma en las 24, para que se vea a qué hora hay más.
+- **K16. De un vistazo.** `#heat-glance` da cuatro datos del periodo y las horas elegidas: qué parte del mapa no ha pisado nadie (la tierra de K12; sin imagen de mapa no sale), la hora con más gente de las elegidas, los jugadores distintos y las muertes, con
+  cuántas fueron entre jugadores y a qué distancia, dicho sin palabras raras: «62 entre jugadores, la mitad a menos de 115 m».
+- **K17. Qué hay aquí.** Al pasar el ratón por el mapa, o al tocarlo en el móvil, `#heat-tip` dice las coordenadas y lo que hay en 250 m a la redonda según la vista: «18 h jugadas», «Han pasado 34 veces por un mismo punto»,
+  «Han cogido algo 9 veces en un mismo punto» (en Rutas y en Saqueo, la celda con más de ahí y no la suma, que contaría varias veces al mismo), «12 golpes y muertes»; en singular si es una. Si no hay nada, lo dice sin mentir: «Nadie ha pasado por aquí» solo donde no hay huellas (`walked`); si las hay, que ahí no se ha peleado, no se ha
+  cogido nada o solo se está de paso o en una base. Menos de un minuto es «menos de 1 min». En comparar, lo de antes y lo de ahora.
+- **K18. Leyenda, avance y vacío.** `#heat-legend` explica los colores de lo que se ve («Menos … Más»; al comparar, «Menos que antes … Más que antes»). Mientras `progress` va por detrás, `#heat-progress` dice cuánto falta («Contando los días anteriores: 120 de 720 horas») y se
+  ve lo que ya está contado. `#map-source` dice hasta cuándo está contado y, si hay menos días que los elegidos
+  (`first` posterior a `since`), desde cuándo: «Con datos desde el 19 dic». Sin datos (`first: null`), «Aún no hay nada que contar en este servidor.»; sin `world_size`, «Este servidor aún no ha mandado su mapa.».
+- **K19. Peso.** En un móvil (390 × 844), con una respuesta de 30 días de 20.000 celdas en Zonas o 60.000 en Rutas: pintarla, menos de 150 ms seguidos; arrastrar y acercar el mapa, menos de 35 ms de procesador por imagen; pasar de una imagen a la
+  siguiente al reproducir, menos de 100 ms. Lo que no se ve no se dibuja ni se mide.
+- **K20. Móvil.** A 360, 390 y 430 px no hay desplazamiento a lo ancho, los mandos se tocan bien (44 px, salvo las horas, que pueden ser más estrechas pero igual de altas), el mapa se ve entero con sus mandos sin bajar más de una pantalla y la lista va debajo.

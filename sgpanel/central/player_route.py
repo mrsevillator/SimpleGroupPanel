@@ -28,6 +28,10 @@ STRAY_METERS = 150.0
 #: Desde cuánto se cuenta una estancia como parada: lo menos con lo que quedan `MAX_STOPS`.
 STOP_SECONDS = (180, 300, 600, 900, 1800, 3600, 7200)
 MAX_STOPS = 24
+#: Quien da posiciones en vivo y deja de darlas tanto rato es que se fue sin que conste.
+HOLE_SECONDS = 15.0 * 60.0
+#: Una línea suya justo antes de entrar o justo después de salir es de ese mismo rato.
+TRACE_MARGIN = 60.0
 #: Un reinicio del servidor echa a todos: volver antes de esto no es haberse ido.
 CHAPTER_GAP = 900.0
 #: «is connecting» llega antes de entrar y alguna línea de objeto, después de salir.
@@ -178,6 +182,76 @@ def pair_deaths(own: list[Event]) -> list[Death]:
             deaths.append(death := Death([line]))
             alone.append(death)
     return deaths
+
+
+def split_sessions(
+    own: list[Event],
+    others: list[Event],
+    points: list[float],
+    *,
+    kills: list[float],
+    deaths: list[float],
+    still_in: bool,
+    now: float,
+) -> list[dict[str, Any]]:
+    """Los ratos conectado, el más nuevo primero. Se cortan en sus líneas de entrar y salir y en los huecos largos.
+
+    `own`: sus eventos. `others`: lo demás que prueba que estaba (sus bajas, sus grupos). `points`: horas de sus
+    posiciones en vivo, en orden. `still_in`: sigue conectado, así que el último rato no ha acabado.
+    """
+    doors = {"connected": 0, "disconnected": 2}
+    traces = [(float(event["t"]), doors.get(event["kind"], 1)) for event in own if event["kind"] != "connecting"]
+    traces += [(float(event["t"]), 1) for event in others if event["kind"] != "connecting"]
+    traces += [(t, 1) for t in points]
+    traces.sort()
+
+    def had_recent_point(last: float) -> bool:
+        return bisect_right(points, last) > bisect_left(points, last - HOLE_SECONDS)
+
+    sessions: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    last_seen = last_closed = -math.inf
+
+    def close(end: float, known: bool) -> None:
+        nonlocal current, last_closed
+        assert current is not None
+        current["end"], current["end_known"] = end, known
+        sessions.append(current)
+        last_closed, current = end, None
+
+    for t, what in traces:
+        if what == 0:
+            if current is not None and not current["start_known"] and 0 <= t - current["start"] <= TRACE_MARGIN:
+                current["start"], current["start_known"] = t, True
+                last_seen = max(last_seen, t)
+                continue
+            if current is not None:
+                close(last_seen, False)
+            current = {"start": t, "end": None, "start_known": True, "end_known": False}
+            last_seen = t
+        elif what == 2:
+            if current is None:
+                current = {"start": t, "end": None, "start_known": False, "end_known": True}
+            close(t, True)
+        else:
+            if current is not None and t - last_seen > HOLE_SECONDS and had_recent_point(last_seen):
+                close(last_seen, False)
+            if current is not None:
+                last_seen = max(last_seen, t)
+            elif t - last_closed > TRACE_MARGIN:
+                current = {"start": t, "end": None, "start_known": False, "end_known": False}
+                last_seen = t
+    if current is not None:
+        if not still_in:
+            current["end"] = last_seen
+        sessions.append(current)
+
+    kills, deaths = sorted(kills), sorted(float(t) for t in deaths)
+    for session in sessions:
+        lo, hi = session["start"], now if session["end"] is None else session["end"]
+        session["kills"] = bisect_right(kills, hi) - bisect_left(kills, lo)
+        session["deaths"] = bisect_right(deaths, hi) - bisect_left(deaths, lo)
+    return sessions[::-1]
 
 
 class Route:

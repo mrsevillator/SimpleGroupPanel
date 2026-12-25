@@ -1153,11 +1153,13 @@ def create_app(
                 logging.getLogger("sgpanel.chatty").exception(
                     "Chatty no pudo arrancar la captura"
                 )
+            central.heat.start()
         try:
             yield
         finally:
             if central is not None:
                 central.chatty.stop()
+                central.heat.stop()
             for task in tasks:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1249,7 +1251,7 @@ def create_app(
         from .central import api_agent
         from .central import chat_routes
         from .central import chatty_routes
-        from .central import player_history_routes
+        from .central import heat_routes, player_history_routes
         from .central import history_routes
         from .central import routes as central_routes
         from .central import social as social_mod
@@ -1269,6 +1271,7 @@ def create_app(
             tasks_routes.router,
             history_routes.router,
             player_history_routes.router,
+            heat_routes.router,
             social_routes.router,
             api_agent.router,
         )

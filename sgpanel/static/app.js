@@ -179,8 +179,8 @@ function selectServer(id, loadTasks = true) {
     if (state.tab !== previousTab) window.scrollTo(0, 0);
   }
   if (server !== panelBoard) syncGroupsTab();
-  state.error = state.filter = $("#search").value = "";
-  $("#player-filter").value = "";
+  state.error = "";
+  resetPlayerFilters();
   notice($("#state-error"), "");
   notice($("#bans-status"), "");
   setCount("#guid-count", null);
@@ -1036,9 +1036,13 @@ async function loadServerBans() {
   const before = previous?.active || new Set();
   if (before.size !== check.active.size || [...before].some((steam) => !check.active.has(steam))) renderPlayers();
 }
+function resetPlayerFilters(query = "", connection = "") {
+  state.filter = $("#search").value = query;
+  $("#player-filter").value = connection;
+  $("#players-ungrouped").checked = false;
+}
 function matchesPlayerFilter(player, filter) {
   if (!filter) return true;
-  if (filter === "ungrouped") return !player.group_id;
   const online = onlineOf(player);
   return filter === "online" ? online === true : filter === "offline" ? online === false : online == null;
 }
@@ -1060,12 +1064,21 @@ function renderPlayers() {
   $("#show-online").disabled = !known;
   $("#show-players").disabled = !data;
   for (const key of ["online", "offline"]) select.querySelector(`[value="${key}"]`).disabled = !known;
-  select.querySelector('[value="ungrouped"]').disabled = !groupsKnown;
-  if ((!known && ["online", "offline"].includes(select.value)) || (!groupsKnown && select.value === "ungrouped")) select.value = "";
-  const filter = select.value;
+  const checkbox = $("#players-ungrouped");
+  $(".players-ungrouped").hidden = !groupsOn;
+  checkbox.disabled = !groupsKnown;
+  if (!groupsOn) checkbox.checked = false;
+  const ungrouped = groupsKnown && checkbox.checked;
+  const paused = !known && ["online", "offline"].includes(select.value);
+  const filter = paused ? "" : select.value;
   const needle = searchText(state.filter.trim());
-  const players = data?.players.filter((p) => matchesPlayerFilter(p, filter) && (!needle || playerSearch.get(p).includes(needle)));
-  setCount("#players-count", players?.length, needle || filter ? data?.players.length : null);
+  $("#players-clear").disabled = !state.filter && !select.value && !checkbox.checked;
+  notice($("#player-filter-note"), paused || (checkbox.checked && !groupsKnown)
+    ? "Los filtros sin datos disponibles están en pausa." : "");
+  const players = data?.players.filter(p => (!ungrouped || !p.group_id) && matchesPlayerFilter(p, filter) &&
+    (!needle || playerSearch.get(p).includes(needle)));
+  const filtered = filter || ungrouped;
+  setCount("#players-count", players?.length, needle || filtered ? data?.players.length : null);
   const rows = players?.map((p) => {
     const key = playerKey(p), event = p.last_event, identified = validSteam(p.steam64);
     const banMark = identified && activeBans?.has(p.steam64) ? " " + badge("Ban CFTools", "bad") : "";
@@ -1083,12 +1096,12 @@ function renderPlayers() {
       <td class="mono" data-label="Posición">${esc(position(p.live_position ?? event?.position))}${p.live_position ? " " + badge("En vivo", "good") : ""}</td></tr>`;
   });
   const body = $("#players-body");
-  if (rows?.length) { putPlayerRows(body, rows, filter + ":" + needle); return; }
+  if (rows?.length) { putPlayerRows(body, rows, filter + ":" + ungrouped + ":" + needle); return; }
   body.playerRows = null;
   playerRows.observer?.disconnect();
-  const direct = !filter && !server && canOpenCard(needle) ?
+  const direct = !filtered && !server && canOpenCard(needle) ?
     `<tr><td class="empty" colspan="${columns}">` + playerLink(needle, "Abrir ficha", "search:" + needle) + " · " + steamProfileLink(needle, "search-steam:" + needle) + "</td></tr>" : "";
-  put(body, direct || empty(columns, !data ? state.error ? "No se pudo cargar el directorio." : "Cargando jugadores…" : filter ? "Ningún jugador coincide con los filtros." : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !data && !!state.error));
+  put(body, direct || empty(columns, !data ? state.error ? "No se pudo cargar el directorio." : "Cargando jugadores…" : filtered ? "Ningún jugador coincide con los filtros." : needle ? "Ningún jugador coincide con la búsqueda." : "Sin jugadores registrados.", !data && !!state.error));
 }
 // El directorio se pinta por tandas. Con miles de jugadores, maquetar todas las filas en cada
 // tecla del buscador bloqueaba la página (3000 filas: ~0,7-1 s por pulsación, casi todo estilo y
@@ -9847,8 +9860,7 @@ const globalSearch = (() => {
   }
   function showPlayers(query) {
     switchTab("players");
-    $("#player-filter").value = "";
-    state.filter = $("#search").value = query;
+    resetPlayerFilters(query);
     renderPlayers();
     $("#search").focus();
   }
@@ -10232,10 +10244,15 @@ function setup() {
   });
   setupMobileNavigation();
   $("#player-filter").addEventListener("change", renderPlayers);
+  $("#players-ungrouped").addEventListener("change", renderPlayers);
+  $("#players-clear").addEventListener("click", () => {
+    resetPlayerFilters();
+    renderPlayers();
+    $("#search").focus();
+  });
   for (const key of ["online", "players"]) {
     $("#show-" + key).addEventListener("click", () => {
-      state.filter = $("#search").value = "";
-      $("#player-filter").value = key === "online" ? "online" : "";
+      resetPlayerFilters("", key === "online" ? "online" : "");
       renderPlayers();
       $("#player-filter").focus();
     });

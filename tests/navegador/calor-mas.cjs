@@ -1,7 +1,7 @@
 // Prueba de navegador de la parte 12 de CONTRATOS.md: el mapa de calor, segunda mitad (K10 a K17 y K20).
 "use strict";
 const { bench, HANG, copy } = require("./banco.cjs");
-const { W, HOUR, SIZE, NOW, HEAT, SITES, PEOPLE, LAKE, cellAt, encode, decode, encodeRuns, decodeRuns, answer, frames, openHeat, settled, untouched, walkedBut, spot, ink } = require("./calor-datos.cjs");
+const { W, HOUR, SIZE, NOW, SITES, PEOPLE, LAKE, cellAt, encode, decode, encodeRuns, decodeRuns, answer, frames, openHeat, settled, untouched, walkedBut, spot, ink } = require("./calor-datos.cjs");
 
 const flat = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 const text = (p, s) => p.page.locator(s).first().innerText().then(flat);
